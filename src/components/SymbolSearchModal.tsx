@@ -35,6 +35,7 @@ interface SearchResponse {
   isContractQuery: boolean;
   cexCount: number;
   dexCount: number;
+  forexCount?: number;
   updatedAt?: number;
   pagination?: SearchPagination | null;
   pairs: MarketPair[];
@@ -54,7 +55,7 @@ interface SymbolSearchModalProps {
   onSelectPair: (pair: MarketPair) => void;
 }
 
-type MarketFilter = 'all' | 'dex' | 'cex';
+type MarketFilter = 'all' | 'dex' | 'cex' | 'forex';
 type SortField =
   | 'default'
   | 'priceUsd'
@@ -101,11 +102,12 @@ const NETWORK_SHORTCUTS: { id: string; label: string; query: string }[] = [
 ];
 
 const QUICK_EXAMPLES: { label: string; query: string }[] = [
+  { label: 'XAU/USD (طلا)', query: 'XAUUSD' },
+  { label: 'EUR/USD', query: 'EURUSD' },
+  { label: 'GBP/USD', query: 'GBPUSD' },
   { label: 'ETH (اتریوم)', query: 'ETH' },
   { label: 'SOL (سولانا)', query: 'SOL' },
   { label: 'PEPE', query: 'PEPE' },
-  { label: 'کانترکت PEPE', query: '0x6982508145454ce325ddbe47a25d4ec3d2311933' },
-  { label: 'کانترکت BONK', query: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263' },
 ];
 
 function getNumericSortValue(pair: MarketPair, field: SortField): number | null {
@@ -277,8 +279,11 @@ export function SymbolSearchModal({
         setError(null);
 
         if (!silent) {
-          if ((data.isContractQuery || data.cexCount === 0) && data.dexCount > 0) {
+          const forexCnt = data.forexCount ?? list.filter((p) => p.marketType === 'forex').length;
+          if ((data.isContractQuery || (data.cexCount === 0 && forexCnt === 0)) && data.dexCount > 0) {
             setFilter('dex');
+          } else if (trimmed && forexCnt > 0 && data.cexCount === 0 && data.dexCount === 0) {
+            setFilter('forex');
           } else if (trimmed) {
             setFilter('all');
           }
@@ -397,6 +402,7 @@ export function SymbolSearchModal({
 
   const cexCount = useMemo(() => results.filter((p) => p.marketType === 'cex').length, [results]);
   const dexCount = useMemo(() => results.filter((p) => p.marketType === 'dex').length, [results]);
+  const forexCount = useMemo(() => results.filter((p) => p.marketType === 'forex').length, [results]);
 
   // Available blockchains in current DEX results
   const availableChains = useMemo(() => {
@@ -568,7 +574,7 @@ export function SymbolSearchModal({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="نام ارز یا شبکه (مثلاً اتریوم، Base، Robinhood، Elysium، SOL، PEPE) یا آدرس اسمارت کانترکت را وارد کنید..."
+              placeholder="نام ارز، فارکس و طلا (مثلاً EURUSD، XAUUSD، طلا، اتریوم، SOL، Base) یا آدرس اسمارت کانترکت..."
               className="w-full pr-10 pl-10 py-2.5 rounded-lg border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#0B0F17] text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-blue-500 transition-colors"
             />
             {query && (
@@ -652,6 +658,32 @@ export function SymbolSearchModal({
                 }`}
               >
                 صرافی CEX ({cexCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFilter('forex');
+                  setChainFilter('all');
+                  if (
+                    sortField === 'liquidityUsd' ||
+                    sortField === 'volume5mUsd' ||
+                    sortField === 'feeTierPct' ||
+                    sortField === 'fees5mUsd' ||
+                    sortField === 'feeChange10mPct' ||
+                    sortField === 'feeChange30mPct' ||
+                    sortField === 'feeChange1hPct' ||
+                    sortField === 'pairCreatedAt'
+                  ) {
+                    setSortField('default');
+                  }
+                }}
+                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  filter === 'forex'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                فارکس و طلا ({forexCount})
               </button>
             </div>
 
@@ -751,7 +783,7 @@ export function SymbolSearchModal({
         </div>
 
         {/* Dynamic Blockchain Filter Strip for DEX results */}
-        {availableChains.length > 1 && filter !== 'cex' && (
+        {availableChains.length > 1 && filter !== 'cex' && filter !== 'forex' && (
           <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/70 dark:border-[#1E2636] text-[11px]">
             <span className="text-slate-500 dark:text-slate-400 ml-1">فیلتر شبکه DEX:</span>
             <button
@@ -793,7 +825,7 @@ export function SymbolSearchModal({
             ? isContractQuery
               ? `نمایش ${displayedRows.length} جفت‌ارز برای اسمارت کانترکت جستجوشده`
               : `نمایش ${displayedRows.length} جفت‌ارز برای «${submittedQuery}»`
-            : `ارزهای پرمعامله CEX و استخرهای ترند DEX (${displayedRows.length} مورد)`}
+            : `ارزهای پرمعامله CEX، جفت‌ارزهای فارکس و طلا و استخرهای ترند DEX (${displayedRows.length} مورد)`}
         </span>
         <span>روی عنوان هر ستون کلیک کنید تا از زیاد به کم یا کم به زیاد مرتب شود · روی هر ردیف کلیک کنید تا چارت باز شود</span>
       </div>
@@ -981,8 +1013,12 @@ export function SymbolSearchModal({
               {displayedRows.slice(0, visibleCount).map((pair) => {
                 const isSelected = pair.id === activePair.id;
                 const isDex = pair.marketType === 'dex';
+                const isForex = pair.marketType === 'forex';
+                const isMetal = isForex && pair.forexCategory === 'metal';
                 const venueLabel = isDex
                   ? `${pair.dexLabel ?? 'DEX'} · ${pair.chainLabel ?? pair.chainId ?? ''}`
+                  : isForex
+                  ? pair.forexSource || (isMetal ? 'COMEX · Forex' : 'Forex · Spot')
                   : pair.cexSources?.includes('binance') && pair.cexSources?.includes('mexc')
                   ? 'Binance · MEXC Spot'
                   : pair.cexSources?.includes('binance')
@@ -1033,10 +1069,14 @@ export function SymbolSearchModal({
                           className={
                             isDex
                               ? 'text-amber-600 dark:text-amber-400 font-medium'
+                              : isMetal
+                              ? 'text-amber-600 dark:text-amber-300 font-medium'
+                              : isForex
+                              ? 'text-emerald-600 dark:text-emerald-400 font-medium'
                               : 'text-blue-600 dark:text-blue-400 font-medium'
                           }
                         >
-                          {isDex ? 'DEX' : 'CEX'}
+                          {isDex ? 'DEX' : isMetal ? 'GOLD/METAL' : isForex ? 'FOREX' : 'CEX'}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>{venueLabel}</span>
@@ -1053,7 +1093,11 @@ export function SymbolSearchModal({
 
                     {/* Price */}
                     <td className="py-3 px-3 text-left font-mono-num font-semibold text-slate-900 dark:text-white whitespace-nowrap" dir="ltr">
-                      {pair.priceUsd !== undefined ? `$${formatAssetPrice(pair.priceUsd)}` : '—'}
+                      {pair.priceUsd !== undefined
+                        ? isForex && !isMetal
+                          ? formatAssetPrice(pair.priceUsd, pair.priceDecimals)
+                          : `$${formatAssetPrice(pair.priceUsd, pair.priceDecimals)}`
+                        : '—'}
                     </td>
 
                     {/* 24h Change (+ 5m sub-change) */}

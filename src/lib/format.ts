@@ -1,5 +1,9 @@
-export function formatAssetPrice(value: number): string {
+export function formatAssetPrice(value: number, forcedDecimals?: number): string {
   if (!Number.isFinite(value)) return '—';
+  if (typeof forcedDecimals === 'number' && Number.isFinite(forcedDecimals) && forcedDecimals >= 0) {
+    const d = Math.min(8, Math.max(0, Math.floor(forcedDecimals)));
+    return value.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
   const abs = Math.abs(value);
   if (abs === 0) return '0.00';
   if (abs >= 1000) {

@@ -1,0 +1,2265 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Bell,
+  BellRing,
+  Check,
+  Code2,
+  Droplets,
+  Eye,
+  EyeOff,
+  Globe,
+  GripHorizontal,
+  Minus,
+  Play,
+  Plus,
+  RotateCcw,
+  Save,
+  Send,
+  Server,
+  Shield,
+  SlidersHorizontal,
+  TrendingUp,
+  Volume2,
+  Webhook,
+  X,
+  Zap,
+} from 'lucide-react';
+import type {
+  BacktestResult,
+  BacktestSettings,
+  MarketPair,
+  StrategyPreset,
+  Timeframe,
+  TrailingStopType,
+} from '../types/market';
+import type { SavedPineScript } from '../lib/userStorage';
+import { STRATEGY_PRESETS } from '../lib/presets';
+import {
+  extractPineParameters,
+  updatePineParameterInCode,
+  type DetectedPineParam,
+} from '../lib/pineParams';
+import {
+  clampLimitOffsetPct,
+  computeExchangeOrderPrice,
+  EXCHANGE_WEBHOOK_PRESETS,
+  getExchangeWebhookPreset,
+  renderExchangeWebhookPayload,
+  type ExchangeOrderType,
+  type ExchangeWebhookConfig,
+  type ExchangeWebhookPresetId,
+} from '../lib/exchangeWebhooks';
+import {
+  dispatchRemoteAlertChannels,
+  requestBrowserNotificationPermission,
+  type AlertChannelsConfig,
+  type AlertFrequency,
+} from '../lib/priceAlerts';
+import { getPineSignalLabelFa, type PineSignalFilter } from '../lib/alertEvaluators';
+import type { CreateAlertInput } from './FloatingPriceAlertModal';
+import { formatAssetPrice } from '../lib/format';
+
+const OPACITY_KEY = 'ethlab_floating_pine_settings_opacity_v1';
+const ALERT_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
+
+type StrategyFloatTab = 'params' | 'alerts';
+
+interface FloatingPineStrategyModalProps {
+  open: boolean;
+  onClose: () => void;
+  isDark: boolean;
+  isGuestLocked: boolean;
+  activePair: MarketPair;
+  activeTimeframe: Timeframe;
+  currentPrice: number | null;
+  // Pine strategy code & library
+  script: string;
+  onScriptChange: (nextCode: string) => void;
+  strategyName: string;
+  activePresetId: string;
+  onSelectPreset: (preset: StrategyPreset) => void;
+  savedScripts: SavedPineScript[];
+  activeSavedScriptId: string | null;
+  onSelectSavedScript: (saved: SavedPineScript) => void;
+  onSavePermanent: () => Promise<void> | void;
+  isSavingScript: boolean;
+  saveStatus: 'saved' | 'unsaved' | 'saving' | 'just_saved';
+  onOpenCodeEditor: () => void;
+  // Live backtest state & settings
+  settings: BacktestSettings;
+  onSettingsChange: (next: BacktestSettings) => void;
+  result: BacktestResult | null;
+  isLiveBacktestMode: boolean;
+  hasPendingBacktest: boolean;
+  isRangeRunning: boolean;
+  liveStrategyError: string | null;
+  onRunBacktest: () => void;
+  // Alerts & Exchange channels
+  channels: AlertChannelsConfig;
+  serverTelegramConfigured: boolean;
+  onUpdateChannels: (next: AlertChannelsConfig) => void;
+  onAddAlert: (input: CreateAlertInput) => Promise<{ ok: boolean; error?: string }>;
+  onTestBrowserAlert: () => void;
+  onOpenFullAlertChannels: () => void;
+}
+
+function readOpacity(): number {
+  try {
+    const raw = window.localStorage.getItem(OPACITY_KEY);
+    const n = raw ? Number(raw) : NaN;
+    if (Number.isFinite(n) && n >= 0.35 && n <= 1) return n;
+  } catch {
+    // ignore storage errors
+  }
+  return 0.94;
+}
+
+export function FloatingPineStrategyModal({
+  open,
+  onClose,
+  isDark,
+  isGuestLocked,
+  activePair,
+  activeTimeframe,
+  currentPrice,
+  script,
+  onScriptChange,
+  strategyName,
+  activePresetId,
+  onSelectPreset,
+  savedScripts,
+  activeSavedScriptId,
+  onSelectSavedScript,
+  onSavePermanent,
+  isSavingScript,
+  saveStatus,
+  onOpenCodeEditor,
+  settings,
+  onSettingsChange,
+  result,
+  isLiveBacktestMode,
+  hasPendingBacktest,
+  isRangeRunning,
+  liveStrategyError,
+  onRunBacktest,
+  channels,
+  serverTelegramConfigured,
+  onUpdateChannels,
+  onAddAlert,
+  onTestBrowserAlert,
+  onOpenFullAlertChannels,
+}: FloatingPineStrategyModalProps) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [tab, setTab] = useState<StrategyFloatTab>('params');
+  const [bgOpacity, setBgOpacity] = useState<number>(() => readOpacity());
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+
+  // Snapshot captured on modal open or after save for Revert / Temporary Save UX
+  const [baselineScript, setBaselineScript] = useState<string>(script);
+  const [tempSavedNotice, setTempSavedNotice] = useState<string | null>(null);
+  const [permSavedNotice, setPermSavedNotice] = useState<string | null>(null);
+
+  // Alert tab state
+  const [alertTf, setAlertTf] = useState<Timeframe>(activeTimeframe);
+  const [pineSignal, setPineSignal] = useState<PineSignalFilter>('buy_or_sell');
+  const [confirmOnClose, setConfirmOnClose] = useState<boolean>(true);
+  const [frequency, setFrequency] = useState<AlertFrequency>('every_time');
+  const [useBrowser, setUseBrowser] = useState<boolean>(channels.browserEnabled);
+  const [useSound, setUseSound] = useState<boolean>(channels.soundEnabled);
+  const [useTelegram, setUseTelegram] = useState<boolean>(channels.telegramEnabled);
+  const [useWebhook, setUseWebhook] = useState<boolean>(channels.webhookEnabled);
+  const [useExchange, setUseExchange] = useState<boolean>(channels.exchangeWebhook.enabled);
+  const [alertMessage, setAlertMessage] = useState<string>('');
+  const [submittingAlert, setSubmittingAlert] = useState<boolean>(false);
+  const [alertFeedback, setAlertFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Quick exchange & test state
+  const [showExToken, setShowExToken] = useState<boolean>(false);
+  const [testingMode, setTestingMode] = useState<'telegram' | 'buy' | 'sell' | null>(null);
+  const [testFeedback, setTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const dragRef = useRef<{
+    startMouseX: number;
+    startMouseY: number;
+    startX: number;
+    startY: number;
+  } | null>(null);
+
+  // Position cleanly near left/center-left so right price axis stays open
+  useEffect(() => {
+    if (!open) return;
+    setBaselineScript(script);
+    setTempSavedNotice(null);
+    setPermSavedNotice(null);
+    setAlertFeedback(null);
+    setTestFeedback(null);
+    setAlertTf(activeTimeframe);
+    setUseBrowser(channels.browserEnabled);
+    setUseSound(channels.soundEnabled);
+    setUseTelegram(channels.telegramEnabled);
+    setUseWebhook(channels.webhookEnabled);
+    setUseExchange(channels.exchangeWebhook.enabled);
+
+    setPos((prev) => {
+      if (prev) return prev;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const panelW = Math.min(500, Math.max(340, vw - 24));
+      return {
+        x: Math.max(16, Math.round((vw - panelW) / 2) - 40),
+        y: 72,
+      };
+    });
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(OPACITY_KEY, String(bgOpacity));
+    } catch {
+      // ignore storage errors
+    }
+  }, [bgOpacity]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      if (!dragRef.current) return;
+      const d = dragRef.current;
+      const panelW = panelRef.current?.offsetWidth ?? 500;
+      const maxX = Math.max(12, window.innerWidth - Math.min(panelW, window.innerWidth - 24) - 12);
+      const maxY = Math.max(12, window.innerHeight - 90);
+      const nextX = Math.min(maxX, Math.max(12, d.startX + (e.clientX - d.startMouseX)));
+      const nextY = Math.min(maxY, Math.max(12, d.startY + (e.clientY - d.startMouseY)));
+      setPos({ x: nextX, y: nextY });
+    };
+    const onPointerUp = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+  }, []);
+
+  const detectedParams = useMemo(() => extractPineParameters(script), [script]);
+  const inputAndVarParams = useMemo(
+    () => detectedParams.filter((p) => p.source === 'input' || p.source === 'variable'),
+    [detectedParams]
+  );
+  const indicatorLiteralParams = useMemo(
+    () => detectedParams.filter((p) => p.source === 'indicator'),
+    [detectedParams]
+  );
+
+  const selectedExchangePreset = useMemo(
+    () => getExchangeWebhookPreset(channels.exchangeWebhook.presetId),
+    [channels.exchangeWebhook.presetId]
+  );
+
+  const telegramReady = Boolean(
+    channels.telegramChatId.trim() && (channels.telegramBotToken.trim() || serverTelegramConfigured)
+  );
+  const webhookReady = Boolean(channels.webhookUrl.trim());
+  const exchangeReady = Boolean(channels.exchangeWebhook.webhookUrl.trim());
+  const hasUnsavedDraftChanges = script !== baselineScript;
+
+  const samplePrice = currentPrice && currentPrice > 0 ? currentPrice : 2500;
+  const previewBuyPrice = computeExchangeOrderPrice(
+    samplePrice,
+    'buy',
+    channels.exchangeWebhook.buyOrderType,
+    channels.exchangeWebhook.limitOffsetPct
+  );
+  const previewSellPrice = computeExchangeOrderPrice(
+    samplePrice,
+    'sell',
+    channels.exchangeWebhook.sellOrderType,
+    channels.exchangeWebhook.limitOffsetPct
+  );
+
+  if (!open) return null;
+
+  const leftPx = pos?.x ?? 24;
+  const topPx = pos?.y ?? 72;
+  const opacityPct = Math.round(bgOpacity * 100);
+
+  const surfaceBg = isDark
+    ? `rgba(11, 15, 25, ${bgOpacity})`
+    : `rgba(255, 255, 255, ${Math.min(0.99, bgOpacity + 0.04)})`;
+
+  const inputBaseClass = isDark
+    ? 'bg-slate-950/85 border-slate-700/80 text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/80'
+    : 'bg-white border-slate-300 text-slate-900 placeholder:text-slate-400 focus:border-emerald-500';
+
+  const subtleCardClass = isDark
+    ? 'bg-slate-900/65 border-slate-800/90'
+    : 'bg-slate-50/90 border-slate-200';
+
+  const handleParamChange = (param: DetectedPineParam, nextVal: number | boolean) => {
+    const nextCode = updatePineParameterInCode(script, param, nextVal);
+    if (nextCode !== script) {
+      onScriptChange(nextCode);
+      setTempSavedNotice(null);
+      setPermSavedNotice(null);
+    }
+  };
+
+  const handleRevertToBaseline = () => {
+    onScriptChange(baselineScript);
+    setTempSavedNotice('تغییرات به حالت اولیه بازگردانده شد.');
+    setPermSavedNotice(null);
+  };
+
+  const handleTemporarySave = () => {
+    setBaselineScript(script);
+    if (hasPendingBacktest) {
+      onRunBacktest();
+    }
+    setPermSavedNotice(null);
+    setTempSavedNotice('ذخیره موقت انجام شد — پارامترهای جدید روی چارت و بکتست فعال ماندند.');
+  };
+
+  const handlePermanentSave = async () => {
+    setTempSavedNotice(null);
+    setBaselineScript(script);
+    if (hasPendingBacktest) {
+      onRunBacktest();
+    }
+    await onSavePermanent();
+    setPermSavedNotice('استراتژی با پارامترهای جدید به‌صورت دائمی ذخیره شد.');
+  };
+
+  const updateExchangeConfig = (patch: Partial<ExchangeWebhookConfig>) => {
+    onUpdateChannels({
+      ...channels,
+      exchangeWebhook: {
+        ...channels.exchangeWebhook,
+        ...patch,
+      },
+    });
+  };
+
+  const handleSelectExchangePreset = (nextPresetId: ExchangeWebhookPresetId) => {
+    const nextPreset = getExchangeWebhookPreset(nextPresetId);
+    const currentUrl = channels.exchangeWebhook.webhookUrl.trim();
+    const matchesAnyDefault =
+      !currentUrl || EXCHANGE_WEBHOOK_PRESETS.some((p) => p.defaultUrl && p.defaultUrl === currentUrl);
+    updateExchangeConfig({
+      presetId: nextPresetId,
+      webhookUrl: matchesAnyDefault ? nextPreset.defaultUrl : channels.exchangeWebhook.webhookUrl,
+      customTemplate: '',
+    });
+    setTestFeedback(null);
+  };
+
+  const handleRegisterStrategyAlert = async () => {
+    setAlertFeedback(null);
+
+    if (!useBrowser && !useSound && !useTelegram && !useWebhook && !useExchange) {
+      setAlertFeedback({ ok: false, text: 'حداقل یک کانال ارسال هشدار را انتخاب کنید.' });
+      return;
+    }
+    if (useTelegram && !telegramReady) {
+      setAlertFeedback({ ok: false, text: 'برای تلگرام، ابتدا Chat ID و توکن را در تنظیمات کانال‌ها وارد کنید.' });
+      return;
+    }
+    if (useWebhook && !webhookReady) {
+      setAlertFeedback({ ok: false, text: 'برای وبهوک عمومی، ابتدا آدرس URL را در تنظیمات کانال‌ها وارد کنید.' });
+      return;
+    }
+    if (useExchange) {
+      if (!exchangeReady) {
+        setAlertFeedback({
+          ok: false,
+          text: `ابتدا آدرس Webhook API صرافی ${selectedExchangePreset.shortName} را وارد کنید.`,
+        });
+        return;
+      }
+      const dryRun = renderExchangeWebhookPayload(
+        channels.exchangeWebhook.presetId,
+        channels.exchangeWebhook.customTemplate,
+        {
+          action: 'buy',
+          pairLabel: activePair.displayPair,
+          symbol: activePair.symbol,
+          symbolOverride: channels.exchangeWebhook.symbolOverride,
+          price: samplePrice,
+          timeframe: alertTf,
+          strategyName,
+          signalToken: channels.exchangeWebhook.signalToken || 'tok',
+          botId: channels.exchangeWebhook.botId,
+          orderSize: channels.exchangeWebhook.orderSize,
+          buyOrderType: channels.exchangeWebhook.buyOrderType,
+          sellOrderType: channels.exchangeWebhook.sellOrderType,
+          limitOffsetPct: channels.exchangeWebhook.limitOffsetPct,
+        }
+      );
+      if (!dryRun.ok) {
+        setAlertFeedback({ ok: false, text: dryRun.error });
+        return;
+      }
+    }
+
+    if (useBrowser && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      await requestBrowserNotificationPermission();
+    }
+
+    const finalMsg =
+      alertMessage.trim() || `${strategyName} (${alertTf}) — ${getPineSignalLabelFa(pineSignal)}`;
+
+    setSubmittingAlert(true);
+    const res = await onAddAlert({
+      kind: 'pine',
+      timeframe: alertTf,
+      targetPrice: samplePrice,
+      condition: 'crossing',
+      pineSignal,
+      pineScript: script.trim(),
+      pineName: strategyName,
+      pineAllowShort: settings.allowShort,
+      confirmOnClose,
+      frequency,
+      message: finalMsg,
+      serverEnabled: true,
+      channels: {
+        browser: useBrowser,
+        sound: useSound,
+        telegram: useTelegram,
+        webhook: useWebhook,
+        exchange: useExchange,
+      },
+    });
+    setSubmittingAlert(false);
+
+    if (!res.ok) {
+      setAlertFeedback({ ok: false, text: res.error || 'ثبت آلارم استراتژی ناموفق بود.' });
+      return;
+    }
+
+    setAlertFeedback({
+      ok: true,
+      text: `آلارم ۲۴/۷ استراتژی «${strategyName}» روی تایم‌فریم ${alertTf} فعال شد.`,
+    });
+    setAlertMessage('');
+  };
+
+  const handleTestRemote = async (mode: 'telegram' | 'buy' | 'sell') => {
+    setTestFeedback(null);
+
+    if (mode === 'telegram' && !telegramReady) {
+      setTestFeedback({ ok: false, text: 'ابتدا Chat ID و توکن ربات تلگرام را در تنظیمات کانال‌ها وارد کنید.' });
+      return;
+    }
+    if ((mode === 'buy' || mode === 'sell') && !exchangeReady) {
+      setTestFeedback({
+        ok: false,
+        text: `ابتدا آدرس Webhook API صرافی ${selectedExchangePreset.shortName} را وارد کنید.`,
+      });
+      return;
+    }
+
+    setTestingMode(mode);
+    const action: 'buy' | 'sell' = mode === 'sell' ? 'sell' : 'buy';
+    const activeOrderType: ExchangeOrderType =
+      action === 'sell' ? channels.exchangeWebhook.sellOrderType : channels.exchangeWebhook.buyOrderType;
+
+    const res = await dispatchRemoteAlertChannels({
+      isTest: true,
+      kind: 'pine',
+      signalAction: action,
+      pairLabel: activePair.displayPair,
+      symbol: activePair.symbol,
+      pairId: activePair.id,
+      marketType: activePair.marketType,
+      chainId: activePair.chainId,
+      pairAddress: activePair.pairAddress,
+      timeframe: alertTf,
+      condition: action === 'buy' ? 'crossing_up' : 'crossing_down',
+      targetPrice: samplePrice,
+      triggeredPrice: samplePrice,
+      strategyName,
+      signalSummary:
+        mode === 'telegram'
+          ? `تست آلارم استراتژی ${strategyName} (${alertTf})`
+          : `تست سیگنال ${action.toUpperCase()} (${activeOrderType.toUpperCase()}) از ${strategyName}`,
+      message: `تست سیگنال ${action.toUpperCase()} استراتژی ${strategyName} روی ${activePair.displayPair}`,
+      channels,
+      sendTelegram: mode === 'telegram',
+      sendWebhook: false,
+      sendExchange: mode === 'buy' || mode === 'sell',
+    });
+    setTestingMode(null);
+
+    if (res.error) {
+      setTestFeedback({ ok: false, text: res.error });
+    } else if (mode === 'telegram') {
+      setTestFeedback(
+        res.telegram?.ok
+          ? { ok: true, text: 'پیام تست استراتژی با موفقیت به تلگرام ارسال شد.' }
+          : { ok: false, text: res.telegram?.error || 'ارسال تست تلگرام ناموفق بود.' }
+      );
+    } else {
+      const typeFa = activeOrderType === 'limit' ? 'لیمیت' : 'مارکت';
+      setTestFeedback(
+        res.exchange?.ok
+          ? {
+              ok: true,
+              text: `سیگنال تست ${action.toUpperCase()} (${typeFa}) با موفقیت به ${selectedExchangePreset.shortName} ارسال شد (HTTP ${res.exchange.status ?? 200}).`,
+            }
+          : {
+              ok: false,
+              text:
+                res.exchange?.error ||
+                `ارسال تست ${action.toUpperCase()} به ${selectedExchangePreset.shortName} ناموفق بود.`,
+            }
+      );
+    }
+  };
+
+  const renderParamRow = (param: DetectedPineParam) => {
+    if (param.kind === 'bool') {
+      return (
+        <label
+          key={param.id}
+          className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border cursor-pointer ${subtleCardClass}`}
+        >
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold truncate">{param.label}</div>
+            <div className={`text-[10px] ${isDark ? 'text-slate-500' : 'text-slate-500'}`}>
+              خط {param.lineNumber} · {param.varName}
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(param.value)}
+            onChange={(e) => handleParamChange(param, e.target.checked)}
+            className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
+          />
+        </label>
+      );
+    }
+
+    const numVal = Number(param.value);
+    const dec = param.kind === 'float' ? 2 : 0;
+
+    const applyStep = (delta: number) => {
+      const next = Number((numVal + delta).toFixed(4));
+      if (param.kind === 'int' && next < 1 && param.min >= 1) return;
+      handleParamChange(param, param.kind === 'int' ? Math.round(next) : next);
+    };
+
+    return (
+      <div key={param.id} className={`rounded-lg border px-2.5 py-2 space-y-1.5 ${subtleCardClass}`}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <span className="text-[11.5px] font-bold truncate block">{param.label}</span>
+            <span className={`text-[9.5px] ${isDark ? 'text-slate-500' : 'text-slate-500'}`}>
+              خط {param.lineNumber} · {param.source === 'indicator' ? 'اینتروال اندیکاتور' : param.varName}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0" dir="ltr">
+            <button
+              type="button"
+              onClick={() => applyStep(-param.step)}
+              aria-label={`کاهش ${param.label}`}
+              className={`w-6 h-6 rounded border flex items-center justify-center transition-colors cursor-pointer ${
+                isDark
+                  ? 'border-slate-700 bg-slate-950/80 text-slate-300 hover:bg-slate-800'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <input
+              type="number"
+              dir="ltr"
+              step={param.step}
+              value={Number.isFinite(numVal) ? numVal : 0}
+              onChange={(e) => {
+                const parsed = Number(e.target.value);
+                if (!Number.isFinite(parsed)) return;
+                handleParamChange(param, param.kind === 'int' ? Math.round(parsed) : parsed);
+              }}
+              className={`w-16 px-1.5 py-1 rounded border text-center text-[12px] font-mono-num tabular-nums font-bold outline-none ${inputBaseClass}`}
+            />
+            <button
+              type="button"
+              onClick={() => applyStep(param.step)}
+              aria-label={`افزایش ${param.label}`}
+              className={`w-6 h-6 rounded border flex items-center justify-center transition-colors cursor-pointer ${
+                isDark
+                  ? 'border-slate-700 bg-slate-950/80 text-slate-300 hover:bg-slate-800'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2" dir="ltr">
+          <span className={`text-[9.5px] font-mono-num tabular-nums w-7 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+            {param.min}
+          </span>
+          <input
+            type="range"
+            min={param.min}
+            max={param.max}
+            step={param.step}
+            value={Math.min(param.max, Math.max(param.min, numVal))}
+            onChange={(e) => {
+              const parsed = Number(e.target.value);
+              if (!Number.isFinite(parsed)) return;
+              handleParamChange(param, param.kind === 'int' ? Math.round(parsed) : parsed);
+            }}
+            className="flex-1 h-1.5 accent-emerald-500 cursor-pointer"
+          />
+          <span
+            className={`text-[9.5px] font-mono-num tabular-nums w-9 text-right ${
+              isDark ? 'text-slate-500' : 'text-slate-400'
+            }`}
+          >
+            {dec > 0 ? param.max.toFixed(1) : param.max}
+          </span>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div
+      ref={panelRef}
+      dir="rtl"
+      style={{
+        left: `${leftPx}px`,
+        top: `${topPx}px`,
+        width: 'min(504px, calc(100vw - 24px))',
+        maxHeight: 'min(87vh, 720px)',
+        backgroundColor: surfaceBg,
+      }}
+      className={`fixed z-50 flex flex-col rounded-xl border backdrop-blur-md shadow-2xl overflow-hidden select-none transition-colors ${
+        isDark ? 'border-slate-700/80 text-slate-100' : 'border-slate-300 text-slate-900'
+      }`}
+    >
+      {/* Draggable Header */}
+      <div
+        onPointerDown={(e) => {
+          if ((e.target as HTMLElement).closest('button, input, select')) return;
+          dragRef.current = {
+            startMouseX: e.clientX,
+            startMouseY: e.clientY,
+            startX: leftPx,
+            startY: topPx,
+          };
+        }}
+        className={`flex items-center justify-between gap-2 px-3 py-2 border-b cursor-grab active:cursor-grabbing shrink-0 ${
+          isDark ? 'border-slate-800/90 bg-slate-900/60' : 'border-slate-200 bg-slate-100/80'
+        }`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <GripHorizontal className={`w-4 h-4 shrink-0 ${isDark ? 'text-slate-500' : 'text-slate-400'}`} />
+          <SlidersHorizontal className={`w-4 h-4 shrink-0 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
+          <span className="text-[12.5px] font-bold truncate">تنظیمات استراتژی پاین</span>
+          <span className={`text-[11px] truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+            · {strategyName}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <label
+            title={`شفافیت پنجره: ${opacityPct}%`}
+            className={`hidden sm:flex items-center gap-1 text-[10px] ${
+              isDark ? 'text-slate-400' : 'text-slate-500'
+            }`}
+          >
+            <Droplets className="w-3 h-3" />
+            <input
+              type="range"
+              min={0.35}
+              max={1}
+              step={0.05}
+              value={bgOpacity}
+              onChange={(e) => setBgOpacity(Number(e.target.value))}
+              className="w-12 accent-emerald-500 cursor-pointer"
+            />
+          </label>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="بستن پنجره تنظیمات استراتژی"
+            className={`p-1 rounded-md transition-colors cursor-pointer ${
+              isDark
+                ? 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'
+                : 'text-slate-500 hover:bg-slate-200 hover:text-slate-900'
+            }`}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Live Backtest KPI Strip (Updates immediately while sliding intervals) */}
+      <div
+        className={`px-3 py-2 border-b shrink-0 ${
+          isDark ? 'border-slate-800/90 bg-slate-950/60' : 'border-slate-200 bg-slate-50/90'
+        }`}
+      >
+        {liveStrategyError ? (
+          <div className="flex items-center gap-1.5 text-[11px] text-rose-400 font-medium">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{liveStrategyError}</span>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <div className="grid grid-cols-4 gap-2 flex-1 min-w-0">
+              <div className="min-w-0">
+                <div className={`text-[9.5px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>سود خالص</div>
+                <div
+                  dir="ltr"
+                  className={`text-[12px] font-mono-num tabular-nums font-bold truncate ${
+                    (result?.metrics.netProfitPct ?? 0) >= 0
+                      ? isDark
+                        ? 'text-emerald-400'
+                        : 'text-emerald-600'
+                      : isDark
+                        ? 'text-rose-400'
+                        : 'text-rose-600'
+                  }`}
+                >
+                  {result
+                    ? `${result.metrics.netProfitPct >= 0 ? '+' : ''}${result.metrics.netProfitPct.toFixed(2)}%`
+                    : '—'}
+                </div>
+              </div>
+
+              <div className="min-w-0">
+                <div className={`text-[9.5px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>نرخ برد</div>
+                <div dir="ltr" className="text-[12px] font-mono-num tabular-nums font-bold truncate">
+                  {result ? `${result.metrics.winRate.toFixed(1)}%` : '—'}
+                </div>
+              </div>
+
+              <div className="min-w-0">
+                <div className={`text-[9.5px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>معاملات</div>
+                <div dir="ltr" className="text-[12px] font-mono-num tabular-nums font-bold truncate">
+                  {result ? result.metrics.totalTrades : '—'}
+                </div>
+              </div>
+
+              <div className="min-w-0">
+                <div className={`text-[9.5px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>افت / PF</div>
+                <div dir="ltr" className="text-[11.5px] font-mono-num tabular-nums font-semibold truncate">
+                  {result
+                    ? `${result.metrics.maxDrawdownPct.toFixed(1)}% / ${
+                        Number.isFinite(result.metrics.profitFactor)
+                          ? result.metrics.profitFactor.toFixed(2)
+                          : '∞'
+                      }`
+                    : '—'}
+                </div>
+              </div>
+            </div>
+
+            {(!isLiveBacktestMode || hasPendingBacktest) && (
+              <button
+                type="button"
+                disabled={isRangeRunning}
+                onClick={onRunBacktest}
+                className={`px-2.5 py-1.5 rounded-md text-[10.5px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition-colors disabled:opacity-50 ${
+                  isDark
+                    ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                }`}
+              >
+                <Play className="w-3 h-3" />
+                {isRangeRunning ? 'اجرا...' : 'بکتست'}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Tabs */}
+      <div
+        className={`grid grid-cols-2 border-b shrink-0 text-[11.5px] font-semibold ${
+          isDark ? 'border-slate-800/90 bg-slate-950/35' : 'border-slate-200 bg-slate-50/80'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => setTab('params')}
+          className={`py-2 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+            tab === 'params'
+              ? isDark
+                ? 'border-emerald-400 text-emerald-300 bg-emerald-500/5'
+                : 'border-emerald-600 text-emerald-700 bg-emerald-50/70'
+              : isDark
+                ? 'border-transparent text-slate-400 hover:text-slate-200'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          تنظیمات و اینتروال‌ها ({detectedParams.length})
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setTab('alerts')}
+          className={`py-2 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+            tab === 'alerts'
+              ? isDark
+                ? 'border-amber-400 text-amber-300 bg-amber-500/5'
+                : 'border-amber-600 text-amber-700 bg-amber-50/70'
+              : isDark
+                ? 'border-transparent text-slate-400 hover:text-slate-200'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <BellRing className="w-3.5 h-3.5" />
+          آلارم و صرافی (تست)
+        </button>
+      </div>
+
+      {/* Scrollable Body */}
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-3 select-text">
+        {tab === 'params' && (
+          <>
+            {/* Quick Strategy Selector + Open Code Editor */}
+            <div className="flex items-center gap-2">
+              <select
+                value={activeSavedScriptId ? `saved:${activeSavedScriptId}` : `preset:${activePresetId}`}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val.startsWith('saved:')) {
+                    const found = savedScripts.find((s) => `saved:${s.id}` === val);
+                    if (found) {
+                      onSelectSavedScript(found);
+                      setBaselineScript(found.code);
+                    }
+                  } else if (val.startsWith('preset:')) {
+                    const found = STRATEGY_PRESETS.find((p) => `preset:${p.id}` === val);
+                    if (found) {
+                      onSelectPreset(found);
+                      setBaselineScript(found.code);
+                    }
+                  }
+                }}
+                className={`flex-1 px-2.5 py-1.5 rounded-lg border text-[11.5px] font-semibold outline-none ${inputBaseClass}`}
+              >
+                {savedScripts.length > 0 && (
+                  <optgroup label="استراتژی‌های ذخیره‌شده شما">
+                    {savedScripts.map((s) => (
+                      <option key={s.id} value={`saved:${s.id}`}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                <optgroup label="استراتژی‌های آماده ETHLab">
+                  {STRATEGY_PRESETS.map((p) => (
+                    <option key={p.id} value={`preset:${p.id}`}>
+                      {p.name}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+
+              <button
+                type="button"
+                onClick={onOpenCodeEditor}
+                title="باز کردن ویرایشگر کد پاین‌اسکریپت"
+                className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer transition-colors whitespace-nowrap ${
+                  isDark
+                    ? 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                کد پاین
+              </button>
+            </div>
+
+            {/* Auto-Detected Parameters */}
+            {detectedParams.length === 0 ? (
+              <div className={`rounded-lg border p-5 text-center space-y-2 ${subtleCardClass}`}>
+                <SlidersHorizontal className={`w-6 h-6 mx-auto ${isDark ? 'text-slate-600' : 'text-slate-400'}`} />
+                <p className={`text-[12px] font-semibold ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
+                  پارامتر عددی یا ورودی قابل تغییر در این کد پیدا نشد
+                </p>
+                <p className={`text-[11px] leading-relaxed ${isDark ? 'text-slate-500' : 'text-slate-500'}`}>
+                  از <span dir="ltr" className="font-mono-num">input.int()</span>،{' '}
+                  <span dir="ltr" className="font-mono-num">input.float()</span> یا اعداد دوره در{' '}
+                  <span dir="ltr" className="font-mono-num">ta.ema / ta.rsi / ta.macd</span> استفاده کنید تا خودکار اینجا ظاهر شوند.
+                </p>
+                <button
+                  type="button"
+                  onClick={onOpenCodeEditor}
+                  className={`px-3 py-1.5 rounded-md border text-[11px] font-semibold cursor-pointer ${
+                    isDark
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                      : 'border-emerald-500 bg-emerald-50 text-emerald-700'
+                  }`}
+                >
+                  باز کردن ویرایشگر کد
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {inputAndVarParams.length > 0 && (
+                  <div className="space-y-2">
+                    <div className={`text-[10.5px] font-bold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                      ورودی‌ها و پارامترهای استراتژی (تغییر زنده روی چارت و بکتست)
+                    </div>
+                    <div className="space-y-2">{inputAndVarParams.map(renderParamRow)}</div>
+                  </div>
+                )}
+
+                {indicatorLiteralParams.length > 0 && (
+                  <div className="space-y-2">
+                    <div className={`text-[10.5px] font-bold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                      اینتروال‌های اندیکاتور تشخیص‌داده‌شده در کد
+                    </div>
+                    <div className="space-y-2">{indicatorLiteralParams.map(renderParamRow)}</div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Stop Loss, Take Profit & Multi-Type Trailing Stop (Live Chart + Live Backtest) */}
+            {(() => {
+              const fixedSlOn =
+                settings.stopLossEnabled !== undefined
+                  ? settings.stopLossEnabled
+                  : settings.stopLossPct > 0;
+              const tpOn =
+                settings.takeProfitEnabled !== undefined
+                  ? settings.takeProfitEnabled
+                  : settings.takeProfitPct > 0;
+              const trailOn = Boolean(settings.trailingStopEnabled);
+              const trailType: TrailingStopType = settings.trailingStopType ?? 'percent';
+              const showRiskOnChart = settings.showRiskLevelsOnChart !== false;
+              const liveRisk = result?.liveRiskLevels ?? null;
+
+              const trailTypeOptions: { id: TrailingStopType; label: string; hint: string }[] = [
+                { id: 'percent', label: 'درصدی (%)', hint: 'فاصله ثابت درصدی از سقف/کف جدید' },
+                { id: 'atr', label: 'ATR (چندلیر)', hint: 'متحرک بر اساس نوسان واقعی بازار (ATR)' },
+                { id: 'swing', label: 'سویینگ (Swing)', hint: 'دنبال‌کننده کف/سقف N کندل اخیر' },
+                { id: 'step', label: 'پله‌ای / سربه‌سر', hint: 'قفل سود مرحله‌ای پس از رسیدن به حد فعال‌سازی' },
+                { id: 'parabolic', label: 'پارابولیک (SAR)', hint: 'استاپ شتاب‌دار مطابق روند قیمت' },
+              ];
+
+              const activeTrailHint =
+                trailTypeOptions.find((t) => t.id === trailType)?.hint ?? '';
+
+              return (
+                <div className={`rounded-lg border p-2.5 space-y-2.5 ${subtleCardClass}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Shield className={`w-3.5 h-3.5 ${isDark ? 'text-amber-400' : 'text-amber-600'}`} />
+                      <span className={`text-[11px] font-bold ${isDark ? 'text-slate-200' : 'text-slate-800'}`}>
+                        حد ضرر، حد سود و استاپ تریل (زنده روی چارت و بکتست)
+                      </span>
+                    </div>
+
+                    <label className="flex items-center gap-1 text-[10px] font-semibold cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={showRiskOnChart}
+                        onChange={(e) =>
+                          onSettingsChange({ ...settings, showRiskLevelsOnChart: e.target.checked })
+                        }
+                        className="accent-amber-500"
+                      />
+                      <span className={isDark ? 'text-slate-400' : 'text-slate-600'}>نمایش روی چارت</span>
+                    </label>
+                  </div>
+
+                  {/* Quick Stop Mode Selector: Fixed Only / Trailing Only / Both */}
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSettingsChange({
+                          ...settings,
+                          stopLossEnabled: true,
+                          stopLossPct: settings.stopLossPct > 0 ? settings.stopLossPct : 2.5,
+                          trailingStopEnabled: false,
+                        })
+                      }
+                      className={`py-1 px-1.5 rounded-md border text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                        fixedSlOn && !trailOn
+                          ? isDark
+                            ? 'border-rose-500/60 bg-rose-500/15 text-rose-300'
+                            : 'border-rose-500 bg-rose-50 text-rose-700'
+                          : isDark
+                            ? 'border-slate-700/80 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                            : 'border-slate-300 bg-white text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      فقط استاپ ثابت
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSettingsChange({
+                          ...settings,
+                          stopLossEnabled: false,
+                          trailingStopEnabled: true,
+                          trailingStopPct: settings.trailingStopPct ?? 2.0,
+                        })
+                      }
+                      className={`py-1 px-1.5 rounded-md border text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                        !fixedSlOn && trailOn
+                          ? isDark
+                            ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                            : 'border-amber-500 bg-amber-50 text-amber-700'
+                          : isDark
+                            ? 'border-slate-700/80 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                            : 'border-slate-300 bg-white text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      فقط استاپ تریل
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSettingsChange({
+                          ...settings,
+                          stopLossEnabled: true,
+                          stopLossPct: settings.stopLossPct > 0 ? settings.stopLossPct : 3.0,
+                          trailingStopEnabled: true,
+                          trailingStopPct: settings.trailingStopPct ?? 2.0,
+                        })
+                      }
+                      className={`py-1 px-1.5 rounded-md border text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                        fixedSlOn && trailOn
+                          ? isDark
+                            ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                            : 'border-emerald-500 bg-emerald-50 text-emerald-700'
+                          : isDark
+                            ? 'border-slate-700/80 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                            : 'border-slate-300 bg-white text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      ثابت + تریل همزمان
+                    </button>
+                  </div>
+
+                  {/* Fixed Stop Loss & Take Profit */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div
+                      className={`rounded-md border p-2 space-y-1.5 ${
+                        fixedSlOn
+                          ? isDark
+                            ? 'border-rose-500/35 bg-rose-500/5'
+                            : 'border-rose-300 bg-rose-50/50'
+                          : isDark
+                            ? 'border-slate-800 bg-slate-950/40 opacity-70'
+                            : 'border-slate-200 bg-slate-100/60 opacity-75'
+                      }`}
+                    >
+                      <label className="flex items-center justify-between gap-1.5 cursor-pointer">
+                        <span className="flex items-center gap-1.5 text-[10.5px] font-bold">
+                          <input
+                            type="checkbox"
+                            checked={fixedSlOn}
+                            onChange={(e) =>
+                              onSettingsChange({
+                                ...settings,
+                                stopLossEnabled: e.target.checked,
+                                stopLossPct:
+                                  e.target.checked && settings.stopLossPct <= 0
+                                    ? 2.5
+                                    : settings.stopLossPct,
+                              })
+                            }
+                            className="accent-rose-500"
+                          />
+                          <span>حد ضرر ثابت (SL)</span>
+                        </span>
+                        <span dir="ltr" className="text-[10.5px] font-mono-num tabular-nums font-bold text-rose-400">
+                          {fixedSlOn ? `${settings.stopLossPct.toFixed(1)}%` : 'خاموش'}
+                        </span>
+                      </label>
+                      {fixedSlOn && (
+                        <div className="flex items-center gap-1.5" dir="ltr">
+                          <input
+                            type="range"
+                            min={0.2}
+                            max={20}
+                            step={0.1}
+                            value={Math.min(20, Math.max(0.2, settings.stopLossPct || 2.5))}
+                            onChange={(e) =>
+                              onSettingsChange({
+                                ...settings,
+                                stopLossEnabled: true,
+                                stopLossPct: Number(e.target.value),
+                              })
+                            }
+                            className="flex-1 h-1.5 accent-rose-500 cursor-pointer"
+                          />
+                          <input
+                            type="number"
+                            min={0.1}
+                            max={90}
+                            step={0.1}
+                            value={settings.stopLossPct}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v) && v >= 0 && v <= 90) {
+                                onSettingsChange({
+                                  ...settings,
+                                  stopLossEnabled: v > 0,
+                                  stopLossPct: v,
+                                });
+                              }
+                            }}
+                            className={`w-14 px-1 py-0.5 rounded border text-center text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      className={`rounded-md border p-2 space-y-1.5 ${
+                        tpOn
+                          ? isDark
+                            ? 'border-emerald-500/35 bg-emerald-500/5'
+                            : 'border-emerald-300 bg-emerald-50/50'
+                          : isDark
+                            ? 'border-slate-800 bg-slate-950/40 opacity-70'
+                            : 'border-slate-200 bg-slate-100/60 opacity-75'
+                      }`}
+                    >
+                      <label className="flex items-center justify-between gap-1.5 cursor-pointer">
+                        <span className="flex items-center gap-1.5 text-[10.5px] font-bold">
+                          <input
+                            type="checkbox"
+                            checked={tpOn}
+                            onChange={(e) =>
+                              onSettingsChange({
+                                ...settings,
+                                takeProfitEnabled: e.target.checked,
+                                takeProfitPct:
+                                  e.target.checked && settings.takeProfitPct <= 0
+                                    ? 5.0
+                                    : settings.takeProfitPct,
+                              })
+                            }
+                            className="accent-emerald-500"
+                          />
+                          <span>حد سود (TP)</span>
+                        </span>
+                        <span dir="ltr" className="text-[10.5px] font-mono-num tabular-nums font-bold text-emerald-400">
+                          {tpOn ? `${settings.takeProfitPct.toFixed(1)}%` : 'خاموش'}
+                        </span>
+                      </label>
+                      {tpOn && (
+                        <div className="flex items-center gap-1.5" dir="ltr">
+                          <input
+                            type="range"
+                            min={0.3}
+                            max={40}
+                            step={0.1}
+                            value={Math.min(40, Math.max(0.3, settings.takeProfitPct || 5.0))}
+                            onChange={(e) =>
+                              onSettingsChange({
+                                ...settings,
+                                takeProfitEnabled: true,
+                                takeProfitPct: Number(e.target.value),
+                              })
+                            }
+                            className="flex-1 h-1.5 accent-emerald-500 cursor-pointer"
+                          />
+                          <input
+                            type="number"
+                            min={0.1}
+                            max={500}
+                            step={0.1}
+                            value={settings.takeProfitPct}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v) && v >= 0 && v <= 500) {
+                                onSettingsChange({
+                                  ...settings,
+                                  takeProfitEnabled: v > 0,
+                                  takeProfitPct: v,
+                                });
+                              }
+                            }}
+                            className={`w-14 px-1 py-0.5 rounded border text-center text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Trailing Stop Toggle & Multi-Type Settings */}
+                  <div
+                    className={`rounded-md border p-2 space-y-2 ${
+                      trailOn
+                        ? isDark
+                          ? 'border-amber-500/40 bg-amber-500/5'
+                          : 'border-amber-300 bg-amber-50/50'
+                        : isDark
+                          ? 'border-slate-800 bg-slate-950/40'
+                          : 'border-slate-200 bg-slate-100/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-1.5 text-[11px] font-bold cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={trailOn}
+                          onChange={(e) =>
+                            onSettingsChange({
+                              ...settings,
+                              trailingStopEnabled: e.target.checked,
+                              trailingStopType: settings.trailingStopType ?? 'percent',
+                              trailingStopPct: settings.trailingStopPct ?? 2.0,
+                            })
+                          }
+                          className="accent-amber-500"
+                        />
+                        <TrendingUp className="w-3.5 h-3.5 text-amber-400" />
+                        <span>استاپ تریل / متحرک (Trailing Stop)</span>
+                      </label>
+                      <span className={`text-[10px] font-semibold ${trailOn ? 'text-amber-400' : 'text-slate-500'}`}>
+                        {trailOn ? (fixedSlOn ? 'فعال + استاپ ثابت' : 'فعال') : 'غیرفعال'}
+                      </span>
+                    </div>
+
+                    {trailOn && (
+                      <div className="space-y-2 pt-0.5">
+                        {/* Trailing Stop Type Selector */}
+                        <div className="grid grid-cols-5 gap-1">
+                          {trailTypeOptions.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() =>
+                                onSettingsChange({
+                                  ...settings,
+                                  trailingStopType: opt.id,
+                                })
+                              }
+                              className={`py-1 px-1 rounded border text-[9.5px] font-bold transition-colors cursor-pointer truncate ${
+                                trailType === opt.id
+                                  ? isDark
+                                    ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                                    : 'border-amber-500 bg-amber-100 text-amber-900'
+                                  : isDark
+                                    ? 'border-slate-700/80 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                                    : 'border-slate-300 bg-white text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className={`text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                          {activeTrailHint}
+                        </div>
+
+                        {/* Contextual Parameters per Trailing Type */}
+                        {trailType === 'percent' && (
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[10px]">
+                                <span className={isDark ? 'text-slate-400' : 'text-slate-600'}>فاصله تریل (%)</span>
+                                <span dir="ltr" className="font-mono-num font-bold text-amber-400">
+                                  {(settings.trailingStopPct ?? 2.0).toFixed(1)}%
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5" dir="ltr">
+                                <input
+                                  type="range"
+                                  min={0.2}
+                                  max={20}
+                                  step={0.1}
+                                  value={Math.min(20, Math.max(0.2, settings.trailingStopPct ?? 2.0))}
+                                  onChange={(e) =>
+                                    onSettingsChange({ ...settings, trailingStopPct: Number(e.target.value) })
+                                  }
+                                  className="flex-1 h-1.5 accent-amber-500 cursor-pointer"
+                                />
+                                <input
+                                  type="number"
+                                  min={0.1}
+                                  max={50}
+                                  step={0.1}
+                                  value={settings.trailingStopPct ?? 2.0}
+                                  onChange={(e) => {
+                                    const v = Number(e.target.value);
+                                    if (Number.isFinite(v) && v >= 0.05 && v <= 50) {
+                                      onSettingsChange({ ...settings, trailingStopPct: v });
+                                    }
+                                  }}
+                                  className={`w-14 px-1 py-0.5 rounded border text-center text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[10px]">
+                                <span className={isDark ? 'text-slate-400' : 'text-slate-600'}>شروع از سود (%)</span>
+                                <span dir="ltr" className="font-mono-num font-semibold">
+                                  {(settings.trailingActivationPct ?? 0).toFixed(1)}%
+                                </span>
+                              </div>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0}
+                                max={100}
+                                step={0.1}
+                                value={settings.trailingActivationPct ?? 0}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0 && v <= 100) {
+                                    onSettingsChange({ ...settings, trailingActivationPct: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-0.5 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {trailType === 'atr' && (
+                          <div className="grid grid-cols-3 gap-2">
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                دوره ATR
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={2}
+                                max={100}
+                                step={1}
+                                value={settings.trailingAtrPeriod ?? 14}
+                                onChange={(e) => {
+                                  const v = Math.round(Number(e.target.value));
+                                  if (Number.isFinite(v) && v >= 2 && v <= 100) {
+                                    onSettingsChange({ ...settings, trailingAtrPeriod: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                ضریب ATR (×)
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0.3}
+                                max={15}
+                                step={0.1}
+                                value={settings.trailingAtrMult ?? 2.5}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0.2 && v <= 15) {
+                                    onSettingsChange({ ...settings, trailingAtrMult: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                شروع از سود (%)
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0}
+                                max={100}
+                                step={0.1}
+                                value={settings.trailingActivationPct ?? 0}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0 && v <= 100) {
+                                    onSettingsChange({ ...settings, trailingActivationPct: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {trailType === 'swing' && (
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                تعداد کندل سویینگ (Lookback)
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={2}
+                                max={120}
+                                step={1}
+                                value={settings.trailingSwingLookback ?? 10}
+                                onChange={(e) => {
+                                  const v = Math.round(Number(e.target.value));
+                                  if (Number.isFinite(v) && v >= 2 && v <= 120) {
+                                    onSettingsChange({ ...settings, trailingSwingLookback: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                شروع از سود (%)
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0}
+                                max={100}
+                                step={0.1}
+                                value={settings.trailingActivationPct ?? 0}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0 && v <= 100) {
+                                    onSettingsChange({ ...settings, trailingActivationPct: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {trailType === 'step' && (
+                          <div className="grid grid-cols-3 gap-2">
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                فعال‌سازی (%)
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0}
+                                max={100}
+                                step={0.1}
+                                value={settings.trailingActivationPct ?? 1.5}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0 && v <= 100) {
+                                    onSettingsChange({ ...settings, trailingActivationPct: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                گام پله (%)
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0.1}
+                                max={30}
+                                step={0.1}
+                                value={settings.trailingStepPct ?? 1.0}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0.05 && v <= 30) {
+                                    onSettingsChange({ ...settings, trailingStepPct: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                فاصله قفل (%)
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0.1}
+                                max={30}
+                                step={0.1}
+                                value={settings.trailingStopPct ?? 1.5}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0.05 && v <= 30) {
+                                    onSettingsChange({ ...settings, trailingStopPct: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {trailType === 'parabolic' && (
+                          <div className="grid grid-cols-3 gap-2">
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                گام SAR
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0.002}
+                                max={0.2}
+                                step={0.005}
+                                value={settings.trailingSarStep ?? 0.02}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0.002 && v <= 0.2) {
+                                    onSettingsChange({ ...settings, trailingSarStep: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                حداکثر SAR
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0.02}
+                                max={0.5}
+                                step={0.02}
+                                value={settings.trailingSarMax ?? 0.2}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0.02 && v <= 0.5) {
+                                    onSettingsChange({ ...settings, trailingSarMax: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                            <div className="space-y-0.5">
+                              <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                شروع از سود (%)
+                              </label>
+                              <input
+                                type="number"
+                                dir="ltr"
+                                min={0}
+                                max={100}
+                                step={0.1}
+                                value={settings.trailingActivationPct ?? 0}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0 && v <= 100) {
+                                    onSettingsChange({ ...settings, trailingActivationPct: v });
+                                  }
+                                }}
+                                className={`w-full px-2 py-1 rounded border text-[11px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Active Open Position Live Levels Summary */}
+                  {liveRisk && (
+                    <div
+                      className={`rounded-md border px-2 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px] ${
+                        isDark
+                          ? 'border-slate-700/80 bg-slate-950/75'
+                          : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      <span
+                        className={`font-bold ${
+                          liveRisk.direction === 'long' ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        پوزیشن باز ({liveRisk.direction === 'long' ? 'Long' : 'Short'})
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 font-mono-num tabular-nums" dir="ltr">
+                        <span className={isDark ? 'text-slate-300' : 'text-slate-700'}>
+                          Entry: {formatAssetPrice(liveRisk.entryPrice)}
+                        </span>
+                        {liveRisk.fixedStopPrice !== null && (
+                          <span className="text-rose-400">
+                            SL: {formatAssetPrice(liveRisk.fixedStopPrice)}
+                          </span>
+                        )}
+                        {liveRisk.trailingStopPrice !== null && (
+                          <span className="text-amber-400 font-bold">
+                            Trail: {formatAssetPrice(liveRisk.trailingStopPrice)}
+                          </span>
+                        )}
+                        {liveRisk.takeProfitPrice !== null && (
+                          <span className="text-emerald-400">
+                            TP: {formatAssetPrice(liveRisk.takeProfitPrice)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Quick Backtest Execution Settings */}
+            <div className={`rounded-lg border p-2.5 space-y-2 ${subtleCardClass}`}>
+              <div className={`text-[10.5px] font-bold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                تنظیمات سریع بکتست زنده
+              </div>
+              <div className="grid grid-cols-3 gap-2 items-end">
+                <div className="space-y-0.5">
+                  <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                    سرمایه ($)
+                  </label>
+                  <input
+                    type="number"
+                    dir="ltr"
+                    min={100}
+                    step={500}
+                    value={settings.initialCapital}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 10) {
+                        onSettingsChange({ ...settings, initialCapital: v });
+                      }
+                    }}
+                    className={`w-full px-2 py-1 rounded border text-[11.5px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                  />
+                </div>
+
+                <div className="space-y-0.5">
+                  <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                    کارمزد (%)
+                  </label>
+                  <input
+                    type="number"
+                    dir="ltr"
+                    min={0}
+                    max={5}
+                    step={0.01}
+                    value={settings.commissionPct}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 0 && v <= 5) {
+                        onSettingsChange({ ...settings, commissionPct: v });
+                      }
+                    }}
+                    className={`w-full px-2 py-1 rounded border text-[11.5px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                  />
+                </div>
+
+                <label className="flex items-center gap-1.5 pb-1 text-[11px] font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.allowShort}
+                    onChange={(e) => onSettingsChange({ ...settings, allowShort: e.target.checked })}
+                    className="accent-emerald-500"
+                  />
+                  <span>معاملات Short</span>
+                </label>
+              </div>
+            </div>
+
+            {(tempSavedNotice || permSavedNotice) && (
+              <div
+                className={`flex items-center gap-1.5 text-[11px] font-medium ${
+                  isDark ? 'text-emerald-400' : 'text-emerald-700'
+                }`}
+              >
+                <Check className="w-3.5 h-3.5 shrink-0" />
+                <span>{permSavedNotice || tempSavedNotice}</span>
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === 'alerts' && (
+          <div className="space-y-3">
+            {/* Strategy Alert Conditions */}
+            <div className={`rounded-lg border p-2.5 space-y-2.5 ${subtleCardClass}`}>
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-2 space-y-1">
+                  <label className={`block text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                    نوع سیگنال استراتژی
+                  </label>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'buy_or_sell', label: 'خرید و فروش' },
+                        { id: 'buy', label: 'فقط Buy' },
+                        { id: 'sell', label: 'فقط Sell' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setPineSignal(opt.id)}
+                        className={`py-1.5 px-1.5 rounded-md border text-[10.5px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                          pineSignal === opt.id
+                            ? opt.id === 'buy'
+                              ? isDark
+                                ? 'border-emerald-400/80 bg-emerald-500/15 text-emerald-300'
+                                : 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                              : opt.id === 'sell'
+                                ? isDark
+                                  ? 'border-rose-400/80 bg-rose-500/15 text-rose-300'
+                                  : 'border-rose-500 bg-rose-50 text-rose-800'
+                                : isDark
+                                  ? 'border-amber-400/80 bg-amber-500/15 text-amber-300'
+                                  : 'border-amber-500 bg-amber-50 text-amber-800'
+                            : isDark
+                              ? 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                              : 'border-slate-200 bg-white text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className={`block text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                    تایم‌فریم
+                  </label>
+                  <select
+                    dir="ltr"
+                    value={alertTf}
+                    onChange={(e) => setAlertTf(e.target.value as Timeframe)}
+                    className={`w-full px-2 py-1.5 rounded-md border text-[11.5px] font-mono-num font-bold outline-none ${inputBaseClass}`}
+                  >
+                    {ALERT_TIMEFRAMES.map((tf) => (
+                      <option key={tf} value={tf}>
+                        {tf}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmOnClose}
+                    onChange={(e) => setConfirmOnClose(e.target.checked)}
+                    className="accent-amber-500"
+                  />
+                  <span>تایید در بسته شدن کندل</span>
+                </label>
+
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      { id: 'every_time', label: 'هر بار سیگنال' },
+                      { id: 'once', label: 'فقط یک‌بار' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setFrequency(opt.id)}
+                      className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold cursor-pointer ${
+                        frequency === opt.id
+                          ? isDark
+                            ? 'border-sky-400/70 bg-sky-500/15 text-sky-300'
+                            : 'border-sky-500 bg-sky-50 text-sky-700'
+                          : isDark
+                            ? 'border-slate-800 text-slate-400'
+                            : 'border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className={`flex items-center gap-1.5 text-[10px] ${isDark ? 'text-emerald-400/90' : 'text-emerald-700'}`}>
+                <Server className="w-3 h-3 shrink-0" />
+                <span>با ثبت آلارم، این استراتژی با پارامترهای فعلی به‌صورت ۲۴ ساعته روی سرور اجرا می‌شود.</span>
+              </div>
+            </div>
+
+            {/* Channel Toggles */}
+            <div className={`rounded-lg border p-2.5 space-y-2 ${subtleCardClass}`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className={`text-[11px] font-bold ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
+                  کانال‌های ارسال آلارم
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenFullAlertChannels}
+                  className={`text-[10.5px] font-semibold underline underline-offset-2 cursor-pointer ${
+                    isDark ? 'text-amber-400 hover:text-amber-300' : 'text-amber-700 hover:text-amber-800'
+                  }`}
+                >
+                  قالب JSON و تنظیمات کامل
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                <label className={`flex items-center gap-2 px-2 py-1.5 rounded-lg border cursor-pointer ${
+                  useBrowser
+                    ? isDark ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-200' : 'border-emerald-400 bg-emerald-50 text-emerald-800'
+                    : isDark ? 'border-slate-800 bg-slate-950/50 text-slate-400' : 'border-slate-200 bg-white text-slate-600'
+                }`}>
+                  <input type="checkbox" checked={useBrowser} onChange={(e) => setUseBrowser(e.target.checked)} className="accent-emerald-500" />
+                  <Globe className="w-3.5 h-3.5 shrink-0" />
+                  <span>مرورگر</span>
+                </label>
+
+                <label className={`flex items-center gap-2 px-2 py-1.5 rounded-lg border cursor-pointer ${
+                  useSound
+                    ? isDark ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-200' : 'border-emerald-400 bg-emerald-50 text-emerald-800'
+                    : isDark ? 'border-slate-800 bg-slate-950/50 text-slate-400' : 'border-slate-200 bg-white text-slate-600'
+                }`}>
+                  <input type="checkbox" checked={useSound} onChange={(e) => setUseSound(e.target.checked)} className="accent-emerald-500" />
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>زنگ آلارم</span>
+                </label>
+
+                <label className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border cursor-pointer ${
+                  useTelegram
+                    ? isDark ? 'border-sky-500/50 bg-sky-500/10 text-sky-200' : 'border-sky-400 bg-sky-50 text-sky-800'
+                    : isDark ? 'border-slate-800 bg-slate-950/50 text-slate-400' : 'border-slate-200 bg-white text-slate-600'
+                }`}>
+                  <span className="flex items-center gap-1.5">
+                    <input type="checkbox" checked={useTelegram} onChange={(e) => setUseTelegram(e.target.checked)} className="accent-sky-500" />
+                    <Send className="w-3.5 h-3.5 shrink-0" />
+                    <span>تلگرام</span>
+                  </span>
+                  <span className={`text-[9.5px] ${telegramReady ? 'text-emerald-400' : 'text-amber-400'}`}>
+                    {telegramReady ? 'آماده' : 'تنظیم‌نشده'}
+                  </span>
+                </label>
+
+                <label className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border cursor-pointer ${
+                  useWebhook
+                    ? isDark ? 'border-violet-500/50 bg-violet-500/10 text-violet-200' : 'border-violet-400 bg-violet-50 text-violet-800'
+                    : isDark ? 'border-slate-800 bg-slate-950/50 text-slate-400' : 'border-slate-200 bg-white text-slate-600'
+                }`}>
+                  <span className="flex items-center gap-1.5">
+                    <input type="checkbox" checked={useWebhook} onChange={(e) => setUseWebhook(e.target.checked)} className="accent-violet-500" />
+                    <Webhook className="w-3.5 h-3.5 shrink-0" />
+                    <span>وبهوک</span>
+                  </span>
+                  <span className={`text-[9.5px] ${webhookReady ? 'text-emerald-400' : 'text-amber-400'}`}>
+                    {webhookReady ? 'آماده' : 'تنظیم‌نشده'}
+                  </span>
+                </label>
+
+                <label className={`col-span-2 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer ${
+                  useExchange
+                    ? isDark ? 'border-amber-500/60 bg-amber-500/12 text-amber-200' : 'border-amber-500 bg-amber-50 text-amber-900'
+                    : isDark ? 'border-slate-800 bg-slate-950/50 text-slate-400' : 'border-slate-200 bg-white text-slate-600'
+                }`}>
+                  <span className="flex items-center gap-2">
+                    <input type="checkbox" checked={useExchange} onChange={(e) => setUseExchange(e.target.checked)} className="accent-amber-500" />
+                    <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="font-semibold">ارسال خودکار به صرافی ({selectedExchangePreset.shortName})</span>
+                  </span>
+                  <span className={`text-[9.5px] font-semibold ${exchangeReady ? 'text-emerald-400' : 'text-amber-400'}`}>
+                    {exchangeReady ? `${selectedExchangePreset.shortName} آماده` : 'تنظیم‌نشده'}
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            {/* Exchange Signal Bot + Buy/Sell Market & Limit Order Controls */}
+            <div className={`rounded-lg border p-2.5 space-y-2.5 ${subtleCardClass}`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11.5px] font-bold flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  صرافی و نوع سفارش (Market / Limit)
+                </span>
+                <span className={`text-[10px] font-mono-num ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                  {selectedExchangePreset.shortName}
+                </span>
+              </div>
+
+              {/* Exchange Preset Grid (includes MEXC) */}
+              <div className="grid grid-cols-4 gap-1">
+                {EXCHANGE_WEBHOOK_PRESETS.map((preset) => {
+                  const active = channels.exchangeWebhook.presetId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handleSelectExchangePreset(preset.id)}
+                      className={`py-1 px-1 rounded-md border text-[10px] font-bold transition-colors cursor-pointer truncate ${
+                        active
+                          ? isDark
+                            ? 'border-amber-400/80 bg-amber-500/15 text-amber-300'
+                            : 'border-amber-500 bg-amber-50 text-amber-800'
+                          : isDark
+                            ? 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                            : 'border-slate-200 bg-white text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {preset.shortName}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Buy & Sell Order Type (Market vs Limit) */}
+              <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-1">
+                  <span className={`block text-[10px] font-semibold ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
+                    نوع سفارش خرید (Buy)
+                  </span>
+                  <div className="grid grid-cols-2 gap-1">
+                    {(['market', 'limit'] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => updateExchangeConfig({ buyOrderType: t })}
+                        className={`py-1 rounded border text-[10.5px] font-bold cursor-pointer transition-colors ${
+                          channels.exchangeWebhook.buyOrderType === t
+                            ? isDark
+                              ? 'border-emerald-400/80 bg-emerald-500/15 text-emerald-300'
+                              : 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                            : isDark
+                              ? 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                              : 'border-slate-200 bg-white text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {t === 'market' ? 'مارکت' : 'لیمیت'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <span className={`block text-[10px] font-semibold ${isDark ? 'text-rose-400' : 'text-rose-700'}`}>
+                    نوع سفارش فروش (Sell)
+                  </span>
+                  <div className="grid grid-cols-2 gap-1">
+                    {(['market', 'limit'] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => updateExchangeConfig({ sellOrderType: t })}
+                        className={`py-1 rounded border text-[10.5px] font-bold cursor-pointer transition-colors ${
+                          channels.exchangeWebhook.sellOrderType === t
+                            ? isDark
+                              ? 'border-rose-400/80 bg-rose-500/15 text-rose-300'
+                              : 'border-rose-500 bg-rose-50 text-rose-800'
+                            : isDark
+                              ? 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                              : 'border-slate-200 bg-white text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {t === 'market' ? 'مارکت' : 'لیمیت'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Limit Offset % when either Buy or Sell is Limit */}
+              {(channels.exchangeWebhook.buyOrderType === 'limit' ||
+                channels.exchangeWebhook.sellOrderType === 'limit') && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className={isDark ? 'text-slate-400 font-semibold' : 'text-slate-600 font-semibold'}>
+                      فاصله قیمت لیمیت (%) — ۰ = قیمت دقیق سیگنال
+                    </span>
+                    <span dir="ltr" className={`font-mono-num tabular-nums ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
+                      Buy ${formatAssetPrice(previewBuyPrice)} / Sell ${formatAssetPrice(previewSellPrice)}
+                    </span>
+                  </div>
+                  <input
+                    type="number"
+                    dir="ltr"
+                    step={0.05}
+                    min={-10}
+                    max={10}
+                    value={channels.exchangeWebhook.limitOffsetPct}
+                    onChange={(e) =>
+                      updateExchangeConfig({ limitOffsetPct: clampLimitOffsetPct(e.target.value) })
+                    }
+                    className={`w-full px-2.5 py-1 rounded-md border text-[11.5px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
+                  />
+                </div>
+              )}
+
+              {/* Quick Webhook URL + Token + Size */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className={`text-[10px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                    آدرس Webhook API ({selectedExchangePreset.shortName})
+                  </label>
+                  {selectedExchangePreset.defaultUrl && (
+                    <button
+                      type="button"
+                      onClick={() => updateExchangeConfig({ webhookUrl: selectedExchangePreset.defaultUrl })}
+                      className={`text-[10px] font-semibold underline underline-offset-2 cursor-pointer ${
+                        isDark ? 'text-amber-400 hover:text-amber-300' : 'text-amber-700 hover:text-amber-800'
+                      }`}
+                    >
+                      آدرس رسمی
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="url"
+                  dir="ltr"
+                  value={channels.exchangeWebhook.webhookUrl}
+                  onChange={(e) => updateExchangeConfig({ webhookUrl: e.target.value })}
+                  placeholder={selectedExchangePreset.urlPlaceholder}
+                  className={`w-full px-2.5 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
+                />
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  <div className="col-span-2 relative">
+                    <input
+                      type={showExToken ? 'text' : 'password'}
+                      dir="ltr"
+                      value={channels.exchangeWebhook.signalToken}
+                      onChange={(e) => updateExchangeConfig({ signalToken: e.target.value })}
+                      placeholder={selectedExchangePreset.tokenPlaceholder}
+                      className={`w-full pl-7 pr-2 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowExToken((v) => !v)}
+                      aria-label="نمایش یا مخفی کردن توکن"
+                      className={`absolute left-1.5 top-1/2 -translate-y-1/2 p-0.5 cursor-pointer ${
+                        isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      {showExToken ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={channels.exchangeWebhook.orderSize}
+                    onChange={(e) => updateExchangeConfig({ orderSize: e.target.value })}
+                    placeholder="حجم: 10"
+                    title="حجم / درصد سفارش"
+                    className={`w-full px-2 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Optional Custom Message */}
+            <input
+              type="text"
+              value={alertMessage}
+              onChange={(e) => setAlertMessage(e.target.value)}
+              maxLength={240}
+              placeholder={`متن پیام اختیاری — پیش‌فرض: ${strategyName} (${alertTf})`}
+              className={`w-full px-2.5 py-1.5 rounded-lg border text-[11.5px] outline-none ${inputBaseClass}`}
+            />
+
+            {alertFeedback && (
+              <p
+                className={`text-[11px] font-medium ${
+                  alertFeedback.ok
+                    ? isDark
+                      ? 'text-emerald-400'
+                      : 'text-emerald-700'
+                    : isDark
+                      ? 'text-rose-400'
+                      : 'text-rose-600'
+                }`}
+              >
+                {alertFeedback.text}
+              </p>
+            )}
+
+            <button
+              type="button"
+              disabled={submittingAlert}
+              onClick={() => void handleRegisterStrategyAlert()}
+              className={`w-full py-2.5 px-4 rounded-lg text-[12px] font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 ${
+                isDark
+                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                  : 'bg-amber-600 hover:bg-amber-700 text-white'
+              }`}
+            >
+              <Bell className="w-4 h-4" />
+              {submittingAlert ? 'در حال ثبت روی سرور...' : 'ثبت آلارم ۲۴/۷ این استراتژی'}
+            </button>
+
+            {/* Live Alert Test Section */}
+            <div className={`rounded-lg border p-2.5 space-y-2 ${subtleCardClass}`}>
+              <div className={`text-[10.5px] font-bold ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
+                تست زنده آلارم و سفارش صرافی
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={onTestBrowserAlert}
+                  className={`py-1.5 px-2 rounded-md border text-[10.5px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                    isDark
+                      ? 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  تست مرورگر و صدا
+                </button>
+                <button
+                  type="button"
+                  disabled={testingMode !== null}
+                  onClick={() => void handleTestRemote('telegram')}
+                  className={`py-1.5 px-2 rounded-md border text-[10.5px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors disabled:opacity-50 ${
+                    isDark
+                      ? 'border-sky-500/50 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
+                      : 'border-sky-500 bg-sky-50 text-sky-700 hover:bg-sky-100'
+                  }`}
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {testingMode === 'telegram' ? 'ارسال...' : 'تست تلگرام'}
+                </button>
+                <button
+                  type="button"
+                  disabled={testingMode !== null}
+                  onClick={() => void handleTestRemote('buy')}
+                  className={`py-1.5 px-2 rounded-md border text-[10.5px] font-semibold cursor-pointer transition-colors disabled:opacity-50 ${
+                    isDark
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                      : 'border-emerald-500 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                  }`}
+                >
+                  {testingMode === 'buy'
+                    ? 'در حال ارسال...'
+                    : `تست Buy (${channels.exchangeWebhook.buyOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
+                </button>
+                <button
+                  type="button"
+                  disabled={testingMode !== null}
+                  onClick={() => void handleTestRemote('sell')}
+                  className={`py-1.5 px-2 rounded-md border text-[10.5px] font-semibold cursor-pointer transition-colors disabled:opacity-50 ${
+                    isDark
+                      ? 'border-rose-500/50 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
+                      : 'border-rose-500 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                  }`}
+                >
+                  {testingMode === 'sell'
+                    ? 'در حال ارسال...'
+                    : `تست Sell (${channels.exchangeWebhook.sellOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
+                </button>
+              </div>
+              {testFeedback && (
+                <p
+                  className={`text-[10.5px] font-medium ${
+                    testFeedback.ok
+                      ? isDark
+                        ? 'text-emerald-400'
+                        : 'text-emerald-700'
+                      : isDark
+                        ? 'text-rose-400'
+                        : 'text-rose-600'
+                  }`}
+                >
+                  {testFeedback.text}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Persistent Action Footer: Revert, Temporary Save, Save, Close */}
+      <div
+        className={`px-3 py-2.5 border-t shrink-0 flex items-center justify-between gap-2 flex-wrap ${
+          isDark ? 'border-slate-800/90 bg-slate-900/70' : 'border-slate-200 bg-slate-100/90'
+        }`}
+      >
+        <div className="flex items-center gap-1.5">
+          {hasUnsavedDraftChanges && (
+            <button
+              type="button"
+              onClick={handleRevertToBaseline}
+              title="بازگردانی تغییرات به حالت قبل از ویرایش"
+              className={`px-2 py-1.5 rounded-md border text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
+                isDark
+                  ? 'border-slate-700 text-slate-300 hover:bg-slate-800'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              بازگردانی
+            </button>
+          )}
+          <span className={`text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+            {isSavingScript
+              ? 'در حال ذخیره...'
+              : saveStatus === 'saved' || saveStatus === 'just_saved'
+                ? 'ذخیره‌شده'
+                : 'تغییرات زنده فعال'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleTemporarySave}
+            className={`px-2.5 py-1.5 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+              isDark
+                ? 'border-sky-500/50 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
+                : 'border-sky-500 bg-sky-50 text-sky-700 hover:bg-sky-100'
+            }`}
+          >
+            ذخیره موقت
+          </button>
+
+          <button
+            type="button"
+            disabled={isSavingScript || isGuestLocked}
+            title={isGuestLocked ? 'برای ذخیره دائمی ابتدا وارد حساب شوید' : 'ذخیره دائمی استراتژی'}
+            onClick={() => void handlePermanentSave()}
+            className={`px-3 py-1.5 rounded-md text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50 ${
+              isDark
+                ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+            }`}
+          >
+            <Save className="w-3.5 h-3.5" />
+            ذخیره
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className={`px-2.5 py-1.5 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+              isDark
+                ? 'border-slate-700 bg-slate-950/60 text-slate-300 hover:bg-slate-800'
+                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            بستن
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

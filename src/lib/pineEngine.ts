@@ -5,7 +5,7 @@ import type {
   ChartMarker,
   PlotLine,
   TradeRecord,
-} from '../types/market';
+} from '../types/market.ts';
 
 type SeriesVal = Float64Array; // length === candles.length, NaN for unavailable
 type BoolSeries = Uint8Array; // 0 or 1 for compact memory & speed at 300k bars
@@ -324,6 +324,352 @@ function shiftSeries(src: SeriesVal, offset: number): SeriesVal {
     out.set(src.subarray(0, n - k), k);
   }
   return out;
+}
+
+function calcWMA(src: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const out = new Float64Array(n).fill(NaN);
+  const len = Math.max(1, Math.round(length));
+  const denom = (len * (len + 1)) / 2;
+  for (let i = len - 1; i < n; i++) {
+    let weighted = 0;
+    let ok = true;
+    for (let j = 0; j < len; j++) {
+      const v = src[i - len + 1 + j];
+      if (!Number.isFinite(v)) {
+        ok = false;
+        break;
+      }
+      weighted += v * (j + 1);
+    }
+    if (ok) out[i] = weighted / denom;
+  }
+  return out;
+}
+
+function calcHMA(src: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const len = Math.max(4, Math.round(length));
+  const halfLen = Math.max(2, Math.floor(len / 2));
+  const sqrtLen = Math.max(2, Math.round(Math.sqrt(len)));
+  const wmaHalf = calcWMA(src, halfLen);
+  const wmaFull = calcWMA(src, len);
+  const diff = new Float64Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(wmaHalf[i]) && Number.isFinite(wmaFull[i])) {
+      diff[i] = 2 * wmaHalf[i] - wmaFull[i];
+    }
+  }
+  return calcWMA(diff, sqrtLen);
+}
+
+function calcVWAP(
+  times: Float64Array,
+  high: SeriesVal,
+  low: SeriesVal,
+  close: SeriesVal,
+  volume: SeriesVal
+): SeriesVal {
+  const n = close.length;
+  const out = new Float64Array(n).fill(NaN);
+  let curDay = -1;
+  let cumPV = 0;
+  let cumV = 0;
+  for (let i = 0; i < n; i++) {
+    const day = Math.floor(times[i] / 86400);
+    if (day !== curDay) {
+      curDay = day;
+      cumPV = 0;
+      cumV = 0;
+    }
+    const tp = (high[i] + low[i] + close[i]) / 3;
+    const v = Number.isFinite(volume[i]) ? volume[i] : 0;
+    cumPV += tp * v;
+    cumV += v;
+    out[i] = cumV > 0 ? cumPV / cumV : tp;
+  }
+  return out;
+}
+
+function calcSuperTrend(
+  high: SeriesVal,
+  low: SeriesVal,
+  close: SeriesVal,
+  factor: number,
+  atrPeriod: number
+): [SeriesVal, SeriesVal] {
+  const n = close.length;
+  const atr = calcATR(high, low, close, atrPeriod);
+  const finalUpper = new Float64Array(n).fill(NaN);
+  const finalLower = new Float64Array(n).fill(NaN);
+  const st = new Float64Array(n).fill(NaN);
+  const dirArr = new Float64Array(n).fill(1);
+  let dir = 1;
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(atr[i])) continue;
+    const hl2 = (high[i] + low[i]) * 0.5;
+    const basicUpper = hl2 + factor * atr[i];
+    const basicLower = hl2 - factor * atr[i];
+    if (i === 0 || !Number.isFinite(finalUpper[i - 1])) {
+      finalUpper[i] = basicUpper;
+      finalLower[i] = basicLower;
+      dir = close[i] >= hl2 ? 1 : -1;
+    } else {
+      finalUpper[i] =
+        basicUpper < finalUpper[i - 1] || close[i - 1] > finalUpper[i - 1]
+          ? basicUpper
+          : finalUpper[i - 1];
+      finalLower[i] =
+        basicLower > finalLower[i - 1] || close[i - 1] < finalLower[i - 1]
+          ? basicLower
+          : finalLower[i - 1];
+      if (dir === 1 && close[i] < finalLower[i]) dir = -1;
+      else if (dir === -1 && close[i] > finalUpper[i]) dir = 1;
+    }
+    st[i] = dir === 1 ? finalLower[i] : finalUpper[i];
+    dirArr[i] = dir;
+  }
+  return [st, dirArr];
+}
+
+function calcPSAR(
+  high: SeriesVal,
+  low: SeriesVal,
+  close: SeriesVal,
+  start: number,
+  inc: number,
+  maxStep: number
+): SeriesVal {
+  const n = close.length;
+  const sar = new Float64Array(n).fill(NaN);
+  if (n < 2) return sar;
+  let isUp = close[1] >= close[0];
+  let af = start;
+  let ep = isUp ? high[0] : low[0];
+  let currSar = isUp ? low[0] : high[0];
+  for (let i = 1; i < n; i++) {
+    currSar = currSar + af * (ep - currSar);
+    if (isUp) {
+      currSar = i >= 2 ? Math.min(currSar, low[i - 1], low[i - 2]) : Math.min(currSar, low[i - 1]);
+      if (low[i] < currSar) {
+        isUp = false;
+        currSar = ep;
+        ep = low[i];
+        af = start;
+      } else if (high[i] > ep) {
+        ep = high[i];
+        af = Math.min(maxStep, af + inc);
+      }
+    } else {
+      currSar = i >= 2 ? Math.max(currSar, high[i - 1], high[i - 2]) : Math.max(currSar, high[i - 1]);
+      if (high[i] > currSar) {
+        isUp = true;
+        currSar = ep;
+        ep = high[i];
+        af = start;
+      } else if (low[i] < ep) {
+        ep = low[i];
+        af = Math.min(maxStep, af + inc);
+      }
+    }
+    sar[i] = currSar;
+  }
+  return sar;
+}
+
+function calcStoch(src: SeriesVal, high: SeriesVal, low: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const out = new Float64Array(n).fill(NaN);
+  const hi = calcHighest(high, length);
+  const lo = calcLowest(low, length);
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(hi[i]) && Number.isFinite(lo[i]) && Number.isFinite(src[i])) {
+      const span = hi[i] - lo[i];
+      out[i] = span > 0 ? ((src[i] - lo[i]) / span) * 100 : 50;
+    }
+  }
+  return out;
+}
+
+function calcCCI(src: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const len = Math.max(2, Math.round(length));
+  const mean = calcSMA(src, len);
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = len - 1; i < n; i++) {
+    const m = mean[i];
+    if (!Number.isFinite(m)) continue;
+    let mad = 0;
+    for (let j = i - len + 1; j <= i; j++) mad += Math.abs(src[j] - m);
+    mad /= len;
+    out[i] = mad > 0 ? (src[i] - m) / (0.015 * mad) : 0;
+  }
+  return out;
+}
+
+function calcWPR(high: SeriesVal, low: SeriesVal, close: SeriesVal, length: number): SeriesVal {
+  const n = close.length;
+  const out = new Float64Array(n).fill(NaN);
+  const hi = calcHighest(high, length);
+  const lo = calcLowest(low, length);
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(hi[i]) && Number.isFinite(lo[i])) {
+      const span = hi[i] - lo[i];
+      out[i] = span > 0 ? ((hi[i] - close[i]) / span) * -100 : -50;
+    }
+  }
+  return out;
+}
+
+function calcDMI(
+  high: SeriesVal,
+  low: SeriesVal,
+  close: SeriesVal,
+  diLen: number,
+  adxSmooth: number
+): [SeriesVal, SeriesVal, SeriesVal] {
+  const n = close.length;
+  const len = Math.max(2, Math.round(diLen));
+  const sm = Math.max(2, Math.round(adxSmooth));
+  const atr = calcATR(high, low, close, len);
+  const plusDm = new Float64Array(n);
+  const minusDm = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    const up = high[i] - high[i - 1];
+    const down = low[i - 1] - low[i];
+    plusDm[i] = up > down && up > 0 ? up : 0;
+    minusDm[i] = down > up && down > 0 ? down : 0;
+  }
+  const smPlus = calcRMA(plusDm, len);
+  const smMinus = calcRMA(minusDm, len);
+  const plusDi = new Float64Array(n).fill(NaN);
+  const minusDi = new Float64Array(n).fill(NaN);
+  const dx = new Float64Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(atr[i]) && atr[i] > 0 && Number.isFinite(smPlus[i]) && Number.isFinite(smMinus[i])) {
+      plusDi[i] = (100 * smPlus[i]) / atr[i];
+      minusDi[i] = (100 * smMinus[i]) / atr[i];
+      const denom = plusDi[i] + minusDi[i];
+      dx[i] = denom > 0 ? (100 * Math.abs(plusDi[i] - minusDi[i])) / denom : 0;
+    }
+  }
+  return [plusDi, minusDi, calcRMA(dx, sm)];
+}
+
+function calcOBV(close: SeriesVal, volume: SeriesVal): SeriesVal {
+  const n = close.length;
+  const out = new Float64Array(n);
+  if (n === 0) return out;
+  out[0] = Number.isFinite(volume[0]) ? volume[0] : 0;
+  for (let i = 1; i < n; i++) {
+    const v = Number.isFinite(volume[i]) ? volume[i] : 0;
+    if (close[i] > close[i - 1]) out[i] = out[i - 1] + v;
+    else if (close[i] < close[i - 1]) out[i] = out[i - 1] - v;
+    else out[i] = out[i - 1];
+  }
+  return out;
+}
+
+function calcMFI(src: SeriesVal, volume: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const len = Math.max(2, Math.round(length));
+  const pos = new Float64Array(n);
+  const neg = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    const mf = src[i] * (Number.isFinite(volume[i]) ? volume[i] : 0);
+    if (src[i] > src[i - 1]) pos[i] = mf;
+    else if (src[i] < src[i - 1]) neg[i] = mf;
+  }
+  const out = new Float64Array(n).fill(NaN);
+  let sumPos = 0;
+  let sumNeg = 0;
+  for (let i = 1; i < n; i++) {
+    sumPos += pos[i];
+    sumNeg += neg[i];
+    if (i > len) {
+      sumPos -= pos[i - len];
+      sumNeg -= neg[i - len];
+    }
+    if (i >= len) {
+      out[i] = sumNeg === 0 ? 100 : 100 - 100 / (1 + sumPos / sumNeg);
+    }
+  }
+  return out;
+}
+
+function calcCMF(
+  high: SeriesVal,
+  low: SeriesVal,
+  close: SeriesVal,
+  volume: SeriesVal,
+  length: number
+): SeriesVal {
+  const n = close.length;
+  const len = Math.max(2, Math.round(length));
+  const mfv = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const span = high[i] - low[i];
+    const mult = span > 0 ? (close[i] - low[i] - (high[i] - close[i])) / span : 0;
+    mfv[i] = mult * (Number.isFinite(volume[i]) ? volume[i] : 0);
+  }
+  const out = new Float64Array(n).fill(NaN);
+  let sumMfv = 0;
+  let sumVol = 0;
+  for (let i = 0; i < n; i++) {
+    sumMfv += mfv[i];
+    sumVol += Number.isFinite(volume[i]) ? volume[i] : 0;
+    if (i >= len) {
+      sumMfv -= mfv[i - len];
+      sumVol -= Number.isFinite(volume[i - len]) ? volume[i - len] : 0;
+    }
+    if (i >= len - 1) {
+      out[i] = sumVol > 0 ? sumMfv / sumVol : 0;
+    }
+  }
+  return out;
+}
+
+function calcPivots(
+  times: Float64Array,
+  high: SeriesVal,
+  low: SeriesVal,
+  close: SeriesVal
+): [SeriesVal, SeriesVal, SeriesVal] {
+  const n = close.length;
+  const pArr = new Float64Array(n).fill(NaN);
+  const r1Arr = new Float64Array(n).fill(NaN);
+  const s1Arr = new Float64Array(n).fill(NaN);
+  let curDay = -1;
+  let dayH = -Infinity;
+  let dayL = Infinity;
+  let dayC = NaN;
+  let prevP = NaN;
+  let prevR1 = NaN;
+  let prevS1 = NaN;
+  for (let i = 0; i < n; i++) {
+    const day = Math.floor(times[i] / 86400);
+    if (day !== curDay) {
+      if (curDay !== -1 && Number.isFinite(dayH) && Number.isFinite(dayL) && Number.isFinite(dayC)) {
+        prevP = (dayH + dayL + dayC) / 3;
+        prevR1 = 2 * prevP - dayL;
+        prevS1 = 2 * prevP - dayH;
+      }
+      curDay = day;
+      dayH = high[i];
+      dayL = low[i];
+      dayC = close[i];
+    } else {
+      if (high[i] > dayH) dayH = high[i];
+      if (low[i] < dayL) dayL = low[i];
+      dayC = close[i];
+    }
+    if (Number.isFinite(prevP)) {
+      pArr[i] = prevP;
+      r1Arr[i] = prevR1;
+      s1Arr[i] = prevS1;
+    }
+  }
+  return [pArr, r1Arr, s1Arr];
 }
 
 // ---------------- Expression Tokenizer & Parser ----------------
@@ -841,6 +1187,120 @@ class ExprEvaluator {
       return { kind: 'tuple', items: [basis, upper, lower] };
     }
 
+    if (name === 'ta.wma' || name === 'wma') {
+      return { kind: 'series', data: calcWMA(this.toSeries(args[0]), this.toScalar(args[1])) };
+    }
+
+    if (name === 'ta.hma' || name === 'hma') {
+      return { kind: 'series', data: calcHMA(this.toSeries(args[0]), this.toScalar(args[1])) };
+    }
+
+    if (name === 'ta.vwap' || name === 'vwap') {
+      const existing = this.env.get('ta.vwap');
+      if (existing && existing.kind === 'series') return existing;
+      throw new Error('داده VWAP در دسترس نیست');
+    }
+
+    if (name === 'ta.supertrend' || name === 'supertrend') {
+      const factor = this.toScalar(args[0]);
+      const atrPeriod = this.toScalar(args[1]);
+      const h = this.toSeries(this.env.get('high')!);
+      const l = this.toSeries(this.env.get('low')!);
+      const c = this.toSeries(this.env.get('close')!);
+      const [st, dir] = calcSuperTrend(h, l, c, factor, atrPeriod);
+      return { kind: 'tuple', items: [st, dir] };
+    }
+
+    if (name === 'ta.sar' || name === 'sar') {
+      const start = this.toScalar(args[0]);
+      const inc = this.toScalar(args[1]);
+      const maxS = this.toScalar(args[2]);
+      const h = this.toSeries(this.env.get('high')!);
+      const l = this.toSeries(this.env.get('low')!);
+      const c = this.toSeries(this.env.get('close')!);
+      return { kind: 'series', data: calcPSAR(h, l, c, start, inc, maxS) };
+    }
+
+    if (name === 'ta.stoch' || name === 'stoch') {
+      const src = this.toSeries(args[0]);
+      const h = this.toSeries(args[1]);
+      const l = this.toSeries(args[2]);
+      const len = this.toScalar(args[3]);
+      return { kind: 'series', data: calcStoch(src, h, l, len) };
+    }
+
+    if (name === 'ta.cci' || name === 'cci') {
+      return { kind: 'series', data: calcCCI(this.toSeries(args[0]), this.toScalar(args[1])) };
+    }
+
+    if (name === 'ta.wpr' || name === 'wpr') {
+      const h = this.toSeries(this.env.get('high')!);
+      const l = this.toSeries(this.env.get('low')!);
+      const c = this.toSeries(this.env.get('close')!);
+      return { kind: 'series', data: calcWPR(h, l, c, this.toScalar(args[0])) };
+    }
+
+    if (name === 'ta.dmi' || name === 'dmi') {
+      const diLen = this.toScalar(args[0]);
+      const adxSmooth = args[1] ? this.toScalar(args[1]) : diLen;
+      const h = this.toSeries(this.env.get('high')!);
+      const l = this.toSeries(this.env.get('low')!);
+      const c = this.toSeries(this.env.get('close')!);
+      const [pdi, mdi, adx] = calcDMI(h, l, c, diLen, adxSmooth);
+      return { kind: 'tuple', items: [pdi, mdi, adx] };
+    }
+
+    if (name === 'ta.mfi' || name === 'mfi') {
+      const src = this.toSeries(args[0]);
+      const len = this.toScalar(args[1]);
+      const vol = this.toSeries(this.env.get('volume')!);
+      return { kind: 'series', data: calcMFI(src, vol, len) };
+    }
+
+    if (name === 'ta.cmf' || name === 'cmf') {
+      const len = this.toScalar(args[0]);
+      const h = this.toSeries(this.env.get('high')!);
+      const l = this.toSeries(this.env.get('low')!);
+      const c = this.toSeries(this.env.get('close')!);
+      const vol = this.toSeries(this.env.get('volume')!);
+      return { kind: 'series', data: calcCMF(h, l, c, vol, len) };
+    }
+
+    if (name === 'ta.kc' || name === 'kc') {
+      const src = this.toSeries(args[0]);
+      const len = this.toScalar(args[1]);
+      const mult = this.toScalar(args[2]);
+      const h = this.toSeries(this.env.get('high')!);
+      const l = this.toSeries(this.env.get('low')!);
+      const c = this.toSeries(this.env.get('close')!);
+      const mid = calcEMA(src, len);
+      const atr = calcATR(h, l, c, len);
+      const upper = new Float64Array(this.n);
+      const lower = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) {
+        upper[i] = mid[i] + mult * atr[i];
+        lower[i] = mid[i] - mult * atr[i];
+      }
+      return { kind: 'tuple', items: [mid, upper, lower] };
+    }
+
+    if (name === 'ta.pivots' || name === 'pivots') {
+      const tVal = this.env.get('__times');
+      const times = tVal && tVal.kind === 'series' ? tVal.data : new Float64Array(this.n);
+      const h = this.toSeries(this.env.get('high')!);
+      const l = this.toSeries(this.env.get('low')!);
+      const c = this.toSeries(this.env.get('close')!);
+      const [p, r1, s1] = calcPivots(times, h, l, c);
+      return { kind: 'tuple', items: [p, r1, s1] };
+    }
+
+    if (name === 'math.sqrt' || name === 'sqrt') {
+      const s = this.toSeries(args[0]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = Math.sqrt(Math.max(0, s[i]));
+      return { kind: 'series', data: out };
+    }
+
     if (name === 'math.abs' || name === 'abs') {
       const s = this.toSeries(args[0]);
       const out = new Float64Array(this.n);
@@ -1019,7 +1479,7 @@ export interface BacktestRunOptions {
   maxTrades?: number;
 }
 
-interface SeriesColumns {
+export interface SeriesColumns {
   times: Float64Array;
   open: Float64Array;
   high: Float64Array;
@@ -1094,6 +1554,21 @@ export function runPineBacktestFromBuffer(
   return runPineBacktestCore(script, { times, open, high, low, close, volume }, settings, options);
 }
 
+/**
+ * Direct column-oriented backtester avoiding intermediate packed-buffer duplication on 3M+ bars.
+ */
+export function runPineBacktestFromColumns(
+  script: string,
+  cols: SeriesColumns,
+  settings: BacktestSettings,
+  options?: BacktestRunOptions
+): BacktestResult {
+  if (!cols || cols.close.length < 30) {
+    return emptyResult('استراتژی', 'در بازه تاریخی انتخاب‌شده کندل کافی برای بکتست وجود ندارد.');
+  }
+  return runPineBacktestCore(script, cols, settings, options);
+}
+
 function runPineBacktestCore(
   script: string,
   cols: SeriesColumns,
@@ -1123,6 +1598,7 @@ function runPineBacktestCore(
   }
 
   const env = new Map<string, EvalValue>([
+    ['__times', { kind: 'series', data: times }],
     ['open', { kind: 'series', data: open }],
     ['high', { kind: 'series', data: high }],
     ['low', { kind: 'series', data: low }],
@@ -1131,6 +1607,8 @@ function runPineBacktestCore(
     ['hl2', { kind: 'series', data: hl2 }],
     ['hlc3', { kind: 'series', data: hlc3 }],
     ['ohlc4', { kind: 'series', data: ohlc4 }],
+    ['ta.vwap', { kind: 'series', data: calcVWAP(times, high, low, close, volume) }],
+    ['ta.obv', { kind: 'series', data: calcOBV(close, volume) }],
   ]);
 
   let strategyName = 'استراتژی سفارشی';
@@ -1313,14 +1791,93 @@ function runPineBacktestCore(
     entryBar: number;
     quantity: number;
     entryCommission: number;
+    highestPrice: number;
+    lowestPrice: number;
+    fixedStopPrice: number | null;
+    takeProfitPrice: number | null;
+    trailingStopPrice: number | null;
+    trailingActivated: boolean;
+    sarAf: number;
+    sarEp: number;
+    stepLevel: number;
   }
 
   const portfolio: { position: OpenPosition | null } = { position: null };
 
   const commRate = Math.max(0, settings.commissionPct) / 100;
-  const slRate = Math.max(0, settings.stopLossPct) / 100;
-  const tpRate = Math.max(0, settings.takeProfitPct) / 100;
-  const posSizeFraction = Math.min(1, Math.max(0.05, settings.positionSizePct / 100));
+  const fixedSlEnabled =
+    settings.stopLossEnabled !== undefined ? settings.stopLossEnabled : settings.stopLossPct > 0;
+  const tpEnabled =
+    settings.takeProfitEnabled !== undefined ? settings.takeProfitEnabled : settings.takeProfitPct > 0;
+  const slRate = fixedSlEnabled ? Math.max(0, settings.stopLossPct) / 100 : 0;
+  const tpRate = tpEnabled ? Math.max(0, settings.takeProfitPct) / 100 : 0;
+  const posSizeFraction = Math.min(1, Math.max(0.01, settings.positionSizePct / 100));
+  const posSizeMode = settings.positionSizeMode === 'fixed_usd' ? 'fixed_usd' : 'percent';
+  const posSizeUsd = Math.max(1, Number(settings.positionSizeUsd ?? settings.initialCapital * posSizeFraction));
+  const compoundProfit = Boolean(settings.compoundProfit);
+
+  const trailEnabled = Boolean(settings.trailingStopEnabled);
+  const trailType = settings.trailingStopType ?? 'percent';
+  const trailPctRate = Math.max(0.05, Number(settings.trailingStopPct ?? 2.0)) / 100;
+  const trailActRate = Math.max(0, Number(settings.trailingActivationPct ?? 0)) / 100;
+  const trailAtrPeriod = Math.max(2, Math.min(200, Math.round(Number(settings.trailingAtrPeriod ?? 14))));
+  const trailAtrMult = Math.max(0.2, Math.min(20, Number(settings.trailingAtrMult ?? 2.5)));
+  const trailSwingLookback = Math.max(2, Math.min(200, Math.round(Number(settings.trailingSwingLookback ?? 10))));
+  const trailStepRate = Math.max(0.05, Number(settings.trailingStepPct ?? 1.0)) / 100;
+  const trailSarStep = Math.max(0.002, Math.min(0.2, Number(settings.trailingSarStep ?? 0.02)));
+  const trailSarMax = Math.max(trailSarStep, Math.min(0.5, Number(settings.trailingSarMax ?? 0.2)));
+  const shouldEmitRiskPlots =
+    includePlots &&
+    settings.showRiskLevelsOnChart !== false &&
+    (slRate > 0 || tpRate > 0 || trailEnabled);
+
+  // Precompute ATR series only when ATR/Chandelier trailing stop is active
+  let atrSeries: Float64Array | null = null;
+  if (trailEnabled && trailType === 'atr') {
+    atrSeries = new Float64Array(n);
+    let rma = 0;
+    for (let i = 0; i < n; i++) {
+      const tr =
+        i === 0
+          ? high[i] - low[i]
+          : Math.max(
+              high[i] - low[i],
+              Math.abs(high[i] - close[i - 1]),
+              Math.abs(low[i] - close[i - 1])
+            );
+      if (i < trailAtrPeriod) {
+        rma += tr;
+        atrSeries[i] = rma / (i + 1);
+      } else if (i === trailAtrPeriod) {
+        rma = (rma + tr) / (trailAtrPeriod + 1);
+        atrSeries[i] = rma;
+      } else {
+        rma = (rma * (trailAtrPeriod - 1) + tr) / trailAtrPeriod;
+        atrSeries[i] = rma;
+      }
+    }
+  }
+
+  const fixedSlPlot = shouldEmitRiskPlots && slRate > 0 ? new Float64Array(n).fill(NaN) : null;
+  const trailPlot = shouldEmitRiskPlots && trailEnabled ? new Float64Array(n).fill(NaN) : null;
+  const tpPlot = shouldEmitRiskPlots && tpRate > 0 ? new Float64Array(n).fill(NaN) : null;
+
+  const computeSwingLevel = (dir: 'long' | 'short', barIdx: number): number => {
+    const start = Math.max(0, barIdx - trailSwingLookback + 1);
+    if (dir === 'long') {
+      let minL = low[start];
+      for (let k = start + 1; k <= barIdx; k++) {
+        if (low[k] < minL) minL = low[k];
+      }
+      return minL;
+    } else {
+      let maxH = high[start];
+      for (let k = start + 1; k <= barIdx; k++) {
+        if (high[k] > maxH) maxH = high[k];
+      }
+      return maxH;
+    }
+  };
 
   const closePosition = (
     exitPrice: number,
@@ -1368,13 +1925,13 @@ function runPineBacktestCore(
       exitReason: reason,
     });
 
-    if (includeMarkers && (reason === 'حد سود' || reason === 'حد ضرر')) {
+    if (includeMarkers && (reason === 'حد سود' || reason === 'حد ضرر' || reason === 'استاپ تریل')) {
       markers.push({
         time: exitTime,
         position: pos.direction === 'long' ? 'aboveBar' : 'belowBar',
-        color: reason === 'حد سود' ? '#10B981' : '#F43F5E',
+        color: reason === 'حد سود' ? '#10B981' : reason === 'استاپ تریل' ? '#F59E0B' : '#F43F5E',
         shape: 'circle',
-        text: reason === 'حد سود' ? 'TP' : 'SL',
+        text: reason === 'حد سود' ? 'TP' : reason === 'استاپ تریل' ? 'TSL' : 'SL',
       });
     }
 
@@ -1383,9 +1940,48 @@ function runPineBacktestCore(
 
   const openPosition = (direction: 'long' | 'short', price: number, time: number, barIdx: number) => {
     if (equity <= 0 || price <= 0) return;
-    const capitalToUse = equity * posSizeFraction;
+    let capitalToUse: number;
+    if (posSizeMode === 'fixed_usd') {
+      const baseStake = compoundProfit
+        ? posSizeUsd + Math.max(0, equity - settings.initialCapital)
+        : posSizeUsd;
+      capitalToUse = Math.min(equity, Math.max(1, baseStake));
+    } else {
+      capitalToUse = Math.min(equity, Math.max(1, settings.initialCapital * posSizeFraction));
+    }
     const quantity = capitalToUse / price;
     const entryCommission = capitalToUse * commRate;
+
+    const fixedStopPrice =
+      slRate > 0 ? (direction === 'long' ? price * (1 - slRate) : price * (1 + slRate)) : null;
+    const takeProfitPrice =
+      tpRate > 0 ? (direction === 'long' ? price * (1 + tpRate) : price * (1 - tpRate)) : null;
+
+    let trailingStopPrice: number | null = null;
+    let trailingActivated = false;
+
+    if (trailEnabled && trailActRate <= 0) {
+      trailingActivated = true;
+      if (trailType === 'percent') {
+        trailingStopPrice = direction === 'long' ? price * (1 - trailPctRate) : price * (1 + trailPctRate);
+      } else if (trailType === 'atr') {
+        const atrVal = atrSeries ? atrSeries[barIdx] : price * 0.015;
+        const dist = Math.max(atrVal * trailAtrMult, price * 0.0005);
+        trailingStopPrice = direction === 'long' ? price - dist : price + dist;
+      } else if (trailType === 'swing') {
+        const sw = computeSwingLevel(direction, barIdx);
+        trailingStopPrice =
+          direction === 'long' ? Math.min(sw, price * 0.999) : Math.max(sw, price * 1.001);
+      } else if (trailType === 'step') {
+        trailingStopPrice = direction === 'long' ? price * (1 - trailPctRate) : price * (1 + trailPctRate);
+      } else if (trailType === 'parabolic') {
+        const initDist = Math.max(high[barIdx] - low[barIdx], price * 0.01);
+        trailingStopPrice =
+          direction === 'long'
+            ? Math.min(low[barIdx], price - initDist)
+            : Math.max(high[barIdx], price + initDist);
+      }
+    }
 
     portfolio.position = {
       direction,
@@ -1394,6 +1990,15 @@ function runPineBacktestCore(
       entryBar: barIdx,
       quantity,
       entryCommission,
+      highestPrice: price,
+      lowestPrice: price,
+      fixedStopPrice,
+      takeProfitPrice,
+      trailingStopPrice,
+      trailingActivated,
+      sarAf: trailSarStep,
+      sarEp: price,
+      stepLevel: 0,
     };
 
     if (includeMarkers) {
@@ -1407,6 +2012,93 @@ function runPineBacktestCore(
     }
   };
 
+  const advanceTrailingStop = (pos: OpenPosition, barIdx: number, barHigh: number, barLow: number) => {
+    if (!trailEnabled) return;
+
+    if (barHigh > pos.highestPrice) pos.highestPrice = barHigh;
+    if (barLow < pos.lowestPrice) pos.lowestPrice = barLow;
+
+    const favGainPct =
+      pos.direction === 'long'
+        ? (pos.highestPrice - pos.entryPrice) / pos.entryPrice
+        : (pos.entryPrice - pos.lowestPrice) / pos.entryPrice;
+
+    if (!pos.trailingActivated) {
+      if (favGainPct >= trailActRate) {
+        pos.trailingActivated = true;
+      } else {
+        return;
+      }
+    }
+
+    let candidate: number | null = null;
+    if (trailType === 'percent') {
+      candidate =
+        pos.direction === 'long'
+          ? pos.highestPrice * (1 - trailPctRate)
+          : pos.lowestPrice * (1 + trailPctRate);
+    } else if (trailType === 'atr') {
+      const atrVal = atrSeries ? atrSeries[barIdx] : pos.entryPrice * 0.015;
+      const dist = Math.max(atrVal * trailAtrMult, pos.entryPrice * 0.0005);
+      candidate =
+        pos.direction === 'long' ? pos.highestPrice - dist : pos.lowestPrice + dist;
+    } else if (trailType === 'swing') {
+      candidate = computeSwingLevel(pos.direction, barIdx);
+    } else if (trailType === 'step') {
+      const stepsAboveAct = Math.floor(Math.max(0, favGainPct - trailActRate) / trailStepRate);
+      if (stepsAboveAct > pos.stepLevel || pos.trailingStopPrice === null) {
+        pos.stepLevel = Math.max(pos.stepLevel, stepsAboveAct);
+        const lockedGain = trailActRate + pos.stepLevel * trailStepRate - trailPctRate;
+        // Once activation > 0 is hit, never worse than breakeven when step >= 0 and trailPctRate <= activation
+        const effectiveOffset =
+          trailActRate > 0 ? Math.max(0, lockedGain) : lockedGain;
+        candidate =
+          pos.direction === 'long'
+            ? pos.entryPrice * (1 + effectiveOffset)
+            : pos.entryPrice * (1 - effectiveOffset);
+      }
+    } else if (trailType === 'parabolic') {
+      if (pos.trailingStopPrice === null) {
+        const initDist = Math.max(barHigh - barLow, pos.entryPrice * 0.01);
+        pos.sarEp = pos.direction === 'long' ? pos.highestPrice : pos.lowestPrice;
+        pos.sarAf = trailSarStep;
+        candidate =
+          pos.direction === 'long'
+            ? Math.min(barLow, pos.entryPrice - initDist)
+            : Math.max(barHigh, pos.entryPrice + initDist);
+      } else {
+        let nextSar = pos.trailingStopPrice + pos.sarAf * (pos.sarEp - pos.trailingStopPrice);
+        if (pos.direction === 'long') {
+          if (barHigh > pos.sarEp) {
+            pos.sarEp = barHigh;
+            pos.sarAf = Math.min(trailSarMax, pos.sarAf + trailSarStep);
+          }
+          // Classic SAR rule: cannot rise above prior 2 lows
+          const prevLow1 = barIdx > 0 ? low[barIdx - 1] : barLow;
+          nextSar = Math.min(nextSar, barLow, prevLow1);
+        } else {
+          if (barLow < pos.sarEp) {
+            pos.sarEp = barLow;
+            pos.sarAf = Math.min(trailSarMax, pos.sarAf + trailSarStep);
+          }
+          const prevHigh1 = barIdx > 0 ? high[barIdx - 1] : barHigh;
+          nextSar = Math.max(nextSar, barHigh, prevHigh1);
+        }
+        candidate = nextSar;
+      }
+    }
+
+    if (candidate !== null && Number.isFinite(candidate) && candidate > 0) {
+      if (pos.trailingStopPrice === null) {
+        pos.trailingStopPrice = candidate;
+      } else if (pos.direction === 'long') {
+        pos.trailingStopPrice = Math.max(pos.trailingStopPrice, candidate);
+      } else {
+        pos.trailingStopPrice = Math.min(pos.trailingStopPrice, candidate);
+      }
+    }
+  };
+
   const actionCount = actions.length;
 
   for (let i = 0; i < n; i++) {
@@ -1415,35 +2107,66 @@ function runPineBacktestCore(
     const barLow = low[i];
     const barClose = close[i];
 
-    // 1. Intrabar SL / TP
+    // 1. Intrabar Fixed SL, Trailing Stop & Take Profit evaluation (using prior bar's active stop levels)
     const activePos = portfolio.position;
     if (activePos && i > activePos.entryBar) {
+      const fSl = activePos.fixedStopPrice;
+      const tSl = activePos.trailingStopPrice;
+      const tp = activePos.takeProfitPrice;
+
       if (activePos.direction === 'long') {
-        if (slRate > 0) {
-          const slPrice = activePos.entryPrice * (1 - slRate);
-          if (barLow <= slPrice) {
-            closePosition(slPrice, barTime, i, 'حد ضرر');
-          } else if (tpRate > 0) {
-            const tpPrice = activePos.entryPrice * (1 + tpRate);
-            if (barHigh >= tpPrice) closePosition(tpPrice, barTime, i, 'حد سود');
+        let effectiveStop: number | null = null;
+        let stopReason: 'حد ضرر' | 'استاپ تریل' = 'حد ضرر';
+        if (fSl !== null && tSl !== null) {
+          if (tSl >= fSl) {
+            effectiveStop = tSl;
+            stopReason = 'استاپ تریل';
+          } else {
+            effectiveStop = fSl;
+            stopReason = 'حد ضرر';
           }
-        } else if (tpRate > 0) {
-          const tpPrice = activePos.entryPrice * (1 + tpRate);
-          if (barHigh >= tpPrice) closePosition(tpPrice, barTime, i, 'حد سود');
+        } else if (tSl !== null) {
+          effectiveStop = tSl;
+          stopReason = 'استاپ تریل';
+        } else if (fSl !== null) {
+          effectiveStop = fSl;
+          stopReason = 'حد ضرر';
+        }
+
+        if (effectiveStop !== null && barLow <= effectiveStop) {
+          closePosition(effectiveStop, barTime, i, stopReason);
+        } else if (tp !== null && barHigh >= tp) {
+          closePosition(tp, barTime, i, 'حد سود');
         }
       } else {
-        if (slRate > 0) {
-          const slPrice = activePos.entryPrice * (1 + slRate);
-          if (barHigh >= slPrice) {
-            closePosition(slPrice, barTime, i, 'حد ضرر');
-          } else if (tpRate > 0) {
-            const tpPrice = activePos.entryPrice * (1 - tpRate);
-            if (barLow <= tpPrice) closePosition(tpPrice, barTime, i, 'حد سود');
+        let effectiveStop: number | null = null;
+        let stopReason: 'حد ضرر' | 'استاپ تریل' = 'حد ضرر';
+        if (fSl !== null && tSl !== null) {
+          if (tSl <= fSl) {
+            effectiveStop = tSl;
+            stopReason = 'استاپ تریل';
+          } else {
+            effectiveStop = fSl;
+            stopReason = 'حد ضرر';
           }
-        } else if (tpRate > 0) {
-          const tpPrice = activePos.entryPrice * (1 - tpRate);
-          if (barLow <= tpPrice) closePosition(tpPrice, barTime, i, 'حد سود');
+        } else if (tSl !== null) {
+          effectiveStop = tSl;
+          stopReason = 'استاپ تریل';
+        } else if (fSl !== null) {
+          effectiveStop = fSl;
+          stopReason = 'حد ضرر';
         }
+
+        if (effectiveStop !== null && barHigh >= effectiveStop) {
+          closePosition(effectiveStop, barTime, i, stopReason);
+        } else if (tp !== null && barLow <= tp) {
+          closePosition(tp, barTime, i, 'حد سود');
+        }
+      }
+
+      // Advance trailing stop based on current bar's favorable price excursion
+      if (portfolio.position) {
+        advanceTrailingStop(portfolio.position, i, barHigh, barLow);
       }
     }
 
@@ -1473,6 +2196,14 @@ function runPineBacktestCore(
       }
     }
 
+    // Record active SL / Trailing Stop / TP levels for chart overlays
+    const curPos = portfolio.position;
+    if (curPos) {
+      if (fixedSlPlot && curPos.fixedStopPrice !== null) fixedSlPlot[i] = curPos.fixedStopPrice;
+      if (trailPlot && curPos.trailingStopPrice !== null) trailPlot[i] = curPos.trailingStopPrice;
+      if (tpPlot && curPos.takeProfitPrice !== null) tpPlot[i] = curPos.takeProfitPrice;
+    }
+
     // 3. Mark-to-market equity
     let unrealized = 0;
     const mtmPos = portfolio.position;
@@ -1492,9 +2223,64 @@ function runPineBacktestCore(
     rawEquity[i] = markEquity;
   }
 
+  // Capture live open-position SL/TP/Trailing levels before end-of-history force-close
+  let liveRiskLevels: BacktestResult['liveRiskLevels'] = null;
   if (portfolio.position) {
+    const p = portfolio.position;
+    let effectiveStopPrice: number | null = null;
+    if (p.fixedStopPrice !== null && p.trailingStopPrice !== null) {
+      effectiveStopPrice =
+        p.direction === 'long'
+          ? Math.max(p.fixedStopPrice, p.trailingStopPrice)
+          : Math.min(p.fixedStopPrice, p.trailingStopPrice);
+    } else {
+      effectiveStopPrice = p.trailingStopPrice ?? p.fixedStopPrice;
+    }
+    liveRiskLevels = {
+      direction: p.direction,
+      entryPrice: p.entryPrice,
+      entryTime: p.entryTime,
+      fixedStopPrice: p.fixedStopPrice,
+      trailingStopPrice: p.trailingStopPrice,
+      effectiveStopPrice,
+      takeProfitPrice: p.takeProfitPrice,
+      trailingType: trailEnabled ? trailType : undefined,
+      trailingActivated: p.trailingActivated,
+    };
     closePosition(close[n - 1], times[n - 1], n - 1, 'بسته در پایان');
     rawEquity[n - 1] = equity;
+  }
+
+  // Append risk overlay series so EthChart renders Fixed SL, Trailing Stop & TP live on the chart
+  if (fixedSlPlot) {
+    plots.push({
+      title: 'Fixed SL',
+      color: '#F43F5E',
+      isOverlay: true,
+      values: fixedSlPlot,
+      lineStyle: 'dashed',
+      lineWidth: 1,
+    });
+  }
+  if (trailPlot) {
+    plots.push({
+      title: 'Trailing Stop',
+      color: '#F59E0B',
+      isOverlay: true,
+      values: trailPlot,
+      lineStyle: 'solid',
+      lineWidth: 2,
+    });
+  }
+  if (tpPlot) {
+    plots.push({
+      title: 'Take Profit',
+      color: '#10B981',
+      isOverlay: true,
+      values: tpPlot,
+      lineStyle: 'dashed',
+      lineWidth: 1,
+    });
   }
 
   const netProfit = equity - settings.initialCapital;
@@ -1545,6 +2331,7 @@ function runPineBacktestCore(
     equityCurve: downsampleEquityCurve(times, rawEquity, 2000),
     plots,
     markers: sortedMarkers,
+    liveRiskLevels,
   };
 }
 
@@ -1594,4 +2381,291 @@ function parseStrategyAction(
   }
 
   throw new Error(`خط ${lineNumber}: دستور استراتژی ناشناخته: "${stmt}"`);
+}
+
+// ---------------- Live Pine Script v5 Indicator Evaluator ----------------
+
+export interface PineIndicatorSeriesOutput {
+  key: string;
+  label: string;
+  color: string;
+  seriesType: 'line' | 'histogram' | 'dots';
+  lineWidth?: 1 | 2 | 3 | 4;
+  lineStyle?: 'solid' | 'dashed' | 'dotted';
+  values: Float64Array;
+  barColors?: (string | undefined)[];
+}
+
+export interface PineIndicatorEvalOutput {
+  title: string | null;
+  isOverlay: boolean | null;
+  series: PineIndicatorSeriesOutput[];
+  referenceLines: { value: number; color: string; label?: string }[];
+  error?: string;
+}
+
+function resolveColorLiteral(expr: string): string | null {
+  const trimmed = expr.trim();
+  if (COLOR_MAP[trimmed]) return COLOR_MAP[trimmed];
+  if (/^["']#[0-9a-fA-F]{3,8}["']$/.test(trimmed)) return trimmed.slice(1, -1);
+  if (/^#[0-9a-fA-F]{3,8}$/.test(trimmed)) return trimmed;
+  const colorNewMatch = trimmed.match(/^color\.new\s*\(\s*([^,)]+)/);
+  if (colorNewMatch) {
+    return resolveColorLiteral(colorNewMatch[1]);
+  }
+  return null;
+}
+
+/**
+ * Evaluates a Pine Script v5 indicator snippet in real time against chart candles,
+ * returning plot series (line / histogram / dots), optional per-bar ternary colors,
+ * and hline reference levels without running portfolio trade simulation.
+ */
+export function evaluatePineIndicatorScript(
+  script: string,
+  candles: Candle[]
+): PineIndicatorEvalOutput {
+  const n = candles.length;
+  if (n === 0) {
+    return { title: null, isOverlay: null, series: [], referenceLines: [] };
+  }
+
+  const times = new Float64Array(n);
+  const open = new Float64Array(n);
+  const high = new Float64Array(n);
+  const low = new Float64Array(n);
+  const close = new Float64Array(n);
+  const volume = new Float64Array(n);
+  const hl2 = new Float64Array(n);
+  const hlc3 = new Float64Array(n);
+  const ohlc4 = new Float64Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const c = candles[i];
+    times[i] = c.time;
+    open[i] = c.open;
+    high[i] = c.high;
+    low[i] = c.low;
+    close[i] = c.close;
+    volume[i] = Number.isFinite(c.volume) ? c.volume : 0;
+    hl2[i] = (c.high + c.low) * 0.5;
+    hlc3[i] = (c.high + c.low + c.close) / 3;
+    ohlc4[i] = (c.open + c.high + c.low + c.close) * 0.25;
+  }
+
+  const env = new Map<string, EvalValue>([
+    ['__times', { kind: 'series', data: times }],
+    ['open', { kind: 'series', data: open }],
+    ['high', { kind: 'series', data: high }],
+    ['low', { kind: 'series', data: low }],
+    ['close', { kind: 'series', data: close }],
+    ['volume', { kind: 'series', data: volume }],
+    ['hl2', { kind: 'series', data: hl2 }],
+    ['hlc3', { kind: 'series', data: hlc3 }],
+    ['ohlc4', { kind: 'series', data: ohlc4 }],
+    ['ta.vwap', { kind: 'series', data: calcVWAP(times, high, low, close, volume) }],
+    ['ta.obv', { kind: 'series', data: calcOBV(close, volume) }],
+  ]);
+
+  let title: string | null = null;
+  let isOverlay: boolean | null = null;
+  const series: PineIndicatorSeriesOutput[] = [];
+  const referenceLines: { value: number; color: string; label?: string }[] = [];
+
+  const rawLines = script.split(/\r?\n/);
+
+  try {
+    for (let idx = 0; idx < rawLines.length; idx++) {
+      const lineNumber = idx + 1;
+      const noComment = stripComment(rawLines[idx]);
+      const trimmed = noComment.trim();
+      if (!trimmed) continue;
+
+      if (/^(indicator|strategy)\s*\(/.test(trimmed)) {
+        const titleMatch = trimmed.match(/\(\s*["']([^"']+)["']/);
+        if (titleMatch) title = titleMatch[1];
+        const overlayMatch = trimmed.match(/overlay\s*=\s*(true|false)/);
+        if (overlayMatch) isOverlay = overlayMatch[1] === 'true';
+        continue;
+      }
+
+      const hlineMatch = trimmed.match(/^hline\s*\((.*)\)$/);
+      if (hlineMatch) {
+        const argParts = splitTopLevelArgs(hlineMatch[1]);
+        if (argParts.length > 0) {
+          const valExpr = argParts[0].replace(/^price\s*=\s*/, '');
+          const ev = new ExprEvaluator(valExpr, env, n).parse();
+          const numVal = ev.kind === 'scalar' ? ev.value : NaN;
+          if (Number.isFinite(numVal)) {
+            let color = 'rgba(148, 163, 184, 0.4)';
+            let label: string | undefined;
+            for (let p = 1; p < argParts.length; p++) {
+              const part = argParts[p];
+              const titleNamed = part.match(/^title\s*=\s*["']([^"']+)["']$/);
+              if (titleNamed) {
+                label = titleNamed[1];
+                continue;
+              }
+              const plainStr = part.match(/^["']([^"']+)["']$/);
+              if (plainStr && p === 1) {
+                label = plainStr[1];
+                continue;
+              }
+              const colorNamed = part.match(/^color\s*=\s*(.+)$/);
+              if (colorNamed) {
+                const resolved = resolveColorLiteral(colorNamed[1]);
+                if (resolved) color = resolved;
+              }
+            }
+            referenceLines.push({ value: numVal, color, label });
+          }
+        }
+        continue;
+      }
+
+      const plotMatch = trimmed.match(/^plot\s*\((.*)\)$/);
+      if (plotMatch) {
+        const argParts = splitTopLevelArgs(plotMatch[1]);
+        if (argParts.length > 0) {
+          const seriesExpr = argParts[0].replace(/^series\s*=\s*/, '');
+          const evaluated = new ExprEvaluator(seriesExpr, env, n).parse();
+          let seriesData: Float64Array | null = null;
+          if (evaluated.kind === 'series') {
+            seriesData = evaluated.data;
+          } else if (evaluated.kind === 'scalar') {
+            seriesData = new Float64Array(n).fill(evaluated.value);
+          }
+
+          if (seriesData) {
+            let label = `Line ${series.length + 1}`;
+            let color = '#3B82F6';
+            let lineWidth: 1 | 2 | 3 | 4 = 2;
+            let seriesType: 'line' | 'histogram' | 'dots' = 'line';
+            let lineStyle: 'solid' | 'dashed' | 'dotted' | undefined;
+            let barColors: (string | undefined)[] | undefined;
+
+            for (let p = 1; p < argParts.length; p++) {
+              const part = argParts[p];
+              const titleNamed = part.match(/^title\s*=\s*["']([^"']+)["']$/);
+              if (titleNamed) {
+                label = titleNamed[1];
+                continue;
+              }
+              const plainStr = part.match(/^["']([^"']+)["']$/);
+              if (plainStr && p === 1) {
+                label = plainStr[1];
+                continue;
+              }
+              const lwNamed = part.match(/^linewidth\s*=\s*(\d+)$/);
+              if (lwNamed) {
+                const w = Number(lwNamed[1]);
+                if (w >= 1 && w <= 4) lineWidth = w as 1 | 2 | 3 | 4;
+                continue;
+              }
+              const styleNamed = part.match(/^style\s*=\s*(.+)$/);
+              if (styleNamed) {
+                const sv = styleNamed[1].trim();
+                if (sv.includes('histogram') || sv.includes('columns')) seriesType = 'histogram';
+                else if (sv.includes('circles') || sv.includes('cross')) seriesType = 'dots';
+                else if (sv.includes('dashed')) lineStyle = 'dashed';
+                else if (sv.includes('dotted')) lineStyle = 'dotted';
+                continue;
+              }
+              const colorNamed = part.match(/^color\s*=\s*(.+)$/);
+              if (colorNamed) {
+                const cExpr = colorNamed[1].trim();
+                const direct = resolveColorLiteral(cExpr);
+                if (direct) {
+                  color = direct;
+                } else {
+                  // Support dynamic ternary color: cond ? colorA : colorB
+                  const ternMatch = cExpr.match(/^(.+?)\s*\?\s*([^:]+?)\s*:\s*(.+)$/);
+                  if (ternMatch) {
+                    const colA = resolveColorLiteral(ternMatch[2]);
+                    const colB = resolveColorLiteral(ternMatch[3]);
+                    if (colA && colB) {
+                      const condVal = new ExprEvaluator(ternMatch[1].trim(), env, n).parse();
+                      const condBool = toBoolArray(condVal, n);
+                      barColors = new Array(n);
+                      for (let k = 0; k < n; k++) {
+                        barColors[k] = condBool[k] ? colA : colB;
+                      }
+                      color = colA;
+                    }
+                  } else {
+                    const innerColor = cExpr.match(/color\.[a-z]+/);
+                    if (innerColor && COLOR_MAP[innerColor[0]]) color = COLOR_MAP[innerColor[0]];
+                  }
+                }
+              }
+            }
+
+            series.push({
+              key: `pine_plot_${series.length}`,
+              label,
+              color,
+              seriesType,
+              lineWidth,
+              lineStyle,
+              values: seriesData,
+              barColors,
+            });
+          }
+        }
+        continue;
+      }
+
+      const ifMatch = trimmed.match(/^if\s+(.+)$/);
+      if (ifMatch) {
+        new ExprEvaluator(ifMatch[1].trim(), env, n).parse();
+        continue;
+      }
+
+      if (/^else\b/.test(trimmed)) {
+        continue;
+      }
+
+      if (/^(fill|bgcolor|barcolor|plotshape|alertcondition|strategy\.)/.test(trimmed)) {
+        continue;
+      }
+
+      const tupleMatch = trimmed.match(/^\[([^\]]+)\]\s*=\s*(.+)$/);
+      if (tupleMatch) {
+        const vars = tupleMatch[1].split(',').map((v) => v.trim());
+        const exprVal = new ExprEvaluator(tupleMatch[2].trim(), env, n).parse();
+        if (exprVal.kind !== 'tuple') {
+          throw new Error(`خط ${lineNumber}: خروجی عبارت چندمقداری (Tuple) نیست`);
+        }
+        vars.forEach((varName, vi) => {
+          if (varName && varName !== '_' && exprVal.items[vi]) {
+            env.set(varName, { kind: 'series', data: exprVal.items[vi] });
+          }
+        });
+        continue;
+      }
+
+      const assignMatch = trimmed.match(
+        /^(?:(?:var|int|float|bool|series)\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:?=\s*(.+)$/
+      );
+      if (assignMatch) {
+        const varName = assignMatch[1];
+        const exprStr = assignMatch[2].trim();
+        const val = new ExprEvaluator(exprStr, env, n).parse();
+        env.set(varName, val);
+        continue;
+      }
+
+      throw new Error(`خط ${lineNumber}: دستور ناشناخته: "${trimmed.slice(0, 42)}"`);
+    }
+  } catch (err) {
+    return {
+      title,
+      isOverlay,
+      series: [],
+      referenceLines: [],
+      error: err instanceof Error ? err.message : 'خطا در اجرای کد Pine Script',
+    };
+  }
+
+  return { title, isOverlay, series, referenceLines };
 }

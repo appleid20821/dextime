@@ -3,12 +3,27 @@ import {
   AlertCircle,
   ArrowDownRight,
   ArrowUpRight,
+  BookmarkCheck,
   Calendar,
+  Check,
   ChevronLeft,
   ChevronRight,
+  CloudCheck,
+  Code2,
+  CopyPlus,
+  FilePlus2,
+  HardDrive,
+  Loader2,
+  Pencil,
+  PictureInPicture2,
   Play,
   RotateCcw,
+  Save,
+  SlidersHorizontal,
   Square,
+  Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 import type {
   BacktestResult,
@@ -20,7 +35,13 @@ import type {
 } from '../types/market';
 import { STRATEGY_PRESETS } from '../lib/presets';
 import { formatAssetPrice } from '../lib/format';
+import {
+  extractStrategyNameFromPine,
+  MAX_SCRIPT_NAME_LEN,
+  type SavedPineScript,
+} from '../lib/userStorage';
 import { EquityChart } from './EquityChart';
+import { VipBadge } from './VipBadge';
 
 export type PanelTab = 'editor' | 'metrics' | 'trades';
 export type BacktestMode = 'chart' | 'range';
@@ -43,6 +64,15 @@ export interface RangeProgress {
 
 const TRADES_PER_PAGE = 50;
 const RANGE_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
+
+export interface LivePineIndicatorSession {
+  id: string;
+  shortName: string;
+  nameFa: string;
+  code: string;
+  error?: string | null;
+  isCustomized: boolean;
+}
 
 interface StrategyPanelProps {
   activePair: MarketPair;
@@ -70,6 +100,35 @@ interface StrategyPanelProps {
   testedTimeframe: Timeframe;
   dateSpanLabel: string | null;
   isDark: boolean;
+  // Saved Pine Scripts & Per-Gmail Persistence
+  savedScripts: SavedPineScript[];
+  activeSavedScriptId: string | null;
+  onSelectSavedScript: (saved: SavedPineScript) => void;
+  onSaveScript: (options: { name: string; saveAsNew?: boolean; description?: string }) => Promise<void>;
+  onRenameSavedScript: (scriptId: string, newName: string) => Promise<void>;
+  onDeleteSavedScript: (scriptId: string) => Promise<void>;
+  onNewBlankScript: () => void;
+  isSavingScript: boolean;
+  saveStatus: 'saved' | 'unsaved' | 'saving' | 'just_saved';
+  saveError: string | null;
+  userEmail: string | null;
+  onSignInGoogle: () => void;
+  guestImportCount: number;
+  onImportGuestScripts: () => Promise<void>;
+  isGuestLocked?: boolean;
+  // Live Pine Indicator Editing Mode
+  editingIndicator?: LivePineIndicatorSession | null;
+  onChangeIndicatorPineCode?: (code: string) => void;
+  onResetIndicatorPineCode?: () => void;
+  onExitIndicatorPineEdit?: () => void;
+  // Live Strategy Editing & Floating Pine Window
+  isLiveBacktestMode?: boolean;
+  isDeepBacktestRunning?: boolean;
+  activeCandleCount?: number;
+  hasPendingBacktest?: boolean;
+  liveStrategyError?: string | null;
+  onOpenFloatingPine?: () => void;
+  onOpenStrategySettings?: () => void;
 }
 
 function formatUsd(v: number, signed = false): string {
@@ -134,12 +193,100 @@ export function StrategyPanel({
   testedTimeframe,
   dateSpanLabel,
   isDark,
+  savedScripts,
+  activeSavedScriptId,
+  onSelectSavedScript,
+  onSaveScript,
+  onRenameSavedScript,
+  onDeleteSavedScript,
+  onNewBlankScript,
+  isSavingScript,
+  saveStatus,
+  saveError,
+  userEmail,
+  onSignInGoogle,
+  guestImportCount,
+  onImportGuestScripts,
+  isGuestLocked = false,
+  editingIndicator = null,
+  onChangeIndicatorPineCode,
+  onResetIndicatorPineCode,
+  onExitIndicatorPineEdit,
+  isLiveBacktestMode = true,
+  isDeepBacktestRunning = false,
+  activeCandleCount = 0,
+  hasPendingBacktest = false,
+  liveStrategyError = null,
+  onOpenFloatingPine,
+  onOpenStrategySettings,
 }: StrategyPanelProps) {
   const [directionFilter, setDirectionFilter] = useState<'all' | 'long' | 'short'>('all');
   const [page, setPage] = useState(1);
 
+  // Save / Save-As / Rename / Delete inline UI state
+  const [saveFormMode, setSaveFormMode] = useState<'none' | 'save' | 'saveAs'>('none');
+  const [draftName, setDraftName] = useState('');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [isImportingGuest, setIsImportingGuest] = useState(false);
+
+  const activeSavedScript = useMemo(
+    () => savedScripts.find((s) => s.id === activeSavedScriptId) ?? null,
+    [savedScripts, activeSavedScriptId]
+  );
+
+  const openSaveForm = (mode: 'save' | 'saveAs') => {
+    const baseName =
+      mode === 'saveAs' && activeSavedScript
+        ? `${activeSavedScript.name} (کپی)`.slice(0, MAX_SCRIPT_NAME_LEN)
+        : activeSavedScript?.name || extractStrategyNameFromPine(script);
+    setDraftName(baseName);
+    setSaveFormMode(mode);
+  };
+
+  const handleQuickSave = async () => {
+    if (isSavingScript) return;
+    if (activeSavedScript) {
+      await onSaveScript({ name: activeSavedScript.name, saveAsNew: false });
+    } else {
+      openSaveForm('save');
+    }
+  };
+
+  const handleConfirmSaveForm = async () => {
+    const trimmed = draftName.trim();
+    if (!trimmed || isSavingScript) return;
+    await onSaveScript({
+      name: trimmed.slice(0, MAX_SCRIPT_NAME_LEN),
+      saveAsNew: saveFormMode === 'saveAs' || !activeSavedScript,
+    });
+    setSaveFormMode('none');
+  };
+
+  const handleCommitRename = async (scriptId: string) => {
+    const trimmed = renameValue.trim();
+    if (!trimmed) {
+      setRenamingId(null);
+      return;
+    }
+    await onRenameSavedScript(scriptId, trimmed.slice(0, MAX_SCRIPT_NAME_LEN));
+    setRenamingId(null);
+  };
+
+  const handleImportGuest = async () => {
+    if (isImportingGuest) return;
+    setIsImportingGuest(true);
+    try {
+      await onImportGuestScripts();
+    } finally {
+      setIsImportingGuest(false);
+    }
+  };
+
   const todayIso = useMemo(() => getTodayIso(), []);
-  const lineCount = useMemo(() => Math.max(12, script.split('\n').length), [script]);
+  const editorCode = editingIndicator ? editingIndicator.code : script;
+  const lineCount = useMemo(() => Math.max(12, editorCode.split('\n').length), [editorCode]);
 
   const filteredTrades = useMemo<TradeRecord[]>(() => {
     if (!result) return [];
@@ -179,36 +326,45 @@ export function StrategyPanel({
           <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200/80 dark:border-[#1E2636]">
             <button
               type="button"
+              disabled={isGuestLocked}
               onClick={() => onTabChange('editor')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              title={isGuestLocked ? 'برای استفاده با جیمیل یا ولت وارد شوید (VIP)' : undefined}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'editor'
                   ? 'bg-white dark:bg-[#1A2233] text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              ادیتور Pine Script v5
+              <span>ادیتور Pine Script v5</span>
+              {isGuestLocked && <VipBadge />}
             </button>
             <button
               type="button"
+              disabled={isGuestLocked}
               onClick={() => onTabChange('metrics')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              title={isGuestLocked ? 'برای استفاده با جیمیل یا ولت وارد شوید (VIP)' : undefined}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'metrics'
                   ? 'bg-white dark:bg-[#1A2233] text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              آمار و نمودار سرمایه
+              <span>آمار و نمودار سرمایه</span>
+              {isGuestLocked && <VipBadge />}
             </button>
             <button
               type="button"
+              disabled={isGuestLocked}
               onClick={() => onTabChange('trades')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              title={isGuestLocked ? 'برای استفاده با جیمیل یا ولت وارد شوید (VIP)' : undefined}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'trades'
                   ? 'bg-white dark:bg-[#1A2233] text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              لیست معاملات ({(result?.metrics.totalTrades ?? 0).toLocaleString('en-US')})
+              <span>لیست معاملات ({(result?.metrics.totalTrades ?? 0).toLocaleString('en-US')})</span>
+              {isGuestLocked && <VipBadge />}
             </button>
           </div>
 
@@ -216,26 +372,32 @@ export function StrategyPanel({
           <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200/80 dark:border-[#1E2636]">
             <button
               type="button"
+              disabled={isGuestLocked}
               onClick={() => onBacktestModeChange('chart')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              title={isGuestLocked ? 'برای استفاده با جیمیل یا ولت وارد شوید (VIP)' : undefined}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
                 backtestMode === 'chart'
                   ? 'bg-white dark:bg-[#1A2233] text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              کندل‌های چارت
+              <span>کندل‌های چارت</span>
+              {isGuestLocked && <VipBadge />}
             </button>
             <button
               type="button"
+              disabled={isGuestLocked}
               onClick={() => onBacktestModeChange('range')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              title={isGuestLocked ? 'برای استفاده با جیمیل یا ولت وارد شوید (VIP)' : undefined}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
                 backtestMode === 'range'
                   ? 'bg-blue-600 text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               <Calendar className="w-3.5 h-3.5" />
-              بازه تاریخ دستی
+              <span>بازه تاریخ دستی</span>
+              {isGuestLocked && <VipBadge />}
             </button>
           </div>
         </div>
@@ -277,27 +439,48 @@ export function StrategyPanel({
           {isRangeRunning ? (
             <button
               type="button"
+              disabled={isGuestLocked}
               onClick={onCancelRangeBacktest}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-rose-600 hover:bg-rose-500 rounded-md transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-rose-600 hover:bg-rose-500 disabled:opacity-60 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <Square className="w-3 h-3 fill-current" />
-              توقف بکتست
+              <span>توقف بکتست</span>
+              {isGuestLocked && <VipBadge />}
             </button>
           ) : (
             <button
               type="button"
+              disabled={isGuestLocked}
               onClick={backtestMode === 'range' ? onRunRangeBacktest : onRunBacktest}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md transition-colors whitespace-nowrap shrink-0"
+              title={isGuestLocked ? 'برای اجرای بکتست با جیمیل یا ولت وارد شوید (VIP)' : undefined}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              {backtestMode === 'range' ? 'دانلود دیتا و اجرای بکتست' : 'بروزرسانی بکتست'}
+              <span>{backtestMode === 'range' ? 'دانلود دیتا و اجرای بکتست' : 'بروزرسانی بکتست'}</span>
+              {isGuestLocked && <VipBadge />}
             </button>
           )}
         </div>
       </div>
 
       {/* Dedicated Custom Date-Range Bar (visible across all tabs for BOTH CEX and DEX pairs) */}
-      {backtestMode === 'range' && (
+      {backtestMode === 'range' && (() => {
+        const isEvmTheGraphDex =
+          activePair.marketType === 'dex' &&
+          Boolean(
+            activePair.chainId &&
+              ['ethereum', 'bsc', 'base', 'arbitrum', 'polygon', 'optimism', 'avalanche', 'berachain', 'unichain', 'hyperevm'].includes(
+                activePair.chainId
+              )
+          );
+        const minSelectableDate =
+          activePair.marketType === 'dex'
+            ? isEvmTheGraphDex
+              ? '2021-01-01'
+              : shiftDaysAgoIso(180)
+            : '2017-08-17';
+
+        return (
         <div className="px-5 py-3 border-b border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0E1420] space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
@@ -305,7 +488,7 @@ export function StrategyPanel({
                 <span>از تاریخ:</span>
                 <input
                   type="date"
-                  min={activePair.marketType === 'dex' ? shiftDaysAgoIso(180) : '2017-08-17'}
+                  min={minSelectableDate}
                   max={todayIso}
                   value={rangeConfig.startDate}
                   onChange={(e) => onRangeConfigChange({ ...rangeConfig, startDate: e.target.value })}
@@ -318,7 +501,7 @@ export function StrategyPanel({
                 <span>تا تاریخ:</span>
                 <input
                   type="date"
-                  min={activePair.marketType === 'dex' ? shiftDaysAgoIso(180) : '2017-08-17'}
+                  min={minSelectableDate}
                   max={todayIso}
                   value={rangeConfig.endDate}
                   onChange={(e) => onRangeConfigChange({ ...rangeConfig, endDate: e.target.value })}
@@ -350,7 +533,7 @@ export function StrategyPanel({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {activePair.marketType === 'dex' ? (
+              {activePair.marketType === 'dex' && !isEvmTheGraphDex ? (
                 <>
                   <button
                     type="button"
@@ -383,13 +566,15 @@ export function StrategyPanel({
                 </>
               ) : (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => applyQuickRange('2019-01-01')}
-                    className="px-2.5 py-1 text-[11px] rounded border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] text-slate-700 dark:text-slate-300 hover:border-blue-500/50 transition-colors whitespace-nowrap"
-                  >
-                    از ۲۰۱۹ تا الان
-                  </button>
+                  {!isEvmTheGraphDex && (
+                    <button
+                      type="button"
+                      onClick={() => applyQuickRange('2019-01-01')}
+                      className="px-2.5 py-1 text-[11px] rounded border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] text-slate-700 dark:text-slate-300 hover:border-blue-500/50 transition-colors whitespace-nowrap"
+                    >
+                      از ۲۰۱۹ تا الان
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => applyQuickRange('2021-01-01')}
@@ -411,6 +596,15 @@ export function StrategyPanel({
                   >
                     ۳ ماه اخیر
                   </button>
+                  {isEvmTheGraphDex && (
+                    <button
+                      type="button"
+                      onClick={() => applyQuickRange(shiftMonthsAgoIso(1))}
+                      className="px-2.5 py-1 text-[11px] rounded border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] text-slate-700 dark:text-slate-300 hover:border-blue-500/50 transition-colors whitespace-nowrap"
+                    >
+                      ۱ ماه اخیر
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -418,11 +612,19 @@ export function StrategyPanel({
 
           {activePair.marketType === 'dex' && (
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              بکتست تاریخی DEX فقط روی سرور و بدون سنگین کردن چارت اجرا می‌شود (تا ۱۸۰ روز اخیر از GeckoTerminal با کش خودکار روی دیسک؛ روی تایم‌فریم‌های 15m و 1h بسیار سریع‌تر است).
+              {isEvmTheGraphDex
+                ? 'بکتست تاریخی DEX روی شبکه‌های EVM با اولویت TradingStrategy.ai (رایگان و چندساله برای یونی‌سواپ و پنکیک‌سواپ) و در صورت نبود، پشتیبان GeckoTerminal و The Graph اجرا می‌شود.'
+                : 'بکتست تاریخی DEX روی سرور اجرا می‌شود (تا ۱۸۰ روز اخیر از GeckoTerminal با کش خودکار روی دیسک).'}
+            </p>
+          )}
+          {activePair.marketType === 'forex' && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              بکتست تاریخی فارکس و طلا روی سرور با کش اشتراکی اجرا می‌شود (با OANDA Demo تاریخچه عمیق ۵٬۰۰۰ کندلی در هر درخواست، و بدون کلید تا ۲ سال برای تایم‌فریم ۱ ساعته و ۲۰ سال برای روزانه).
             </p>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* Live Progress Bar for Custom Date-Range Server Backtest */}
       {isRangeRunning && rangeProgress && (
@@ -471,6 +673,179 @@ export function StrategyPanel({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 p-5">
           {/* Code Editor Column */}
           <div className="lg:col-span-8 flex flex-col gap-3">
+            {/* My Saved Pine Scripts Vault (Per-Gmail Cloud + Local) */}
+            <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                    <BookmarkCheck className="w-3.5 h-3.5 text-blue-500" />
+                    استراتژی‌های ذخیره شده من ({savedScripts.length})
+                  </span>
+                  {userEmail ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-700 dark:text-emerald-300">
+                      <CloudCheck className="w-3 h-3 shrink-0" />
+                      <span>جیمیل:</span>
+                      <span dir="ltr" className="font-mono-num">{userEmail}</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <HardDrive className="w-3 h-3 shrink-0" />
+                      <span>ذخیره محلی (مهمان)</span>
+                      <button
+                        type="button"
+                        onClick={onSignInGoogle}
+                        className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                      >
+                        ورود / ثبت‌نام با جیمیل برای ذخیره دائمی
+                      </button>
+                    </span>
+                  )}
+                </div>
+
+                {userEmail && guestImportCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleImportGuest()}
+                    disabled={isImportingGuest}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/15 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
+                  >
+                    <Upload className="w-3 h-3" />
+                    {isImportingGuest
+                      ? 'در حال انتقال...'
+                      : `انتقال ${guestImportCount} کد مهمان به این جیمیل`}
+                  </button>
+                )}
+              </div>
+
+              {savedScripts.length === 0 ? (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  هنوز استراتژی اختصاصی در این حساب ذخیره نکرده‌اید. کد پاین اسکریپت خود را در کادر پایین بنویسید یا ویرایش کنید و دکمه «ذخیره کد» را بزنید.
+                </p>
+              ) : (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {savedScripts.map((saved) => {
+                    const isSelected = activeSavedScriptId === saved.id;
+                    const isRenaming = renamingId === saved.id;
+                    const isDeleting = confirmDeleteId === saved.id;
+
+                    if (isRenaming) {
+                      return (
+                        <div
+                          key={saved.id}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-blue-500 bg-slate-50 dark:bg-[#0B0F17]"
+                        >
+                          <input
+                            type="text"
+                            value={renameValue}
+                            maxLength={MAX_SCRIPT_NAME_LEN}
+                            onChange={(e) => setRenameValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void handleCommitRename(saved.id);
+                              if (e.key === 'Escape') setRenamingId(null);
+                            }}
+                            autoFocus
+                            className="w-36 bg-transparent text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleCommitRename(saved.id)}
+                            className="p-0.5 text-emerald-500 hover:text-emerald-400"
+                            title="تأیید نام جدید"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRenamingId(null)}
+                            className="p-0.5 text-slate-400 hover:text-slate-200"
+                            title="انصراف"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        key={saved.id}
+                        className={`inline-flex items-center gap-1 rounded-md border transition-colors ${
+                          isSelected
+                            ? 'bg-emerald-600/12 border-emerald-500/50 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-50 dark:bg-[#0B0F17] border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={isGuestLocked}
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            onSelectSavedScript(saved);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap max-w-[180px] truncate"
+                          title={isGuestLocked ? 'برای استفاده با جیمیل یا ولت وارد شوید (VIP)' : saved.name}
+                        >
+                          <span className="truncate">{saved.name}</span>
+                          {isGuestLocked && <VipBadge compact />}
+                        </button>
+
+                        {isDeleting && !isGuestLocked ? (
+                          <div className="inline-flex items-center gap-1 pl-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                void onDeleteSavedScript(saved.id);
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-medium hover:bg-rose-500"
+                            >
+                              حذف؟
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="p-0.5 text-slate-400 hover:text-slate-200"
+                              aria-label="لغو حذف"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center pl-1 border-r border-slate-200/70 dark:border-[#1E2636]">
+                            <button
+                              type="button"
+                              disabled={isGuestLocked}
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                setRenamingId(saved.id);
+                                setRenameValue(saved.name);
+                              }}
+                              className="p-1 text-slate-400 hover:text-blue-500 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                              title={isGuestLocked ? 'برای تغییر نام با جیمیل یا ولت وارد شوید (VIP)' : 'تغییر نام'}
+                              aria-label={`تغییر نام ${saved.name}`}
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isGuestLocked}
+                              onClick={() => setConfirmDeleteId(saved.id)}
+                              className="p-1 text-slate-400 hover:text-rose-500 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                              title={isGuestLocked ? 'برای حذف با جیمیل یا ولت وارد شوید (VIP)' : 'حذف استراتژی'}
+                              aria-label={`حذف ${saved.name}`}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Built-in Presets + Editor Save Actions Row */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs text-slate-500 dark:text-slate-400 ml-1">استراتژی‌های آماده:</span>
@@ -478,35 +853,323 @@ export function StrategyPanel({
                   <button
                     key={preset.id}
                     type="button"
-                    onClick={() => onSelectPreset(preset)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                      activePresetId === preset.id
+                    disabled={isGuestLocked}
+                    onClick={() => {
+                      setSaveFormMode('none');
+                      onSelectPreset(preset);
+                    }}
+                    title={isGuestLocked ? 'برای انتخاب استراتژی با جیمیل یا ولت وارد شوید (VIP)' : undefined}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
+                      !activeSavedScriptId && activePresetId === preset.id
                         ? 'bg-blue-600/10 border-blue-500/50 text-blue-700 dark:text-blue-400'
                         : 'bg-white dark:bg-[#111622] border-slate-200 dark:border-[#1E2636] text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
                     }`}
                   >
-                    {preset.name}
+                    <span>{preset.name}</span>
+                    {isGuestLocked && <VipBadge />}
                   </button>
                 ))}
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  const current = STRATEGY_PRESETS.find((p) => p.id === activePresetId) ?? STRATEGY_PRESETS[0];
-                  onSelectPreset(current);
-                }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors whitespace-nowrap shrink-0"
-                title="بازگردانی کد پیش‌فرض"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                بازنشانی کد
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {/* Live Save Status Indicator */}
+                <span
+                  className={`text-[11px] font-medium px-2 py-1 rounded-md whitespace-nowrap ${
+                    saveStatus === 'saving'
+                      ? 'text-blue-600 dark:text-blue-400 bg-blue-500/10'
+                      : saveStatus === 'just_saved' || saveStatus === 'saved'
+                      ? 'text-emerald-700 dark:text-emerald-400 bg-emerald-500/10'
+                      : 'text-amber-700 dark:text-amber-400 bg-amber-500/10'
+                  }`}
+                >
+                  {saveStatus === 'saving'
+                    ? 'در حال ذخیره...'
+                    : saveStatus === 'just_saved'
+                    ? 'ذخیره شد ✓'
+                    : saveStatus === 'saved'
+                    ? 'ذخیره شده'
+                    : 'تغییرات ذخیره نشده'}
+                </span>
+
+                {onOpenStrategySettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenStrategySettings}
+                    title="باز کردن پنجره شناور تنظیمات پارامترها، بکتست زنده و آلارم استراتژی"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>تنظیمات شناور</span>
+                  </button>
+                )}
+
+                {onOpenFloatingPine && (
+                  <button
+                    type="button"
+                    onClick={onOpenFloatingPine}
+                    title="باز کردن ادیتور پاین‌اسکریپت در پنجره شناور شفاف روی چارت"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-blue-500/45 bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <PictureInPicture2 className="w-3.5 h-3.5" />
+                    <span>پنجره شناور</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleQuickSave()}
+                  disabled={isGuestLocked || isSavingScript}
+                  title={
+                    isGuestLocked
+                      ? 'برای ذخیره کد با جیمیل یا ولت وارد شوید (VIP)'
+                      : 'ذخیره استراتژی فعلی (Ctrl+S)'
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{activeSavedScript ? 'ذخیره تغییرات' : 'ذخیره کد'}</span>
+                  {isGuestLocked && <VipBadge />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openSaveForm('saveAs')}
+                  disabled={isGuestLocked || isSavingScript}
+                  title={
+                    isGuestLocked
+                      ? 'برای ذخیره با نام جدید با جیمیل یا ولت وارد شوید (VIP)'
+                      : 'ذخیره یک کپی با نام جدید'
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] text-slate-700 dark:text-slate-200 hover:border-blue-500/50 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                >
+                  <CopyPlus className="w-3.5 h-3.5" />
+                  <span>ذخیره با نام جدید</span>
+                  {isGuestLocked && <VipBadge />}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isGuestLocked}
+                  onClick={() => {
+                    setSaveFormMode('none');
+                    onNewBlankScript();
+                  }}
+                  title={
+                    isGuestLocked
+                      ? 'برای ساخت کد جدید با جیمیل یا ولت وارد شوید (VIP)'
+                      : 'ساخت فایل پاین اسکریپت جدید'
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 rounded-md border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] hover:border-blue-500/50 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FilePlus2 className="w-3.5 h-3.5" />
+                  <span>کد جدید</span>
+                  {isGuestLocked && <VipBadge />}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isGuestLocked}
+                  onClick={() => {
+                    if (activeSavedScript) {
+                      onScriptChange(activeSavedScript.code);
+                    } else {
+                      const current = STRATEGY_PRESETS.find((p) => p.id === activePresetId) ?? STRATEGY_PRESETS[0];
+                      onSelectPreset(current);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                  title={
+                    isGuestLocked
+                      ? 'برای بازنشانی کد با جیمیل یا ولت وارد شوید (VIP)'
+                      : 'بازگردانی به آخرین نسخه ذخیره‌شده'
+                  }
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>بازنشانی</span>
+                  {isGuestLocked && <VipBadge />}
+                </button>
+              </div>
             </div>
+
+            {/* Inline Save / Save As Name Prompt */}
+            {saveFormMode !== 'none' && (
+              <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg border border-emerald-500/40 bg-emerald-500/8">
+                <span className="text-xs font-medium text-slate-800 dark:text-slate-100 whitespace-nowrap">
+                  {saveFormMode === 'saveAs' ? 'نام استراتژی جدید:' : 'نام برای ذخیره استراتژی:'}
+                </span>
+                <input
+                  type="text"
+                  value={draftName}
+                  maxLength={MAX_SCRIPT_NAME_LEN}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleConfirmSaveForm();
+                    if (e.key === 'Escape') setSaveFormMode('none');
+                  }}
+                  placeholder="مثلاً: استراتژی کراس EMA طلایی"
+                  autoFocus
+                  className="flex-1 min-w-[200px] px-3 py-1.5 rounded-md border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleConfirmSaveForm()}
+                  disabled={!draftName.trim() || isSavingScript}
+                  className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium disabled:opacity-60 transition-colors"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  تأیید و ذخیره
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSaveFormMode('none')}
+                  className="px-2.5 py-1.5 rounded-md text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+                >
+                  انصراف
+                </button>
+              </div>
+            )}
+
+            {/* Save Error Banner */}
+            {saveError && (
+              <div className="flex items-center gap-2 px-3 py-2 rounded-lg border border-rose-500/30 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{saveError}</span>
+              </div>
+            )}
+
+            {/* Live Built-in Indicator Pine Script Editing Banner */}
+            {editingIndicator && (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-lg border transition-colors ${
+                  editingIndicator.error
+                    ? 'border-rose-500/45 bg-rose-500/10'
+                    : 'border-emerald-500/45 bg-emerald-500/10'
+                }`}
+              >
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Code2
+                      className={`w-4 h-4 shrink-0 ${
+                        editingIndicator.error
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    />
+                    <span className="text-xs font-bold text-slate-900 dark:text-white">
+                      ویرایش زنده کد اندیکاتور:
+                    </span>
+                    <span
+                      dir="ltr"
+                      className="font-mono-num text-xs font-semibold text-emerald-700 dark:text-emerald-300"
+                    >
+                      {editingIndicator.shortName}
+                    </span>
+                    <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                      ({editingIndicator.nameFa})
+                    </span>
+                  </div>
+                  {editingIndicator.error ? (
+                    <div className="flex items-center gap-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        خطا در کد (آخرین وضعیت سالم روی چارت حفظ شده): {editingIndicator.error}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                      اعمال آنی و زنده روی چارت فعال است — هر تغییری بلافاصله رسم می‌شود
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onResetIndicatorPineCode && (
+                    <button
+                      type="button"
+                      disabled={!editingIndicator.isCustomized}
+                      onClick={onResetIndicatorPineCode}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-600 bg-white/80 dark:bg-[#0D121D]/80 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-amber-500/50 hover:text-amber-600 dark:hover:text-amber-400 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>بازگشت به پیش‌فرض</span>
+                    </button>
+                  )}
+                  {onExitIndicatorPineEdit && (
+                    <button
+                      type="button"
+                      onClick={onExitIndicatorPineEdit}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 hover:opacity-90 text-[11px] font-semibold transition-opacity"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>پایان ویرایش</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Live Strategy Editing & 150K Backtest Mode Banner */}
+            {!editingIndicator && (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs transition-colors ${
+                  liveStrategyError
+                    ? 'border-rose-500/45 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    : isLiveBacktestMode
+                    ? 'border-emerald-500/35 bg-emerald-500/8 text-emerald-800 dark:text-emerald-300'
+                    : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {liveStrategyError ? (
+                    <>
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        خطا در کد استراتژی (آخرین نسخه سالم روی چارت حفظ شده): {liveStrategyError}
+                      </span>
+                    </>
+                  ) : isLiveBacktestMode ? (
+                    <span>
+                      ویرایش و بکتست لایو فعال است · بازه زیر ۱۵۰٬۰۰۰ کندل (
+                      <span dir="ltr" className="font-mono-num">
+                        {activeCandleCount.toLocaleString('en-US')}
+                      </span>
+                      ) — تغییرات استراتژی بلافاصله روی چارت و آمار اعمال می‌شود
+                    </span>
+                  ) : (
+                    <span>
+                      بازه ۱۵۰٬۰۰۰ کندل و بالاتر (
+                      <span dir="ltr" className="font-mono-num">
+                        {activeCandleCount.toLocaleString('en-US')}
+                      </span>
+                      ) · تغییرات خطوط چارت لایو است؛ برای بکتست و نمایش نتایج دکمه «اجرای بکتست» را بزنید
+                    </span>
+                  )}
+                </div>
+
+                {!isLiveBacktestMode && hasPendingBacktest && !liveStrategyError && (
+                  <button
+                    type="button"
+                    disabled={isGuestLocked || isRangeRunning}
+                    onClick={onRunBacktest}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-55"
+                  >
+                    <Play className="w-3 h-3 fill-current" />
+                    <span>اجرای بکتست</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <div
               dir="ltr"
-              className="flex rounded-lg border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#0D121D] overflow-hidden focus-within:border-blue-500/60 transition-colors"
+              className={`flex rounded-lg border bg-white dark:bg-[#0D121D] overflow-hidden transition-colors ${
+                editingIndicator
+                  ? editingIndicator.error
+                    ? 'border-rose-500/60 focus-within:border-rose-500'
+                    : 'border-emerald-500/55 focus-within:border-emerald-500'
+                  : liveStrategyError
+                  ? 'border-rose-500/60 focus-within:border-rose-500'
+                  : 'border-slate-200 dark:border-[#1E2636] focus-within:border-blue-500/60'
+              }`}
             >
               <div
                 aria-hidden="true"
@@ -517,19 +1180,37 @@ export function StrategyPanel({
                 ))}
               </div>
               <textarea
-                value={script}
-                onChange={(e) => onScriptChange(e.target.value)}
+                value={editorCode}
+                disabled={isGuestLocked && !editingIndicator}
+                onChange={(e) => {
+                  if (editingIndicator && onChangeIndicatorPineCode) {
+                    onChangeIndicatorPineCode(e.target.value);
+                  } else if (!isGuestLocked) {
+                    onScriptChange(e.target.value);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (editingIndicator || isGuestLocked) return;
+                  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                    e.preventDefault();
+                    void handleQuickSave();
+                  }
+                }}
                 spellCheck={false}
                 rows={Math.min(22, Math.max(15, lineCount))}
-                aria-label="ویرایشگر کد Pine Script v5"
-                className="w-full py-3.5 px-4 bg-transparent font-mono-num text-xs leading-6 text-slate-800 dark:text-slate-100 focus:outline-none resize-y"
+                aria-label={
+                  editingIndicator
+                    ? `ویرایشگر زنده Pine Script اندیکاتور ${editingIndicator.shortName}`
+                    : 'ویرایشگر کد Pine Script v5'
+                }
+                className="w-full py-3.5 px-4 bg-transparent font-mono-num text-xs leading-6 text-slate-800 dark:text-slate-100 focus:outline-none resize-y disabled:opacity-60 disabled:cursor-not-allowed"
               />
             </div>
 
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              توابع پشتیبانی‌شده (قابل اجرا روی میلیون‌ها کندل از ۲۰۱۷ تا امروز):{' '}
+              توابع پشتیبانی‌شده (ذخیره سریع با <span dir="ltr" className="font-mono-num">Ctrl+S</span>):{' '}
               <span dir="ltr" className="font-mono-num text-slate-700 dark:text-slate-300">
-                ta.ema, ta.sma, ta.rsi, ta.atr, ta.bb, ta.macd, ta.highest, ta.lowest, ta.crossover, ta.crossunder, plot, strategy.entry, strategy.close
+                ta.ema, ta.sma, ta.wma, ta.hma, ta.vwap, ta.rsi, ta.atr, ta.bb, ta.kc, ta.macd, ta.supertrend, ta.sar, ta.stoch, ta.cci, ta.wpr, ta.dmi, ta.mfi, ta.cmf, ta.obv, ta.pivots, ta.highest, ta.lowest, ta.crossover, ta.crossunder, plot, hline, strategy.entry, strategy.close
               </span>
             </p>
           </div>
@@ -537,8 +1218,9 @@ export function StrategyPanel({
           {/* Right Settings Column: Risk Management */}
           <div className="lg:col-span-4 flex flex-col gap-4 p-4 rounded-lg border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] h-fit">
             <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                مدیریت سرمایه و ریسک
+              <h3 className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                <span>مدیریت سرمایه و ریسک</span>
+                {isGuestLocked && <VipBadge />}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 {backtestMode === 'range'
@@ -547,86 +1229,163 @@ export function StrategyPanel({
               </p>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <label className="flex flex-col gap-1 text-xs">
-                <span className="text-slate-600 dark:text-slate-400">سرمایه اولیه (USDT)</span>
-                <input
-                  type="number"
-                  min={100}
-                  step={500}
-                  value={settings.initialCapital}
-                  onChange={(e) => updateNumSetting('initialCapital', e.target.value)}
-                  dir="ltr"
-                  className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 font-mono-num focus:outline-none focus:border-blue-500"
-                />
-              </label>
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1 text-xs">
+                  <span className="text-slate-600 dark:text-slate-400">سرمایه اولیه (USDT)</span>
+                  <input
+                    type="number"
+                    min={10}
+                    step={500}
+                    disabled={isGuestLocked}
+                    value={settings.initialCapital}
+                    onChange={(e) => updateNumSetting('initialCapital', e.target.value)}
+                    dir="ltr"
+                    className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 font-mono-num focus:outline-none focus:border-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
+                  />
+                </label>
 
-              <label className="flex flex-col gap-1 text-xs">
-                <span className="text-slate-600 dark:text-slate-400">حجم هر معامله (%)</span>
-                <input
-                  type="number"
-                  min={5}
-                  max={100}
-                  step={5}
-                  value={settings.positionSizePct}
-                  onChange={(e) => updateNumSetting('positionSizePct', e.target.value)}
-                  dir="ltr"
-                  className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 font-mono-num focus:outline-none focus:border-blue-500"
-                />
-              </label>
+                <label className="flex flex-col gap-1 text-xs">
+                  <span className="text-slate-600 dark:text-slate-400">کارمزد صرافی (%)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={5}
+                    step={0.01}
+                    disabled={isGuestLocked}
+                    value={settings.commissionPct}
+                    onChange={(e) => updateNumSetting('commissionPct', e.target.value)}
+                    dir="ltr"
+                    className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 font-mono-num focus:outline-none focus:border-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
+                  />
+                </label>
+              </div>
 
-              <label className="flex flex-col gap-1 text-xs">
-                <span className="text-slate-600 dark:text-slate-400">کارمزد صرافی (%)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={settings.commissionPct}
-                  onChange={(e) => updateNumSetting('commissionPct', e.target.value)}
-                  dir="ltr"
-                  className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 font-mono-num focus:outline-none focus:border-blue-500"
-                />
-              </label>
+              {/* Position Sizing Mode: Percent of Initial Capital vs Fixed USD */}
+              <div className="space-y-2 pt-2 border-t border-slate-200/80 dark:border-[#1E2636]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    نحوه تعیین حجم معامله
+                  </span>
+                  <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#1E2636]">
+                    <button
+                      type="button"
+                      disabled={isGuestLocked}
+                      onClick={() =>
+                        onSettingsChange({ ...settings, positionSizeMode: 'percent' })
+                      }
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                        (settings.positionSizeMode ?? 'percent') === 'percent'
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      درصدی (%)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isGuestLocked}
+                      onClick={() =>
+                        onSettingsChange({
+                          ...settings,
+                          positionSizeMode: 'fixed_usd',
+                          positionSizeUsd:
+                            settings.positionSizeUsd ??
+                            Math.max(10, Math.round((settings.initialCapital * settings.positionSizePct) / 100)),
+                        })
+                      }
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                        settings.positionSizeMode === 'fixed_usd'
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      مقدار ثابت ($)
+                    </button>
+                  </div>
+                </div>
 
-              <label className="flex flex-col gap-1 text-xs">
-                <span className="text-slate-600 dark:text-slate-400">حد ضرر SL (%)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={50}
-                  step={0.5}
-                  value={settings.stopLossPct}
-                  onChange={(e) => updateNumSetting('stopLossPct', e.target.value)}
-                  dir="ltr"
-                  className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 font-mono-num focus:outline-none focus:border-blue-500"
-                />
-              </label>
+                {(settings.positionSizeMode ?? 'percent') === 'percent' ? (
+                  <label className="flex flex-col gap-1 text-xs">
+                    <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
+                      <span>حجم هر معامله (% از کل سرمایه اولیه)</span>
+                      <span dir="ltr" className="font-mono-num text-[11px] text-blue-600 dark:text-blue-400">
+                        {formatUsd((settings.initialCapital * settings.positionSizePct) / 100)}
+                      </span>
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      step={5}
+                      disabled={isGuestLocked}
+                      value={settings.positionSizePct}
+                      onChange={(e) => updateNumSetting('positionSizePct', e.target.value)}
+                      dir="ltr"
+                      className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 font-mono-num focus:outline-none focus:border-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </label>
+                ) : (
+                  <div className="space-y-2.5">
+                    <label className="flex flex-col gap-1 text-xs">
+                      <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
+                        <span>مبلغ ثابت هر معامله (USDT)</span>
+                        <span dir="ltr" className="font-mono-num text-[11px] text-blue-600 dark:text-blue-400">
+                          {settings.initialCapital > 0
+                            ? `${(((settings.positionSizeUsd ?? 1000) / settings.initialCapital) * 100).toFixed(1)}%`
+                            : '—'}
+                        </span>
+                      </div>
+                      <input
+                        type="number"
+                        min={1}
+                        step={100}
+                        disabled={isGuestLocked}
+                        value={settings.positionSizeUsd ?? 1000}
+                        onChange={(e) => updateNumSetting('positionSizeUsd', e.target.value)}
+                        dir="ltr"
+                        className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 font-mono-num focus:outline-none focus:border-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
+                      />
+                    </label>
 
-              <label className="flex flex-col gap-1 text-xs col-span-2">
-                <span className="text-slate-600 dark:text-slate-400">حد سود TP (% · صفر=خاموش)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={0.5}
-                  value={settings.takeProfitPct}
-                  onChange={(e) => updateNumSetting('takeProfitPct', e.target.value)}
-                  dir="ltr"
-                  className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 font-mono-num focus:outline-none focus:border-blue-500"
-                />
-              </label>
+                    <label
+                      className={`flex items-start justify-between gap-2 p-2.5 rounded-md border border-emerald-500/25 bg-emerald-500/5 ${
+                        isGuestLocked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                      }`}
+                    >
+                      <div className="space-y-0.5">
+                        <span className="block text-xs font-medium text-slate-800 dark:text-slate-100">
+                          سود مرکب (Compound Profit)
+                        </span>
+                        <span className="block text-[10.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          سود خالص کسب‌شده به‌صورت خودکار به مبلغ ثابت هر معامله اضافه می‌شود
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        disabled={isGuestLocked}
+                        checked={Boolean(settings.compoundProfit)}
+                        onChange={(e) =>
+                          onSettingsChange({ ...settings, compoundProfit: e.target.checked })
+                        }
+                        className="w-4 h-4 mt-0.5 accent-emerald-600 rounded shrink-0 disabled:cursor-not-allowed"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
             </div>
 
-            <label className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-[#1E2636] cursor-pointer">
+            <label className={`flex items-center justify-between pt-2 border-t border-slate-200 dark:border-[#1E2636] ${isGuestLocked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}>
               <span className="text-xs text-slate-700 dark:text-slate-300">
                 مجاز بودن پوزیشن فروش (Short)
               </span>
               <input
                 type="checkbox"
+                disabled={isGuestLocked}
                 checked={settings.allowShort}
                 onChange={(e) => onSettingsChange({ ...settings, allowShort: e.target.checked })}
-                className="w-4 h-4 accent-blue-600 rounded"
+                className="w-4 h-4 accent-blue-600 rounded disabled:cursor-not-allowed"
               />
             </label>
           </div>
@@ -731,9 +1490,17 @@ export function StrategyPanel({
 
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    نمودار رشد سرمایه (Equity Curve)
-                  </h4>
+                  <div className="flex items-center gap-2">
+                    <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      نمودار رشد سرمایه و دراوداون (Equity & Drawdown)
+                    </h4>
+                    {isDeepBacktestRunning && (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>در حال محاسبه بکتست کامل...</span>
+                      </span>
+                    )}
+                  </div>
                   <span className="text-xs text-slate-500 dark:text-slate-400">
                     {backtestMode === 'range' ? 'بازه دستی · ' : ''}
                     {result.metrics.totalTrades.toLocaleString('en-US')} معامله روی{' '}
@@ -745,6 +1512,7 @@ export function StrategyPanel({
                   data={result.equityCurve}
                   initialCapital={settings.initialCapital}
                   isDark={isDark}
+                  onSelectTime={onFocusTrade}
                 />
               </div>
             </>
@@ -767,14 +1535,16 @@ export function StrategyPanel({
                 <button
                   key={dir}
                   type="button"
+                  disabled={isGuestLocked}
                   onClick={() => setDirectionFilter(dir)}
-                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center gap-1 px-3 py-1 text-xs font-medium rounded-md disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
                     directionFilter === dir
                       ? 'bg-white dark:bg-[#1A2233] text-slate-900 dark:text-slate-100 shadow-xs'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                   }`}
                 >
-                  {dir === 'all' ? 'همه' : dir === 'long' ? 'فقط Long' : 'فقط Short'}
+                  <span>{dir === 'all' ? 'همه' : dir === 'long' ? 'فقط Long' : 'فقط Short'}</span>
+                  {isGuestLocked && <VipBadge compact />}
                 </button>
               ))}
             </div>
@@ -805,10 +1575,10 @@ export function StrategyPanel({
                       <tr
                         key={t.id}
                         onClick={() => {
-                          if (backtestMode === 'chart') onFocusTrade(t.entryTime);
+                          if (!isGuestLocked && backtestMode === 'chart') onFocusTrade(t.entryTime);
                         }}
                         className={`${
-                          backtestMode === 'chart' ? 'cursor-pointer' : ''
+                          !isGuestLocked && backtestMode === 'chart' ? 'cursor-pointer' : ''
                         } hover:bg-slate-50 dark:hover:bg-[#161D2C] transition-colors`}
                       >
                         <td className="py-2.5 px-3 font-mono-num text-slate-500">{t.id}</td>
@@ -840,7 +1610,21 @@ export function StrategyPanel({
                         <td className="py-2.5 px-3 font-mono-num text-slate-900 dark:text-slate-100" dir="ltr">
                           ${formatAssetPrice(t.exitPrice)}
                         </td>
-                        <td className="py-2.5 px-3 text-slate-600 dark:text-slate-400">{t.exitReason}</td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`font-medium ${
+                              t.exitReason === 'استاپ تریل'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : t.exitReason === 'حد ضرر'
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : t.exitReason === 'حد سود'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            {t.exitReason}
+                          </span>
+                        </td>
                         <td className="py-2.5 px-3 font-mono-num font-semibold" dir="ltr">
                           <span
                             className={
@@ -867,21 +1651,23 @@ export function StrategyPanel({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={page <= 1}
+                      disabled={isGuestLocked || page <= 1}
                       onClick={() => setPage((p) => Math.max(1, p - 1))}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-[#1A2233] transition-colors"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-slate-50 dark:hover:bg-[#1A2233] transition-colors"
                     >
                       <ChevronRight className="w-3.5 h-3.5" />
-                      قبلی
+                      <span>قبلی</span>
+                      {isGuestLocked && <VipBadge compact />}
                     </button>
                     <button
                       type="button"
-                      disabled={page >= totalPages}
+                      disabled={isGuestLocked || page >= totalPages}
                       onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-[#1A2233] transition-colors"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#111622] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-slate-50 dark:hover:bg-[#1A2233] transition-colors"
                     >
-                      بعدی
+                      <span>بعدی</span>
                       <ChevronLeft className="w-3.5 h-3.5" />
+                      {isGuestLocked && <VipBadge compact />}
                     </button>
                   </div>
                 </div>

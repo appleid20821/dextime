@@ -1,16 +1,64 @@
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
-import { runPineBacktestFromBuffer } from './src/lib/pineEngine.ts';
-import type { BacktestSettings, MarketPair, MarketType } from './src/types/market.ts';
+import {
+  runPineBacktestFromBuffer,
+  runPineBacktestFromColumns,
+  type SeriesColumns,
+} from './src/lib/pineEngine.ts';
+import { registerAccountRoutes } from './src/server/accountStore.ts';
+import { registerNftRoutes } from './src/server/nftStore.ts';
+import { registerAccessControlRoutes } from './src/server/accessControl.ts';
+import { registerChatSystem } from './src/server/chatStore.ts';
+import { getApiTimeoutMs, isApiEnabled, type ManagedApiId } from './src/server/apiRegistry.ts';
+import { registerAlertRoutes } from './src/server/alertDispatch.ts';
+import { registerAlertEngine } from './src/server/alertEngine.ts';
+import {
+  fetchForexHistoricalCandles,
+  fetchForexLiveUpdate,
+  fetchForexTicker,
+  resolveForexSpec,
+  searchForexPairs,
+} from './src/server/forexFeed.ts';
+import type { BacktestSettings, MarketPair, MarketType, TrailingStopType } from './src/types/market.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Load local .env file if present (platform environment variables always take precedence)
+try {
+  const envFile = path.join(__dirname, '.env');
+  if (fs.existsSync(envFile)) {
+    const rawEnv = fs.readFileSync(envFile, 'utf8');
+    for (const line of rawEnv.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const k = trimmed.slice(0, eqIdx).trim();
+      let v = trimmed.slice(eqIdx + 1).trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+        v = v.slice(1, -1);
+      }
+      if (k && process.env[k] === undefined) {
+        process.env[k] = v;
+      }
+    }
+  }
+} catch {
+  // ignore local .env load errors
+}
+
 const app = express();
+const httpServer = http.createServer(app);
+app.use((_req, res, next) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  next();
+});
 app.use(express.json({ limit: '1mb' }));
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -21,17 +69,50 @@ const BINANCE_VISION_ZIP = 'https://data.binance.vision/data/spot/monthly/klines
 const DEXSCREENER_API = 'https://api.dexscreener.com';
 const GECKOTERMINAL_API = 'https://api.geckoterminal.com/api/v2';
 const DEXPAPRIKA_API = 'https://api.dexpaprika.com';
+const TRADINGSTRATEGY_API = 'https://tradingstrategy.ai/api';
+const THEGRAPH_AUTH_URL = 'https://auth.thegraph.market/v1/auth/issue';
+const THEGRAPH_TOKEN_API_BASE = 'https://api.pinax.network';
 
 const DEFAULT_SYMBOL = 'ETHUSDT';
 const CRYPTO_GENESIS_MS = Date.UTC(2017, 7, 17, 0, 0, 0);
-const MAX_CHART_CANDLES = 300_000;
+const FREE_MAX_CHART_CANDLES = 300_000;
+const MAX_CHART_CANDLES = 3_000_000;
 const FLOATS_PER_CANDLE = 6; // timeSec, open, high, low, close, volume
+const BYTES_PER_CANDLE = FLOATS_PER_CANDLE * 8;
+const DEEP_WINDOW_DEFAULT = 50_000;
 
 const CACHE_DIR = path.resolve(__dirname, '.cache');
 const MONTHS_CACHE_DIR = path.resolve(CACHE_DIR, 'months');
 if (!fs.existsSync(MONTHS_CACHE_DIR)) {
   fs.mkdirSync(MONTHS_CACHE_DIR, { recursive: true });
 }
+registerAccountRoutes(app, CACHE_DIR);
+registerNftRoutes(app);
+registerAlertRoutes(app);
+const accessControl = registerAccessControlRoutes(app, CACHE_DIR, {
+  onClearCaches: () => {
+    const clearedMemoryEntries = memoryDatasets.size;
+    memoryDatasets.clear();
+    cexCatalogCache = null;
+    let clearedDiskFiles = 0;
+    try {
+      const entries = fs.readdirSync(CACHE_DIR);
+      for (const name of entries) {
+        if (!name.endsWith('.f64') && !name.endsWith('.json.tmp')) continue;
+        try {
+          fs.unlinkSync(path.join(CACHE_DIR, name));
+          clearedDiskFiles++;
+        } catch {
+          // ignore individual file errors
+        }
+      }
+    } catch {
+      // ignore directory errors
+    }
+    return { clearedMemoryEntries, clearedDiskFiles };
+  },
+});
+registerChatSystem(app, httpServer, CACHE_DIR, accessControl);
 
 const SYMBOL_REGEX = /^[A-Z0-9]{2,24}$/;
 const CHAIN_REGEX = /^[a-z0-9-]{2,32}$/;
@@ -66,6 +147,51 @@ const DEX_CHAIN_TO_GECKO: Record<string, { geckoNetwork: string; label: string }
   aptos: { geckoNetwork: 'aptos', label: 'Aptos' },
   robinhood: { geckoNetwork: 'robinhood', label: 'Robinhood' },
   elysium: { geckoNetwork: 'elysium', label: 'Elysium' },
+};
+
+const DEX_CHAIN_TO_TRADINGSTRATEGY: Record<string, string> = {
+  ethereum: 'ethereum',
+  bsc: 'binance',
+  base: 'base',
+  arbitrum: 'arbitrum',
+  polygon: 'polygon',
+  avalanche: 'avalanche',
+  berachain: 'berachain',
+  unichain: 'unichain',
+};
+
+const INTERVAL_TO_TRADINGSTRATEGY: Record<string, { bucket: string; stepSec: number; resampleSec?: number }> = {
+  '1m': { bucket: '1m', stepSec: 60 },
+  '5m': { bucket: '5m', stepSec: 300 },
+  '15m': { bucket: '15m', stepSec: 900 },
+  '30m': { bucket: '15m', stepSec: 900, resampleSec: 1800 },
+  '1h': { bucket: '1h', stepSec: 3600 },
+  '4h': { bucket: '4h', stepSec: 14400 },
+  '1d': { bucket: '1d', stepSec: 86400 },
+  '1w': { bucket: '7d', stepSec: 604800 },
+};
+
+const DEX_CHAIN_TO_PINAX: Record<string, string> = {
+  ethereum: 'mainnet',
+  bsc: 'bsc',
+  base: 'base',
+  arbitrum: 'arbitrum-one',
+  polygon: 'polygon',
+  optimism: 'optimism',
+  avalanche: 'avalanche',
+  unichain: 'unichain',
+  hyperevm: 'hyperevm',
+};
+
+const INTERVAL_TO_PINAX: Record<string, { interval: string; stepSec: number; resampleSec?: number }> = {
+  '1m': { interval: '1m', stepSec: 60 },
+  '5m': { interval: '5m', stepSec: 300 },
+  '15m': { interval: '5m', stepSec: 300, resampleSec: 900 },
+  '30m': { interval: '30m', stepSec: 1800 },
+  '1h': { interval: '1h', stepSec: 3600 },
+  '4h': { interval: '4h', stepSec: 14400 },
+  '1d': { interval: '1d', stepSec: 86400 },
+  '1w': { interval: '1w', stepSec: 604800 },
 };
 
 const KNOWN_QUOTE_ASSETS = ['USDT', 'USDC', 'FDUSD', 'BUSD', 'BTC', 'ETH', 'BNB', 'EUR', 'TRY', 'SOL'];
@@ -388,6 +514,8 @@ interface TickerPayload {
   lowPrice: number;
   volume: number;
   quoteVolume: number;
+  volume5mUsd?: number;
+  volume1hUsd?: number;
   openPrice: number;
   liquidityUsd?: number;
   baseAddress?: string;
@@ -468,6 +596,21 @@ function parseMarketQuery(query: Record<string, unknown>): MarketRequest {
     };
   }
 
+  if (rawType === 'forex') {
+    const rawForexInput =
+      typeof query.symbol === 'string' && query.symbol.trim()
+        ? query.symbol.trim().toUpperCase()
+        : 'EURUSD';
+    const spec = resolveForexSpec(rawForexInput);
+    if (!spec) {
+      throw new Error('نماد فارکس انتخاب‌شده پشتیبانی نمی‌شود.');
+    }
+    return {
+      marketType: 'forex',
+      symbol: spec.symbol,
+    };
+  }
+
   const rawInput =
     typeof query.symbol === 'string' && query.symbol.trim()
       ? query.symbol.trim().toUpperCase()
@@ -489,6 +632,9 @@ function makeDatasetCacheKey(market: MarketRequest, interval: string): string {
   if (market.marketType === 'dex' && market.chainId && market.pairAddress) {
     const hash = crypto.createHash('sha256').update(market.pairAddress).digest('hex').slice(0, 20);
     return `dex_${market.chainId}_${hash}_${interval}`;
+  }
+  if (market.marketType === 'forex') {
+    return `forex_${market.symbol.toLowerCase()}_${interval}`;
   }
   return `cex_${market.symbol.toLowerCase()}_${interval}`;
 }
@@ -558,6 +704,223 @@ function saveDiskCache(cacheKey: string, interval: string, candles: Candle[], so
   return ds;
 }
 
+interface DeepDiskMeta {
+  count: number;
+  oldestTime: number;
+  newestTime: number;
+  source: string;
+  updatedAt: number;
+}
+
+function getDeepCacheFilePath(cacheKey: string): string {
+  return safeCachePath(CACHE_DIR, `${cacheKey}.deep.f64`);
+}
+
+function getDeepMetaFilePath(cacheKey: string): string {
+  return safeCachePath(CACHE_DIR, `${cacheKey}.deep.meta.json`);
+}
+
+function loadDeepDiskMeta(cacheKey: string): DeepDiskMeta | null {
+  const dataPath = getDeepCacheFilePath(cacheKey);
+  const metaPath = getDeepMetaFilePath(cacheKey);
+  if (!fs.existsSync(dataPath) || !fs.existsSync(metaPath)) return null;
+  try {
+    const stat = fs.statSync(dataPath);
+    if (stat.size < BYTES_PER_CANDLE || stat.size % BYTES_PER_CANDLE !== 0) return null;
+    const rawMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<DeepDiskMeta>;
+    const fileCandles = Math.floor(stat.size / BYTES_PER_CANDLE);
+    if (!rawMeta || typeof rawMeta.count !== 'number' || rawMeta.count !== fileCandles) {
+      return null;
+    }
+    return {
+      count: fileCandles,
+      oldestTime: Number(rawMeta.oldestTime) || 0,
+      newestTime: Number(rawMeta.newestTime) || 0,
+      source: typeof rawMeta.source === 'string' ? rawMeta.source : 'Binance Vision Archive (3M)',
+      updatedAt: Number(rawMeta.updatedAt) || stat.mtimeMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readDeepDiskSlice(cacheKey: string, startCandle: number, takeCount: number): Buffer {
+  const dataPath = getDeepCacheFilePath(cacheKey);
+  const safeStart = Math.max(0, Math.floor(startCandle));
+  const safeCount = Math.max(0, Math.floor(takeCount));
+  if (safeCount === 0) return Buffer.alloc(0);
+
+  const byteOffset = safeStart * BYTES_PER_CANDLE;
+  const byteLength = safeCount * BYTES_PER_CANDLE;
+  const out = Buffer.allocUnsafe(byteLength);
+  const fd = fs.openSync(dataPath, 'r');
+  try {
+    let totalRead = 0;
+    while (totalRead < byteLength) {
+      const n = fs.readSync(fd, out, totalRead, byteLength - totalRead, byteOffset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    return totalRead === byteLength ? out : out.subarray(0, totalRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readDeepDiskColumns(cacheKey: string, startCandle: number, takeCount: number): SeriesColumns {
+  const dataPath = getDeepCacheFilePath(cacheKey);
+  const safeStart = Math.max(0, Math.floor(startCandle));
+  const safeCount = Math.max(0, Math.floor(takeCount));
+
+  const times = new Float64Array(safeCount);
+  const open = new Float64Array(safeCount);
+  const high = new Float64Array(safeCount);
+  const low = new Float64Array(safeCount);
+  const close = new Float64Array(safeCount);
+  const volume = new Float64Array(safeCount);
+
+  if (safeCount === 0) {
+    return { times, open, high, low, close, volume };
+  }
+
+  const CHUNK_CANDLES = 65_536;
+  const chunkBuf = Buffer.allocUnsafe(CHUNK_CANDLES * BYTES_PER_CANDLE);
+  const fd = fs.openSync(dataPath, 'r');
+  let filled = 0;
+
+  try {
+    while (filled < safeCount) {
+      const wantCandles = Math.min(CHUNK_CANDLES, safeCount - filled);
+      const wantBytes = wantCandles * BYTES_PER_CANDLE;
+      const fileOffset = (safeStart + filled) * BYTES_PER_CANDLE;
+      let bytesRead = 0;
+      while (bytesRead < wantBytes) {
+        const n = fs.readSync(fd, chunkBuf, bytesRead, wantBytes - bytesRead, fileOffset + bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
+      }
+      const gotCandles = Math.floor(bytesRead / BYTES_PER_CANDLE);
+      if (gotCandles <= 0) break;
+
+      const floats = new Float64Array(
+        chunkBuf.buffer,
+        chunkBuf.byteOffset,
+        gotCandles * FLOATS_PER_CANDLE
+      );
+      for (let i = 0; i < gotCandles; i++) {
+        const off = i * FLOATS_PER_CANDLE;
+        const dst = filled + i;
+        times[dst] = floats[off];
+        open[dst] = floats[off + 1];
+        high[dst] = floats[off + 2];
+        low[dst] = floats[off + 3];
+        close[dst] = floats[off + 4];
+        volume[dst] = floats[off + 5];
+      }
+      filled += gotCandles;
+      if (gotCandles < wantCandles) break;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  if (filled < safeCount) {
+    return {
+      times: times.subarray(0, filled),
+      open: open.subarray(0, filled),
+      high: high.subarray(0, filled),
+      low: low.subarray(0, filled),
+      close: close.subarray(0, filled),
+      volume: volume.subarray(0, filled),
+    };
+  }
+  return { times, open, high, low, close, volume };
+}
+
+function findDeepDiskTimeIndex(
+  cacheKey: string,
+  baseStartCandle: number,
+  totalCount: number,
+  targetTimeSec: number
+): number {
+  if (totalCount <= 1) return 0;
+  const dataPath = getDeepCacheFilePath(cacheKey);
+  const fd = fs.openSync(dataPath, 'r');
+  const tmp = Buffer.allocUnsafe(8);
+
+  const readTimeAt = (idx: number): number => {
+    const fileOffset = (baseStartCandle + idx) * BYTES_PER_CANDLE;
+    const n = fs.readSync(fd, tmp, 0, 8, fileOffset);
+    if (n < 8) return 0;
+    return tmp.readDoubleLE(0);
+  };
+
+  try {
+    let lo = 0;
+    let hi = totalCount - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const t = readTimeAt(mid);
+      if (t < targetTimeSec) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) {
+      const tCurr = readTimeAt(lo);
+      const tPrev = readTimeAt(lo - 1);
+      if (Math.abs(tPrev - targetTimeSec) < Math.abs(tCurr - targetTimeSec)) {
+        return lo - 1;
+      }
+    }
+    return lo;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function sanitizeServerBacktestSettings(raw?: Partial<BacktestSettings>): BacktestSettings {
+  const clampNum = (v: unknown, fallback: number, min: number, max: number): number => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  };
+  const rawTrailType = raw?.trailingStopType;
+  const validTrailType: TrailingStopType =
+    rawTrailType === 'percent' ||
+    rawTrailType === 'atr' ||
+    rawTrailType === 'swing' ||
+    rawTrailType === 'step' ||
+    rawTrailType === 'parabolic'
+      ? rawTrailType
+      : 'percent';
+
+  return {
+    initialCapital: clampNum(raw?.initialCapital, 10000, 10, 100_000_000),
+    positionSizeMode: raw?.positionSizeMode === 'fixed_usd' ? 'fixed_usd' : 'percent',
+    positionSizePct: clampNum(raw?.positionSizePct, 100, 1, 100),
+    positionSizeUsd: clampNum(raw?.positionSizeUsd, 1000, 1, 100_000_000),
+    compoundProfit: Boolean(raw?.compoundProfit),
+    commissionPct: clampNum(raw?.commissionPct, 0.05, 0, 5),
+    stopLossPct: clampNum(raw?.stopLossPct, 0, 0, 99),
+    takeProfitPct: clampNum(raw?.takeProfitPct, 0, 0, 1000),
+    allowShort: raw?.allowShort ?? true,
+    stopLossEnabled:
+      typeof raw?.stopLossEnabled === 'boolean' ? raw.stopLossEnabled : undefined,
+    takeProfitEnabled:
+      typeof raw?.takeProfitEnabled === 'boolean' ? raw.takeProfitEnabled : undefined,
+    trailingStopEnabled: Boolean(raw?.trailingStopEnabled),
+    trailingStopType: validTrailType,
+    trailingStopPct: clampNum(raw?.trailingStopPct, 2.0, 0.05, 50),
+    trailingActivationPct: clampNum(raw?.trailingActivationPct, 0, 0, 200),
+    trailingAtrPeriod: Math.round(clampNum(raw?.trailingAtrPeriod, 14, 2, 100)),
+    trailingAtrMult: clampNum(raw?.trailingAtrMult, 2.5, 0.2, 15),
+    trailingSwingLookback: Math.round(clampNum(raw?.trailingSwingLookback, 10, 2, 120)),
+    trailingStepPct: clampNum(raw?.trailingStepPct, 1.0, 0.05, 30),
+    trailingSarStep: clampNum(raw?.trailingSarStep, 0.02, 0.002, 0.2),
+    trailingSarMax: clampNum(raw?.trailingSarMax, 0.2, 0.02, 0.5),
+    showRiskLevelsOnChart: raw?.showRiskLevelsOnChart !== false,
+  };
+}
+
 function bufferToCandleMap(buf: Float64Array): Map<number, Candle> {
   const map = new Map<number, Candle>();
   const count = buf.length / FLOATS_PER_CANDLE;
@@ -576,16 +939,37 @@ function bufferToCandleMap(buf: Float64Array): Map<number, Candle> {
   return map;
 }
 
+function resolveManagedApiIdForUrl(url: string): ManagedApiId | null {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host === 'api.mexc.com') return 'mexc';
+    if (host === 'data-api.binance.vision' || host === 'data.binance.vision') return 'binance_vision';
+    if (host === 'api.dexscreener.com') return 'dexscreener';
+    if (host === 'api.geckoterminal.com') return 'geckoterminal';
+    if (host === 'api.dexpaprika.com') return 'dexpaprika';
+    if (host === 'tradingstrategy.ai' || host.endsWith('.tradingstrategy.ai')) return 'tradingstrategy';
+    if (host === 'api.pinax.network' || host === 'auth.thegraph.market') return 'thegraph';
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
 async function fetchJsonWithRetry<T>(
   url: string,
   timeoutMs = 9000,
   retries = 3,
   extraHeaders?: Record<string, string>
 ): Promise<T> {
+  const managedApiId = resolveManagedApiIdForUrl(url);
+  if (managedApiId && !isApiEnabled(managedApiId)) {
+    throw new Error(`API ${managedApiId} توسط ادمین غیرفعال شده است.`);
+  }
+  const effectiveTimeoutMs = managedApiId ? getApiTimeoutMs(managedApiId) : timeoutMs;
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
     try {
       const response = await fetch(url, {
         signal: controller.signal,
@@ -597,7 +981,7 @@ async function fetchJsonWithRetry<T>(
       });
       if (response.status === 429) {
         const retryAfterSec = Number(response.headers.get('retry-after')) || 0;
-        const waitMs = Math.min(4000, Math.max(600 * (attempt + 1), retryAfterSec * 1000));
+        const waitMs = Math.min(8000, Math.max(1000 * (attempt + 1), retryAfterSec * 1000));
         if (attempt < retries) {
           await new Promise((r) => setTimeout(r, waitMs));
           continue;
@@ -621,6 +1005,194 @@ async function fetchJsonWithRetry<T>(
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error('Network request failed');
+}
+
+// ---------------- Global GeckoTerminal Priority Rate-Limiter & Cooldown Gate ----------------
+
+const GECKO_WINDOW_MS = 60_000;
+const GECKO_BG_MAX_PER_MIN = 12; // Reserve remaining ~18 req/min strictly for OHLCV charts & backtests
+const GECKO_OHLCV_MIN_GAP_MS = 2250; // <= ~26 req/min ceiling to stay under GeckoTerminal's 30 req/min limit
+
+const geckoReqTimestamps: number[] = [];
+let geckoCooldownUntil = 0;
+let geckoOhlcvActiveCount = 0;
+let lastGeckoOhlcvAt = 0;
+let geckoOhlcvChain: Promise<void> = Promise.resolve();
+
+function pruneGeckoWindow(now: number): void {
+  while (geckoReqTimestamps.length > 0 && now - geckoReqTimestamps[0] > GECKO_WINDOW_MS) {
+    geckoReqTimestamps.shift();
+  }
+}
+
+function recordGeckoRequest(): void {
+  const now = Date.now();
+  pruneGeckoWindow(now);
+  geckoReqTimestamps.push(now);
+}
+
+function noteGeckoRateLimit(retryAfterSec: number, attempt: number): number {
+  const fallbackMs = [5000, 10_000, 18_000, 28_000, 40_000][Math.min(attempt, 4)];
+  const waitMs = Math.min(45_000, Math.max(fallbackMs, retryAfterSec * 1000));
+  geckoCooldownUntil = Math.max(geckoCooldownUntil, Date.now() + waitMs);
+  return waitMs;
+}
+
+async function sleepAbortable(ms: number, isAborted?: () => boolean): Promise<void> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (isAborted?.()) return;
+    await new Promise((r) => setTimeout(r, Math.min(350, end - Date.now())));
+  }
+}
+
+/**
+ * Low-priority GeckoTerminal fetch for Search / Trending enrichment.
+ * Automatically yields whenever a Chart/Backtest OHLCV job is active, GeckoTerminal is cooling down,
+ * or background quota is already full — never burns chart/backtest quota or triggers 429 storms.
+ */
+async function fetchGeckoBackgroundJson<T>(url: string, timeoutMs = 7000): Promise<T | null> {
+  const now = Date.now();
+  pruneGeckoWindow(now);
+  if (geckoOhlcvActiveCount > 0 || now < geckoCooldownUntil || geckoReqTimestamps.length >= GECKO_BG_MAX_PER_MIN) {
+    return null;
+  }
+
+  recordGeckoRequest();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json;version=20230302',
+        'User-Agent': 'ETHLab-ChartClient/2.0',
+      },
+    });
+    if (response.status === 429) {
+      const retryAfterSec = Number(response.headers.get('retry-after')) || 0;
+      noteGeckoRateLimit(retryAfterSec, 1);
+      return null;
+    }
+    if (!response.ok) return null;
+    return (await response.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * High-priority serialized GeckoTerminal OHLCV fetch for DEX Charts & DEX Range Backtests.
+ * Enforces safe inter-request pacing and waits out Retry-After / progressive cooldowns cleanly.
+ */
+async function fetchGeckoOhlcvJson<T>(
+  url: string,
+  options?: {
+    timeoutMs?: number;
+    maxRetries?: number;
+    isAborted?: () => boolean;
+    onCooldownWait?: (waitSec: number) => void;
+  }
+): Promise<T> {
+  const timeoutMs = options?.timeoutMs ?? 14_000;
+  const maxRetries = options?.maxRetries ?? 5;
+  const isAborted = options?.isAborted;
+
+  const runAttempt = async (): Promise<T> => {
+    geckoOhlcvActiveCount++;
+    try {
+      let lastErr: unknown;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (isAborted?.()) {
+          throw new Error('عملیات توسط کاربر لغو شد.');
+        }
+
+        // Wait out any active global GeckoTerminal cooldown
+        const now = Date.now();
+        if (geckoCooldownUntil > now) {
+          const waitMs = geckoCooldownUntil - now;
+          options?.onCooldownWait?.(Math.max(1, Math.ceil(waitMs / 1000)));
+          await sleepAbortable(waitMs, isAborted);
+          if (isAborted?.()) throw new Error('عملیات توسط کاربر لغو شد.');
+        }
+
+        // Polite pacing between consecutive OHLCV calls
+        const gapLeft = GECKO_OHLCV_MIN_GAP_MS - (Date.now() - lastGeckoOhlcvAt);
+        if (gapLeft > 0) {
+          await sleepAbortable(gapLeft, isAborted);
+          if (isAborted?.()) throw new Error('عملیات توسط کاربر لغو شد.');
+        }
+
+        lastGeckoOhlcvAt = Date.now();
+        recordGeckoRequest();
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const response = await fetch(url, {
+            signal: controller.signal,
+            headers: {
+              Accept: 'application/json;version=20230302',
+              'User-Agent': 'ETHLab-ChartClient/2.0',
+            },
+          });
+
+          if (response.status === 429) {
+            const retryAfterSec = Number(response.headers.get('retry-after')) || 0;
+            const waitMs = noteGeckoRateLimit(retryAfterSec, attempt);
+            if (attempt < maxRetries) {
+              options?.onCooldownWait?.(Math.max(1, Math.ceil(waitMs / 1000)));
+              await sleepAbortable(waitMs, isAborted);
+              continue;
+            }
+            throw new Error('محدودیت موقت سرویس دیتای DEX (HTTP 429) — لطفاً چند ثانیه بعد دوباره تلاش کنید.');
+          }
+
+          if (response.status >= 400 && response.status < 500) {
+            const clientErr = new Error(
+              response.status === 404
+                ? 'دیتای تاریخی کندل برای این استخر در سرویس DEX ثبت نشده است (HTTP 404).'
+                : `HTTP ${response.status}`
+            ) as Error & { noRetry?: boolean };
+            clientErr.noRetry = true;
+            throw clientErr;
+          }
+
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+
+          return (await response.json()) as T;
+        } catch (err) {
+          lastErr = err;
+          if (
+            err instanceof Error &&
+            (err.message.includes('HTTP 429') || (err as Error & { noRetry?: boolean }).noRetry)
+          ) {
+            throw err;
+          }
+          if (attempt < maxRetries && !isAborted?.()) {
+            await sleepAbortable(1000 * (attempt + 1), isAborted);
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error('خطا در دریافت دیتای کندل DEX');
+    } finally {
+      geckoOhlcvActiveCount = Math.max(0, geckoOhlcvActiveCount - 1);
+    }
+  };
+
+  // Serialize OHLCV requests through the global queue so concurrent chart/backtest calls never collide
+  const nextPromise = geckoOhlcvChain.then(runAttempt, runAttempt);
+  geckoOhlcvChain = nextPromise.then(
+    () => undefined,
+    () => undefined
+  );
+  return nextPromise;
 }
 
 function normalizeTimestampToSec(rawTs: number): number {
@@ -1278,9 +1850,8 @@ let trendingDexCache: { updatedAt: number; pools: MarketPair[] } | null = null;
 
 async function fetchGeckoPools(url: string): Promise<MarketPair[]> {
   try {
-    const payload = await fetchJsonWithRetry<GeckoPoolResponse>(url, 7000, 1, {
-      Accept: 'application/json;version=20230302',
-    });
+    const payload = await fetchGeckoBackgroundJson<GeckoPoolResponse>(url, 7000);
+    if (!payload) return [];
     const incMap = new Map<string, GeckoIncludedItem>();
     if (Array.isArray(payload.included)) {
       for (const inc of payload.included) incMap.set(inc.id, inc);
@@ -1300,7 +1871,7 @@ async function fetchGeckoPools(url: string): Promise<MarketPair[]> {
 
 async function getTrendingDexPools(forceFresh = false): Promise<MarketPair[]> {
   const now = Date.now();
-  const ttl = forceFresh ? 15_000 : 60_000;
+  const ttl = forceFresh ? 45_000 : 120_000;
   if (trendingDexCache && now - trendingDexCache.updatedAt < ttl) {
     return trendingDexCache.pools;
   }
@@ -1316,7 +1887,7 @@ async function getTrendingDexPools(forceFresh = false): Promise<MarketPair[]> {
 async function searchGeckoPoolsCached(query: string, forceFresh = false): Promise<MarketPair[]> {
   const key = query.toLowerCase();
   const now = Date.now();
-  const ttl = forceFresh ? 15_000 : 30_000;
+  const ttl = forceFresh ? 30_000 : 90_000;
   const cached = geckoSearchCache.get(key);
   if (cached && now - cached.updatedAt < ttl) {
     return cached.pools;
@@ -1331,7 +1902,7 @@ async function searchGeckoPoolsCached(query: string, forceFresh = false): Promis
     }
     geckoSearchCache.set(key, { updatedAt: now, pools });
   }
-  return pools;
+  return cached?.pools ?? pools;
 }
 
 const geckoNetworkPoolsCache = new Map<string, { updatedAt: number; pools: MarketPair[] }>();
@@ -1345,20 +1916,20 @@ async function fetchGeckoNetworkPoolsCached(
   if (!chainMeta) return [];
 
   const now = Date.now();
-  const ttl = forceFresh ? 15_000 : 45_000;
+  const ttl = forceFresh ? 45_000 : 120_000;
   const cached = geckoNetworkPoolsCache.get(chainId);
   if (cached && now - cached.updatedAt < ttl) {
     return cached.pools;
   }
 
   const net = encodeURIComponent(chainMeta.geckoNetwork);
+  // Conserve GeckoTerminal quota: chains already covered by DexPaprika only need 1 trending_pools call
   const urls = [
     `${GECKOTERMINAL_API}/networks/${net}/trending_pools?include=base_token,quote_token,dex&page=1`,
-    `${GECKOTERMINAL_API}/networks/${net}/pools?include=base_token,quote_token,dex&page=1`,
   ];
-  // For chains without DexPaprika coverage (e.g. Elysium), also query top DEX endpoints gently
   if (!DEXPAPRIKA_SUPPORTED_NETWORKS.has(chainId)) {
-    for (const dexId of geckoDexIds.slice(0, 3)) {
+    urls.push(`${GECKOTERMINAL_API}/networks/${net}/pools?include=base_token,quote_token,dex&page=1`);
+    for (const dexId of geckoDexIds.slice(0, 2)) {
       urls.push(
         `${GECKOTERMINAL_API}/networks/${net}/dexes/${encodeURIComponent(dexId)}/pools?include=base_token,quote_token,dex&page=1`
       );
@@ -1366,7 +1937,6 @@ async function fetchGeckoNetworkPoolsCached(
   }
 
   const uniq = new Map<string, MarketPair>();
-  // Run in small batches of 2 to respect GeckoTerminal public rate limits
   for (let i = 0; i < urls.length; i += 2) {
     const slice = urls.slice(i, i + 2);
     const batches = await Promise.all(slice.map((u) => fetchGeckoPools(u)));
@@ -1387,7 +1957,7 @@ async function fetchGeckoNetworkPoolsCached(
     }
     geckoNetworkPoolsCache.set(chainId, { updatedAt: now, pools: out });
   }
-  return out;
+  return out.length > 0 ? out : cached?.pools ?? [];
 }
 
 function isContractAddressQuery(q: string): boolean {
@@ -2297,15 +2867,890 @@ async function loadCustomDateRangeBuffer(
 }
 
 const DEX_FREE_LOOKBACK_MS = 180 * 86_400_000; // GeckoTerminal free OHLCV covers ~180 days
+const DEX_THEGRAPH_GENESIS_MS = Date.UTC(2021, 0, 1, 0, 0, 0);
+
+// ---------------- The Graph Market / Token API (Pinax) EVM DEX OHLCV Client ----------------
+
+let theGraphJwtCache: { apiKey: string; token: string; expiresAtMs: number } | null = null;
+let theGraphDetectedMaxLimit = 1000;
+interface DexPairReference {
+  priceUsd: number;
+  priceNative: number;
+  baseTokenAddress?: string;
+  quoteTokenAddress?: string;
+  dexId?: string;
+  updatedAt: number;
+}
+
+const dexPriceScaleCache = new Map<string, DexPairReference>();
+
+interface TradingStrategyPairInfo {
+  pairId: number;
+  exchangeType: string;
+  exchangeSlug: string;
+  exchangeName: string;
+  poolAddress: string;
+  baseTokenAddress: string;
+  quoteTokenAddress: string;
+  usdPriceLatest: number;
+  isPriorityDex: boolean;
+  isSiblingMatch: boolean;
+}
+
+const tradingStrategyPairCache = new Map<
+  string,
+  { info: TradingStrategyPairInfo | null; updatedAt: number }
+>();
+
+const COMMON_HUB_TOKENS = new Set<string>([
+  '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', // WETH (ETH)
+  '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', // USDC (ETH)
+  '0xdac17f958d2ee523a2206206994597c13d831ec7', // USDT (ETH)
+  '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599', // WBTC (ETH)
+  '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c', // WBNB (BSC)
+  '0x55d398326f99059ff775485246999027b3197955', // USDT (BSC)
+  '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', // USDC (BSC)
+  '0x4200000000000000000000000000000000000006', // WETH (Base/OP)
+  '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', // USDC (Base)
+  '0x82af49447d8a07e3bd95bd0d56f35241523fbab1', // WETH (Arbitrum)
+  '0xaf88d065e77c8cc2239327c5edb3a432268e5831', // USDC (Arbitrum)
+  '0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9', // USDT (Arbitrum)
+  '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270', // WPOL (Polygon)
+  '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359', // USDC (Polygon)
+  '0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7', // WAVAX (Avalanche)
+]);
+
+function getTheGraphApiKey(): string | null {
+  const key = (process.env.THEGRAPH_TOKEN_API_KEY || '').trim();
+  return key.length > 8 ? key : null;
+}
+
+async function getTheGraphJwt(): Promise<string | null> {
+  const apiKey = getTheGraphApiKey();
+  if (!apiKey) return null;
+  if (apiKey.startsWith('eyJ')) return apiKey;
+
+  const now = Date.now();
+  if (theGraphJwtCache && theGraphJwtCache.apiKey === apiKey && theGraphJwtCache.expiresAtMs > now + 60_000) {
+    return theGraphJwtCache.token;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(THEGRAPH_AUTH_URL, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ api_key: apiKey }),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { token?: string; expires_at?: number };
+    if (!json.token) return null;
+
+    let expiresAtMs = now + 12 * 3600_000;
+    if (typeof json.expires_at === 'number' && json.expires_at > 0) {
+      expiresAtMs = json.expires_at > 1e12 ? json.expires_at : json.expires_at * 1000;
+    } else {
+      try {
+        const parts = json.token.split('.');
+        if (parts.length === 3) {
+          const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: number };
+          if (typeof payload.exp === 'number') expiresAtMs = payload.exp * 1000;
+        }
+      } catch {
+        // use default 12h expiry
+      }
+    }
+    theGraphJwtCache = { apiKey, token: json.token, expiresAtMs };
+    return json.token;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface PinaxOhlcRow {
+  datetime?: string;
+  open?: number;
+  high?: number;
+  low?: number;
+  close?: number;
+  volume?: number;
+}
+
+function parsePinaxDatetimeSec(dt: string | undefined): number {
+  if (!dt) return NaN;
+  const iso = dt.includes('T') ? (dt.endsWith('Z') ? dt : `${dt}Z`) : `${dt.replace(' ', 'T')}Z`;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : NaN;
+}
+
+async function fetchPinaxOhlcPage(
+  network: string,
+  poolAddress: string,
+  pinaxInterval: string,
+  options: { endTimeSec?: number; startTimeSec?: number; limit?: number; isAborted?: () => boolean }
+): Promise<{ candles: Candle[]; maxLimitDetected?: number; rateLimited?: boolean }> {
+  const jwt = await getTheGraphJwt();
+  if (!jwt) return { candles: [] };
+
+  const attemptFetch = async (limit: number): Promise<Response> => {
+    const params = new URLSearchParams({
+      network,
+      pool: poolAddress.toLowerCase(),
+      interval: pinaxInterval,
+      limit: String(limit),
+    });
+    if (options.startTimeSec !== undefined && Number.isFinite(options.startTimeSec)) {
+      params.set('start_time', String(Math.floor(options.startTimeSec)));
+    }
+    if (options.endTimeSec !== undefined && Number.isFinite(options.endTimeSec)) {
+      params.set('end_time', String(Math.floor(options.endTimeSec)));
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    try {
+      return await fetch(`${THEGRAPH_TOKEN_API_BASE}/v1/evm/pools/ohlc?${params.toString()}`, {
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+          Accept: 'application/json',
+          'User-Agent': 'ETHLab-ChartClient/2.0',
+        },
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let limit = Math.min(options.limit ?? theGraphDetectedMaxLimit, theGraphDetectedMaxLimit);
+  for (let retry = 0; retry < 3; retry++) {
+    if (options.isAborted?.()) return { candles: [] };
+    let res: Response;
+    try {
+      res = await attemptFetch(limit);
+    } catch {
+      if (retry < 2) {
+        await sleepAbortable(450 * (retry + 1), options.isAborted);
+        continue;
+      }
+      return { candles: [] };
+    }
+
+    if (res.status === 403) {
+      const txt = await res.text().catch(() => '');
+      const capMatch = txt.match(/exceeds maximum of\s+(\d+)\s+items/i);
+      if (capMatch) {
+        const cap = Math.max(1, Number(capMatch[1]));
+        theGraphDetectedMaxLimit = Math.min(theGraphDetectedMaxLimit, cap);
+        limit = theGraphDetectedMaxLimit;
+        continue;
+      }
+      return { candles: [] };
+    }
+
+    if (res.status === 401) {
+      theGraphJwtCache = null;
+      return { candles: [] };
+    }
+
+    if (res.status === 429) {
+      if (retry < 2) {
+        await sleepAbortable(1200 * (retry + 1), options.isAborted);
+        continue;
+      }
+      return { candles: [], rateLimited: true };
+    }
+
+    if (!res.ok) return { candles: [] };
+
+    const json = (await res.json()) as { data?: PinaxOhlcRow[] };
+    const rows = Array.isArray(json.data) ? json.data : [];
+    const parsed: Candle[] = [];
+    for (const row of rows) {
+      const t = parsePinaxDatetimeSec(row.datetime);
+      const o = Number(row.open);
+      const h = Number(row.high);
+      const l = Number(row.low);
+      const c = Number(row.close);
+      const v = Number(row.volume);
+      if (!Number.isFinite(t) || !Number.isFinite(c) || c <= 0) continue;
+      const openVal = Number.isFinite(o) && o > 0 ? o : c;
+      const highVal = Number.isFinite(h) && h > 0 ? Math.max(h, openVal, c) : Math.max(openVal, c);
+      const lowVal = Number.isFinite(l) && l > 0 ? Math.min(l, openVal, c) : Math.min(openVal, c);
+      parsed.push({
+        time: t,
+        open: openVal,
+        high: highVal,
+        low: lowVal,
+        close: c,
+        volume: Number.isFinite(v) && v >= 0 ? v : 0,
+      });
+    }
+    return { candles: parsed, maxLimitDetected: theGraphDetectedMaxLimit };
+  }
+  return { candles: [] };
+}
+
+async function getDexUsdPriceReference(
+  chainId: string,
+  pairAddress: string
+): Promise<DexPairReference | null> {
+  const key = `${chainId}:${pairAddress.toLowerCase()}`;
+  const cached = dexPriceScaleCache.get(key);
+  if (cached && Date.now() - cached.updatedAt < 120_000) {
+    return cached;
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(
+        `${DEXSCREENER_API}/latest/dex/pairs/${encodeURIComponent(chainId)}/${encodeURIComponent(pairAddress)}`,
+        { signal: controller.signal, headers: { 'User-Agent': 'ETHLab-ChartClient/2.0' } }
+      );
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        pair?: {
+          dexId?: string;
+          priceUsd?: string;
+          priceNative?: string;
+          baseToken?: { address?: string };
+          quoteToken?: { address?: string };
+        };
+        pairs?: Array<{
+          dexId?: string;
+          priceUsd?: string;
+          priceNative?: string;
+          baseToken?: { address?: string };
+          quoteToken?: { address?: string };
+        }>;
+      };
+      const pair = json.pairs?.[0] ?? json.pair;
+      const priceUsd = Number(pair?.priceUsd);
+      const priceNative = Number(pair?.priceNative);
+      if (Number.isFinite(priceUsd) && priceUsd > 0) {
+        const entry: DexPairReference = {
+          priceUsd,
+          priceNative: Number.isFinite(priceNative) && priceNative > 0 ? priceNative : priceUsd,
+          baseTokenAddress: pair?.baseToken?.address?.toLowerCase(),
+          quoteTokenAddress: pair?.quoteToken?.address?.toLowerCase(),
+          dexId: pair?.dexId?.toLowerCase(),
+          updatedAt: Date.now(),
+        };
+        dexPriceScaleCache.set(key, entry);
+        return entry;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // ignore DexScreener reference failure
+  }
+  return null;
+}
+
+// ---------------- TradingStrategy.ai Free EVM DEX OHLCV Client (Priority 1: Uniswap & PancakeSwap) ----------------
+
+interface TradingStrategyPairRow {
+  pair_id?: number;
+  exchange_type?: string;
+  exchange_slug?: string;
+  exchange_name?: string;
+  pool_address?: string;
+  base_token_address?: string;
+  quote_token_address?: string;
+  usd_price_latest?: number;
+}
+
+interface TradingStrategyCandleRow {
+  ts?: string;
+  o?: number;
+  h?: number;
+  l?: number;
+  c?: number;
+  v?: number;
+}
+
+async function queryTradingStrategyPairsByToken(
+  tsChain: string,
+  tokenAddress: string,
+  isAborted?: () => boolean
+): Promise<TradingStrategyPairRow[]> {
+  if (isAborted?.()) return [];
+  const params = new URLSearchParams({
+    chain_slugs: tsChain,
+    token_addresses: tokenAddress.toLowerCase(),
+    sort: 'volume_30d',
+    direction: 'desc',
+    page_size: '50',
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(`${TRADINGSTRATEGY_API}/pairs?${params.toString()}`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'ETHLab-ChartClient/2.0' },
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as { results?: TradingStrategyPairRow[] };
+    return Array.isArray(json.results) ? json.results : [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveTradingStrategyPair(
+  chainId: string,
+  pairAddress: string,
+  isAborted?: () => boolean
+): Promise<TradingStrategyPairInfo | null> {
+  const tsChain = DEX_CHAIN_TO_TRADINGSTRATEGY[chainId];
+  if (!tsChain) return null;
+
+  const lowerPool = pairAddress.toLowerCase();
+  if (!/^0x[a-f0-9]{40,64}$/.test(lowerPool)) return null;
+
+  const cacheKey = `${chainId}:${lowerPool}`;
+  const cached = tradingStrategyPairCache.get(cacheKey);
+  if (cached) {
+    const ttl = cached.info ? 3_600_000 : 600_000;
+    if (Date.now() - cached.updatedAt < ttl) {
+      return cached.info;
+    }
+  }
+
+  const dsRef = await getDexUsdPriceReference(chainId, pairAddress);
+  if (!dsRef || (!dsRef.baseTokenAddress && !dsRef.quoteTokenAddress)) {
+    return null;
+  }
+
+  // Query the less-common (non-hub) token first so exact pool_address shows up in 1 fast call
+  const candidates: string[] = [];
+  const baseAddr = dsRef.baseTokenAddress?.toLowerCase();
+  const quoteAddr = dsRef.quoteTokenAddress?.toLowerCase();
+  if (baseAddr && quoteAddr) {
+    const baseIsHub = COMMON_HUB_TOKENS.has(baseAddr);
+    const quoteIsHub = COMMON_HUB_TOKENS.has(quoteAddr);
+    if (baseIsHub && !quoteIsHub) {
+      candidates.push(quoteAddr, baseAddr);
+    } else {
+      candidates.push(baseAddr, quoteAddr);
+    }
+  } else if (baseAddr) {
+    candidates.push(baseAddr);
+  } else if (quoteAddr) {
+    candidates.push(quoteAddr);
+  }
+
+  let matched: TradingStrategyPairRow | null = null;
+  let isSiblingMatch = false;
+  const collectedRows: TradingStrategyPairRow[] = [];
+
+  for (const tokenAddr of candidates) {
+    if (isAborted?.()) return null;
+    const rows = await queryTradingStrategyPairsByToken(tsChain, tokenAddr, isAborted);
+    collectedRows.push(...rows);
+    // Exact pool contract address match guarantees zero pair/fee-tier ambiguity
+    const exact = rows.find((r) => (r.pool_address || '').toLowerCase() === lowerPool);
+    if (exact && typeof exact.pair_id === 'number' && exact.exchange_type) {
+      matched = exact;
+      isSiblingMatch = false;
+      break;
+    }
+  }
+
+  // Sibling Uniswap/PancakeSwap fallback for unindexed DEXes on the same chain (e.g. Aerodrome, Uniswap V4, Ramses):
+  // Find the highest-volume Uniswap/PancakeSwap pool for the EXACT SAME baseToken with matching USD price (within 20%)
+  if (!matched && baseAddr && !COMMON_HUB_TOKENS.has(baseAddr) && collectedRows.length > 0) {
+    const siblingCandidates = collectedRows.filter((r) => {
+      if (typeof r.pair_id !== 'number' || !r.exchange_type) return false;
+      if ((r.base_token_address || '').toLowerCase() !== baseAddr) return false;
+      const usd = Number(r.usd_price_latest);
+      if (!Number.isFinite(usd) || usd <= 0 || dsRef.priceUsd <= 0) return false;
+      return Math.abs(usd - dsRef.priceUsd) / dsRef.priceUsd <= 0.2;
+    });
+
+    if (siblingCandidates.length > 0) {
+      siblingCandidates.sort((a, b) => {
+        const aScore =
+          (/uniswap|pancakeswap/i.test(a.exchange_slug || '') ? 4 : 0) +
+          (quoteAddr && (a.quote_token_address || '').toLowerCase() === quoteAddr ? 2 : 0);
+        const bScore =
+          (/uniswap|pancakeswap/i.test(b.exchange_slug || '') ? 4 : 0) +
+          (quoteAddr && (b.quote_token_address || '').toLowerCase() === quoteAddr ? 2 : 0);
+        return bScore - aScore;
+      });
+      matched = siblingCandidates[0];
+      isSiblingMatch = true;
+    }
+  }
+
+  if (!matched || typeof matched.pair_id !== 'number' || !matched.exchange_type) {
+    tradingStrategyPairCache.set(cacheKey, { info: null, updatedAt: Date.now() });
+    return null;
+  }
+
+  const tsBase = (matched.base_token_address || '').toLowerCase();
+  const tsQuote = (matched.quote_token_address || '').toLowerCase();
+  const tsUsd = Number(matched.usd_price_latest);
+
+  // Verify token price orientation matches DexScreener's baseToken so chart & live ticker never disagree
+  const sameBaseToken = Boolean(baseAddr && tsBase && baseAddr === tsBase);
+  const priceAligned =
+    Number.isFinite(tsUsd) && tsUsd > 0 && dsRef.priceUsd > 0
+      ? Math.abs(tsUsd - dsRef.priceUsd) / dsRef.priceUsd <= 0.55
+      : sameBaseToken;
+
+  if (!sameBaseToken && !priceAligned) {
+    // Inverted base/quote orientation vs DexScreener -> let GeckoTerminal/TheGraph serve exact orientation
+    tradingStrategyPairCache.set(cacheKey, { info: null, updatedAt: Date.now() });
+    return null;
+  }
+
+  const exSlug = (matched.exchange_slug || '').toLowerCase();
+  const exName = matched.exchange_name || matched.exchange_slug || matched.exchange_type;
+  const isPriorityDex = /uniswap|pancakeswap/i.test(exSlug) || /uniswap|pancakeswap/i.test(exName);
+
+  const info: TradingStrategyPairInfo = {
+    pairId: matched.pair_id,
+    exchangeType: matched.exchange_type,
+    exchangeSlug: exSlug,
+    exchangeName: exName,
+    poolAddress: (matched.pool_address || lowerPool).toLowerCase(),
+    baseTokenAddress: tsBase,
+    quoteTokenAddress: tsQuote,
+    usdPriceLatest: Number.isFinite(tsUsd) ? tsUsd : dsRef.priceUsd,
+    isPriorityDex,
+    isSiblingMatch,
+  };
+  tradingStrategyPairCache.set(cacheKey, { info, updatedAt: Date.now() });
+  return info;
+}
+
+function formatTsIso(sec: number): string {
+  return new Date(Math.floor(sec) * 1000).toISOString().slice(0, 19);
+}
+
+async function fetchTradingStrategyCandlePage(
+  pairInfo: TradingStrategyPairInfo,
+  bucket: string,
+  startSec: number,
+  endSec: number,
+  isAborted?: () => boolean
+): Promise<{ candles: Candle[]; rateLimited?: boolean }> {
+  const params = new URLSearchParams({
+    pair_id: String(pairInfo.pairId),
+    exchange_type: pairInfo.exchangeType,
+    time_bucket: bucket,
+    start: formatTsIso(startSec),
+    end: formatTsIso(endSec),
+  });
+
+  for (let retry = 0; retry < 3; retry++) {
+    if (isAborted?.()) return { candles: [] };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 16_000);
+    let res: Response;
+    try {
+      res = await fetch(`${TRADINGSTRATEGY_API}/candles?${params.toString()}`, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json', 'User-Agent': 'ETHLab-ChartClient/2.0' },
+      });
+    } catch {
+      clearTimeout(timer);
+      if (retry < 2) {
+        await sleepAbortable(600 * (retry + 1), isAborted);
+        continue;
+      }
+      return { candles: [] };
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (res.status === 429) {
+      if (retry < 2) {
+        await sleepAbortable(1500 * (retry + 1), isAborted);
+        continue;
+      }
+      return { candles: [], rateLimited: true };
+    }
+
+    if (!res.ok) return { candles: [] };
+
+    const json = (await res.json()) as Record<string, TradingStrategyCandleRow[]>;
+    const rows = json[String(pairInfo.pairId)];
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { candles: [] };
+    }
+
+    const parsed: Candle[] = [];
+    for (const row of rows) {
+      const t = parsePinaxDatetimeSec(row.ts);
+      const o = Number(row.o);
+      const h = Number(row.h);
+      const l = Number(row.l);
+      const c = Number(row.c);
+      const v = Number(row.v);
+      if (!Number.isFinite(t) || !Number.isFinite(c) || c <= 0) continue;
+      const openVal = Number.isFinite(o) && o > 0 ? o : c;
+      const highVal = Number.isFinite(h) && h > 0 ? Math.max(h, openVal, c) : Math.max(openVal, c);
+      const lowVal = Number.isFinite(l) && l > 0 ? Math.min(l, openVal, c) : Math.min(openVal, c);
+      parsed.push({
+        time: t,
+        open: openVal,
+        high: highVal,
+        low: lowVal,
+        close: c,
+        volume: Number.isFinite(v) && v >= 0 ? v : 0,
+      });
+    }
+    return { candles: parsed };
+  }
+  return { candles: [] };
+}
+
+async function fetchTradingStrategyPoolCandles(options: {
+  chainId: string;
+  pairAddress: string;
+  intervalKey: string;
+  targetBars: number;
+  startSec?: number;
+  endSec: number;
+  maxPages: number;
+  isAborted?: () => boolean;
+  onProgress?: (info: {
+    loaded: number;
+    pct: number;
+    completedPages: number;
+    totalPages: number;
+    dateLabel: string;
+    pairInfo: TradingStrategyPairInfo;
+  }) => void;
+}): Promise<{ candles: Candle[]; pairInfo: TradingStrategyPairInfo | null }> {
+  const tsCfg = INTERVAL_TO_TRADINGSTRATEGY[options.intervalKey];
+  if (!tsCfg || !DEX_CHAIN_TO_TRADINGSTRATEGY[options.chainId]) {
+    return { candles: [], pairInfo: null };
+  }
+
+  const pairInfo = await resolveTradingStrategyPair(options.chainId, options.pairAddress, options.isAborted);
+  if (!pairInfo) {
+    return { candles: [], pairInfo: null };
+  }
+
+  const genesisSec = Math.floor(DEX_THEGRAPH_GENESIS_MS / 1000);
+  const rawTarget = tsCfg.resampleSec
+    ? Math.ceil((options.targetBars * tsCfg.resampleSec) / tsCfg.stepSec)
+    : options.targetBars;
+
+  // TradingStrategy paginates forward up to 10,000 candles per request
+  const initialStartSec =
+    options.startSec !== undefined
+      ? Math.max(genesisSec, Math.floor(options.startSec))
+      : Math.max(genesisSec, Math.floor(options.endSec - Math.ceil(rawTarget * 1.15) * tsCfg.stepSec));
+
+  const endSec = Math.floor(options.endSec);
+  if (initialStartSec >= endSec) {
+    return { candles: [], pairInfo };
+  }
+
+  const estSpanBars = Math.max(1, Math.ceil((endSec - initialStartSec) / tsCfg.stepSec));
+  const estTotalPages = Math.min(options.maxPages, Math.max(1, Math.ceil(estSpanBars / 9900)));
+
+  const collected = new Map<number, Candle>();
+  let cursorStart = initialStartSec;
+  let pagesDone = 0;
+
+  while (pagesDone < options.maxPages && cursorStart < endSec && !options.isAborted?.()) {
+    const page = await fetchTradingStrategyCandlePage(pairInfo, tsCfg.bucket, cursorStart, endSec, options.isAborted);
+    pagesDone++;
+
+    if (page.candles.length === 0) break;
+
+    let newestSec = -Infinity;
+    for (const c of page.candles) {
+      collected.set(c.time, c);
+      if (c.time > newestSec) newestSec = c.time;
+    }
+
+    const spanTotal = Math.max(1, endSec - initialStartSec);
+    const spanCovered = Number.isFinite(newestSec) ? Math.min(spanTotal, Math.max(0, newestSec - initialStartSec)) : 0;
+    const pct = Math.min(92, Math.max(12, Math.round((spanCovered / spanTotal) * 90)));
+
+    options.onProgress?.({
+      loaded: collected.size,
+      pct,
+      completedPages: pagesDone,
+      totalPages: Math.max(estTotalPages, pagesDone),
+      dateLabel: Number.isFinite(newestSec) ? new Date(newestSec * 1000).toISOString().slice(0, 10) : '',
+      pairInfo,
+    });
+
+    if (page.rateLimited || page.candles.length < 9800 || !Number.isFinite(newestSec) || newestSec <= cursorStart) {
+      break;
+    }
+    cursorStart = newestSec + tsCfg.stepSec;
+  }
+
+  // For chart sync (no explicit startSec): if a low-activity pool returned few bars in the recent window,
+  // try one wider historical lookback down toward genesis so the chart isn't sparse
+  if (
+    options.startSec === undefined &&
+    collected.size < Math.min(rawTarget, 250) &&
+    initialStartSec > genesisSec &&
+    pagesDone < options.maxPages &&
+    !options.isAborted?.()
+  ) {
+    const widerStart = Math.max(genesisSec, initialStartSec - Math.max(rawTarget * 4, 2000) * tsCfg.stepSec);
+    const extra = await fetchTradingStrategyCandlePage(
+      pairInfo,
+      tsCfg.bucket,
+      widerStart,
+      initialStartSec,
+      options.isAborted
+    );
+    for (const c of extra.candles) {
+      collected.set(c.time, c);
+    }
+  }
+
+  let sorted = Array.from(collected.values()).sort((a, b) => a.time - b.time);
+  if (tsCfg.resampleSec) {
+    sorted = resampleCandles(sorted, tsCfg.resampleSec);
+  }
+  return { candles: sorted, pairInfo };
+}
+
+function calibratePinaxCandlesToUsd(
+  candles: Candle[],
+  ref: { priceUsd: number; priceNative: number } | null
+): Candle[] {
+  if (!ref || candles.length === 0) return candles;
+  let newest = candles[0];
+  for (let i = 1; i < candles.length; i++) {
+    if (candles[i].time > newest.time) newest = candles[i];
+  }
+  const sample = newest.close;
+  if (!Number.isFinite(sample) || sample <= 0) return candles;
+
+  const relErr = (a: number, b: number) => (b > 0 ? Math.abs(a - b) / b : Infinity);
+  const directUsdErr = relErr(sample, ref.priceUsd);
+  const invUsdErr = relErr(1 / sample, ref.priceUsd);
+  const directNativeErr = relErr(sample, ref.priceNative);
+  const invNativeErr = relErr(1 / sample, ref.priceNative);
+
+  let invert = false;
+  let scale = 1;
+
+  if (directUsdErr <= 0.4) {
+    invert = false;
+    scale = 1;
+  } else if (invUsdErr <= 0.4) {
+    invert = true;
+    scale = 1;
+  } else if (directNativeErr <= 0.4 && ref.priceNative > 0) {
+    invert = false;
+    scale = ref.priceUsd / ref.priceNative;
+  } else if (invNativeErr <= 0.4 && ref.priceNative > 0) {
+    invert = true;
+    scale = ref.priceUsd / ref.priceNative;
+  } else {
+    return candles;
+  }
+
+  if (!invert && Math.abs(scale - 1) < 1e-6) return candles;
+
+  return candles.map((c) => {
+    if (invert) {
+      const o = scale / c.open;
+      const cl = scale / c.close;
+      const hi = scale / c.low;
+      const lo = scale / c.high;
+      return {
+        time: c.time,
+        open: o,
+        high: Math.max(hi, o, cl),
+        low: Math.min(lo, o, cl),
+        close: cl,
+        volume: c.volume,
+      };
+    }
+    return {
+      time: c.time,
+      open: c.open * scale,
+      high: c.high * scale,
+      low: c.low * scale,
+      close: c.close * scale,
+      volume: c.volume,
+    };
+  });
+}
+
+async function fetchTheGraphPoolCandles(options: {
+  chainId: string;
+  pairAddress: string;
+  intervalKey: string;
+  targetBars: number;
+  startSec?: number;
+  endSec: number;
+  maxRequests: number;
+  isAborted?: () => boolean;
+  onProgress?: (info: { loaded: number; pct: number; completedPages: number; totalPages: number; dateLabel: string }) => void;
+}): Promise<Candle[]> {
+  const pinaxNet = DEX_CHAIN_TO_PINAX[options.chainId];
+  const pinaxCfg = INTERVAL_TO_PINAX[options.intervalKey];
+  if (!pinaxNet || !pinaxCfg || !getTheGraphApiKey()) return [];
+
+  const rawTarget = pinaxCfg.resampleSec
+    ? Math.ceil((options.targetBars * pinaxCfg.resampleSec) / pinaxCfg.stepSec)
+    : options.targetBars;
+
+  // Probe the newest window first (this also auto-detects free 10-item vs paid 1000-item limit)
+  const firstPage = await fetchPinaxOhlcPage(pinaxNet, options.pairAddress, pinaxCfg.interval, {
+    endTimeSec: options.endSec,
+    limit: Math.min(rawTarget, theGraphDetectedMaxLimit),
+    isAborted: options.isAborted,
+  });
+
+  if (firstPage.candles.length === 0) return [];
+
+  const collected = new Map<number, Candle>();
+  let oldestSec = Infinity;
+  for (const c of firstPage.candles) {
+    collected.set(c.time, c);
+    if (c.time < oldestSec) oldestSec = c.time;
+  }
+
+  const pageSize = Math.max(1, theGraphDetectedMaxLimit);
+  const estTotalPages = Math.min(
+    options.maxRequests,
+    Math.max(1, Math.ceil(rawTarget / pageSize))
+  );
+
+  options.onProgress?.({
+    loaded: collected.size,
+    pct: Math.min(92, Math.max(8, Math.round((1 / estTotalPages) * 90))),
+    completedPages: 1,
+    totalPages: estTotalPages,
+    dateLabel: Number.isFinite(oldestSec) ? new Date(oldestSec * 1000).toISOString().slice(0, 10) : '',
+  });
+
+  let pagesDone = 1;
+  let cursorEndSec = oldestSec - pinaxCfg.stepSec;
+  const reachedStart = () =>
+    options.startSec !== undefined && Number.isFinite(oldestSec) && oldestSec <= options.startSec;
+
+  if (!reachedStart() && collected.size < rawTarget && pagesDone < estTotalPages) {
+    // When pageSize is small (free tier = 10 items), fetch small parallel batches of 4 windows
+    const batchSize = pageSize <= 50 ? 4 : 1;
+    const windowSpanSec = pageSize * pinaxCfg.stepSec;
+    let emptyStreak = 0;
+
+    while (
+      pagesDone < estTotalPages &&
+      collected.size < rawTarget &&
+      !reachedStart() &&
+      cursorEndSec > Math.floor(DEX_THEGRAPH_GENESIS_MS / 1000) &&
+      !options.isAborted?.()
+    ) {
+      const remainingPages = estTotalPages - pagesDone;
+      const runBatch = Math.min(batchSize, remainingPages);
+      const batchEnds: number[] = [];
+      for (let b = 0; b < runBatch; b++) {
+        const endCandidate = cursorEndSec - b * windowSpanSec;
+        if (options.startSec !== undefined && endCandidate < options.startSec - windowSpanSec) break;
+        if (endCandidate < Math.floor(DEX_THEGRAPH_GENESIS_MS / 1000)) break;
+        batchEnds.push(endCandidate);
+      }
+      if (batchEnds.length === 0) break;
+
+      const batchResults = await Promise.all(
+        batchEnds.map((endT) =>
+          fetchPinaxOhlcPage(pinaxNet, options.pairAddress, pinaxCfg.interval, {
+            endTimeSec: endT,
+            limit: pageSize,
+            isAborted: options.isAborted,
+          })
+        )
+      );
+
+      let batchAdded = 0;
+      let batchOldest = Infinity;
+      let hitRateLimit = false;
+      for (const r of batchResults) {
+        if (r.rateLimited) hitRateLimit = true;
+        for (const c of r.candles) {
+          if (!collected.has(c.time)) batchAdded++;
+          collected.set(c.time, c);
+          if (c.time < batchOldest) batchOldest = c.time;
+          if (c.time < oldestSec) oldestSec = c.time;
+        }
+      }
+
+      pagesDone += batchEnds.length;
+      options.onProgress?.({
+        loaded: collected.size,
+        pct: Math.min(92, Math.max(10, Math.round((pagesDone / estTotalPages) * 90))),
+        completedPages: pagesDone,
+        totalPages: estTotalPages,
+        dateLabel: Number.isFinite(oldestSec) ? new Date(oldestSec * 1000).toISOString().slice(0, 10) : '',
+      });
+
+      if (hitRateLimit) break;
+
+      if (batchAdded === 0) {
+        emptyStreak++;
+        if (emptyStreak >= 2) break;
+        cursorEndSec -= batchEnds.length * windowSpanSec;
+      } else {
+        emptyStreak = 0;
+        cursorEndSec = Number.isFinite(batchOldest)
+          ? Math.min(batchOldest - pinaxCfg.stepSec, batchEnds[batchEnds.length - 1] - windowSpanSec)
+          : batchEnds[batchEnds.length - 1] - windowSpanSec;
+      }
+    }
+  }
+
+  let rawSorted = Array.from(collected.values()).sort((a, b) => a.time - b.time);
+  const priceRef = await getDexUsdPriceReference(options.chainId, options.pairAddress);
+  rawSorted = calibratePinaxCandlesToUsd(rawSorted, priceRef);
+
+  if (pinaxCfg.resampleSec) {
+    rawSorted = resampleCandles(rawSorted, pinaxCfg.resampleSec);
+  }
+  return rawSorted;
+}
 
 function getDexBacktestCacheFile(chainId: string, pairAddress: string, intervalKey: string): string {
   const hash = crypto.createHash('sha256').update(pairAddress).digest('hex').slice(0, 20);
   return safeCachePath(CACHE_DIR, `dex_bt_${chainId}_${hash}_${intervalKey}.f64`);
 }
 
+function candlesToFloat64(candles: Candle[]): Float64Array {
+  const out = new Float64Array(candles.length * FLOATS_PER_CANDLE);
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    const off = i * FLOATS_PER_CANDLE;
+    out[off] = c.time;
+    out[off + 1] = c.open;
+    out[off + 2] = c.high;
+    out[off + 3] = c.low;
+    out[off + 4] = c.close;
+    out[off + 5] = c.volume;
+  }
+  return out;
+}
+
 /**
- * Loads historical OHLCV candles for a DEX pool over a custom date range (up to 180 days via GeckoTerminal)
- * strictly for server-side backtesting, with persistent disk caching so repeated backtests run instantly.
+ * Loads historical OHLCV candles for a DEX pool over a custom date range strictly for server-side backtesting,
+ * with persistent disk caching and 3-tier priority:
+ *   1) TradingStrategy.ai (FREE, multi-year back to 2021, 10,000 candles/req — PancakeSwap & Uniswap first)
+ *   2) GeckoTerminal (FREE, up to 180 days, covers newly launched pools & non-EVM chains)
+ *   3) The Graph Token API (last-resort EVM fallback when TradingStrategy.ai doesn't index the pool and GeckoTerminal can't cover the range)
  */
 async function loadDexDateRangeBuffer(
   chainId: string,
@@ -2322,7 +3767,7 @@ async function loadDexDateRangeBuffer(
     pct: number;
     unit: 'page';
   }) => void
-): Promise<Float64Array> {
+): Promise<{ buffer: Float64Array; source: string }> {
   const chainMeta = DEX_CHAIN_TO_GECKO[chainId];
   if (!chainMeta) {
     throw new Error(`شبکه ${chainId} برای بکتست تاریخی DEX پشتیبانی نمی‌شود.`);
@@ -2330,178 +3775,365 @@ async function loadDexDateRangeBuffer(
 
   const cfg = INTERVAL_CONFIG[intervalKey] ?? INTERVAL_CONFIG['15m'];
   const nowMs = Date.now();
-  const minAllowedMs = nowMs - DEX_FREE_LOOKBACK_MS;
+  const canUseTradingStrategy = Boolean(
+    DEX_CHAIN_TO_TRADINGSTRATEGY[chainId] && INTERVAL_TO_TRADINGSTRATEGY[intervalKey]
+  );
+  const canUseTheGraph = Boolean(getTheGraphApiKey() && DEX_CHAIN_TO_PINAX[chainId] && INTERVAL_TO_PINAX[intervalKey]);
+  const canUseMultiYear = canUseTradingStrategy || canUseTheGraph;
+  const minAllowedMs = canUseMultiYear ? DEX_THEGRAPH_GENESIS_MS : nowMs - DEX_FREE_LOOKBACK_MS;
   const clampedStart = Math.max(minAllowedMs, startMs);
   const clampedEnd = Math.min(nowMs, endMs);
   if (clampedStart >= clampedEnd) {
-    throw new Error('بازه تاریخ انتخاب‌شده خارج از محدوده ۱۸۰ روز اخیر سرویس رایگان DEX است.');
+    throw new Error(
+      canUseMultiYear
+        ? 'بازه تاریخ انتخاب‌شده معتبر نیست.'
+        : 'بازه تاریخ انتخاب‌شده خارج از محدوده ۱۸۰ روز اخیر سرویس رایگان DEX است.'
+    );
   }
 
   const startSec = Math.floor(clampedStart / 1000);
   const endSec = Math.floor(clampedEnd / 1000);
   const rawStepMs = cfg.resampleSec ? (cfg.geckoTf === 'minute' ? cfg.geckoAgg * 60_000 : 86_400_000) : cfg.ms;
-  const estTotalBars = Math.max(1, Math.ceil((clampedEnd - clampedStart) / rawStepMs));
-  const maxPages = Math.min(60, Math.max(1, Math.ceil(estTotalBars / 950) + 1));
 
-  // Load any previously cached candles for this pool+timeframe (accumulated across runs)
-  const rawCacheKey = cfg.resampleSec ? `${cfg.geckoTf}_${cfg.geckoAgg}` : intervalKey;
-  const cacheFile = getDexBacktestCacheFile(chainId, pairAddress, rawCacheKey);
-  const collected = new Map<number, Candle>();
+  // ---------- PRIORITY 1: TradingStrategy.ai (FREE, 10,000 candles/req, multi-year Uniswap & PancakeSwap) ----------
+  let tsFiltered: Candle[] = [];
+  let tsSourceLabel = `TradingStrategy.ai (${chainMeta.label})`;
+  let tsWasSibling = false;
 
-  const existingBuf = readFloat64File(cacheFile);
-  if (existingBuf && existingBuf.length > 0) {
-    const existingMap = bufferToCandleMap(existingBuf);
-    for (const [t, c] of existingMap) collected.set(t, c);
-  }
-
-  // Also seed from chart disk cache if non-resampled
-  if (!cfg.resampleSec) {
-    const chartCacheKey = makeDatasetCacheKey(
-      { marketType: 'dex', symbol: `${chainId}:${pairAddress}`, chainId, pairAddress },
-      intervalKey
-    );
-    const chartBuf = readFloat64File(getCacheFilePath(chartCacheKey));
-    if (chartBuf && chartBuf.length > 0) {
-      const chartMap = bufferToCandleMap(chartBuf);
-      for (const [t, c] of chartMap) collected.set(t, c);
+  if (canUseTradingStrategy && !isAborted()) {
+    const tsCacheFile = getDexBacktestCacheFile(chainId, pairAddress, `ts_${intervalKey}`);
+    const tsMap = new Map<number, Candle>();
+    const existingTsBuf = readFloat64File(tsCacheFile);
+    if (existingTsBuf && existingTsBuf.length > 0) {
+      for (const [t, c] of bufferToCandleMap(existingTsBuf)) tsMap.set(t, c);
     }
-  }
 
-  let cachedMinSec = Infinity;
-  let cachedMaxSec = -Infinity;
-  for (const t of collected.keys()) {
-    if (t < cachedMinSec) cachedMinSec = t;
-    if (t > cachedMaxSec) cachedMaxSec = t;
-  }
+    let tsMin = Infinity;
+    let tsMax = -Infinity;
+    for (const t of tsMap.keys()) {
+      if (t < tsMin) tsMin = t;
+      if (t > tsMax) tsMax = t;
+    }
+    const tolSec = Math.max(120, Math.floor(cfg.ms / 1000) * 2);
+    const tsCovered = tsMap.size >= 30 && tsMin <= startSec + tolSec && tsMax >= endSec - tolSec;
 
-  const freshToleranceSec = Math.max(120, Math.floor(rawStepMs / 1000) * 2);
-  const alreadyCovered =
-    collected.size >= 30 &&
-    cachedMinSec <= startSec + freshToleranceSec &&
-    cachedMaxSec >= endSec - freshToleranceSec;
-
-  onProgress({
-    completedMonths: alreadyCovered ? 1 : 0,
-    totalMonths: alreadyCovered ? 1 : maxPages,
-    currentMonth: new Date(clampedEnd).toISOString().slice(0, 10),
-    candlesLoaded: collected.size,
-    pct: alreadyCovered ? 90 : 3,
-    unit: 'page',
-  });
-
-  if (!alreadyCovered) {
-    let beforeTimestamp = endSec + Math.floor(rawStepMs / 1000);
-    let pagesFetched = 0;
-    let newBarsAdded = 0;
-
-    for (let page = 0; page < maxPages && !isAborted(); page++) {
-      // Stop early if cursor entered a fully cached prefix down to startSec
-      if (
-        Number.isFinite(cachedMinSec) &&
-        cachedMinSec <= startSec + freshToleranceSec &&
-        beforeTimestamp <= cachedMaxSec &&
-        beforeTimestamp >= cachedMinSec
-      ) {
-        break;
-      }
-
-      const params = new URLSearchParams({
-        aggregate: String(cfg.geckoAgg),
-        limit: '1000',
-        currency: 'usd',
-        token: 'base',
-        before_timestamp: String(beforeTimestamp),
+    if (!tsCovered) {
+      const targetBars = Math.max(50, Math.ceil((clampedEnd - clampedStart) / cfg.ms) + 5);
+      const tsRes = await fetchTradingStrategyPoolCandles({
+        chainId,
+        pairAddress,
+        intervalKey,
+        targetBars,
+        startSec,
+        endSec,
+        maxPages: 25,
+        isAborted,
+        onProgress: (info) => {
+          onProgress({
+            completedMonths: info.completedPages,
+            totalMonths: info.totalPages,
+            currentMonth: info.dateLabel || new Date(clampedEnd).toISOString().slice(0, 10),
+            candlesLoaded: info.loaded,
+            pct: info.pct,
+            unit: 'page',
+          });
+        },
       });
 
-      const url = `${GECKOTERMINAL_API}/networks/${encodeURIComponent(chainMeta.geckoNetwork)}/pools/${encodeURIComponent(pairAddress)}/ohlcv/${cfg.geckoTf}?${params.toString()}`;
-      const payload = await fetchJsonWithRetry<{
-        data?: { attributes?: { ohlcv_list?: number[][] } };
-      }>(url, 14_000, 4, { Accept: 'application/json;version=20230302' });
-
-      const list = payload.data?.attributes?.ohlcv_list;
-      pagesFetched++;
-      if (!Array.isArray(list) || list.length === 0) break;
-
-      let oldestSec = Infinity;
-      for (const row of list) {
-        if (!Array.isArray(row) || row.length < 6) continue;
-        const t = normalizeTimestampToSec(Number(row[0]));
-        const o = Number(row[1]);
-        const h = Number(row[2]);
-        const l = Number(row[3]);
-        const cl = Number(row[4]);
-        const v = Number(row[5]);
-        if (!Number.isFinite(t) || !Number.isFinite(cl)) continue;
-        if (t < oldestSec) oldestSec = t;
-        if (!collected.has(t)) newBarsAdded++;
-        collected.set(t, { time: t, open: o, high: h, low: l, close: cl, volume: Number.isFinite(v) ? v : 0 });
+      if (tsRes.pairInfo) {
+        tsWasSibling = tsRes.pairInfo.isSiblingMatch;
+        tsSourceLabel = `TradingStrategy.ai (${tsRes.pairInfo.exchangeName})`;
       }
 
-      const reachedDate = Number.isFinite(oldestSec)
-        ? new Date(oldestSec * 1000).toISOString().slice(0, 10)
-        : '';
-      const spanTotal = Math.max(1, endSec - startSec);
-      const spanCovered = Number.isFinite(oldestSec) ? Math.min(spanTotal, Math.max(0, endSec - oldestSec)) : 0;
-      const pct = Math.min(92, Math.max(5, Math.round((spanCovered / spanTotal) * 90)));
+      if (tsRes.candles.length > 0) {
+        for (const c of tsRes.candles) tsMap.set(c.time, c);
+        const allSorted = Array.from(tsMap.values()).sort((a, b) => a.time - b.time);
+        writeFloat64File(tsCacheFile, candlesToFloat64(allSorted));
+      }
+    }
 
-      onProgress({
-        completedMonths: pagesFetched,
-        totalMonths: maxPages,
-        currentMonth: reachedDate,
-        candlesLoaded: collected.size,
-        pct,
-        unit: 'page',
+    if (isAborted()) return { buffer: new Float64Array(0), source: tsSourceLabel };
+
+    tsFiltered = Array.from(tsMap.values())
+      .filter((c) => c.time >= startSec && c.time <= endSec)
+      .sort((a, b) => a.time - b.time);
+
+    const tsTailGapSec = tsFiltered.length > 0 ? endSec - tsFiltered[tsFiltered.length - 1].time : Infinity;
+    const acceptableTailGapSec = Math.max(86_400 * 5, Math.floor(cfg.ms / 1000) * 10);
+    if (!tsWasSibling && tsFiltered.length >= 20 && tsTailGapSec <= acceptableTailGapSec) {
+      return { buffer: candlesToFloat64(tsFiltered), source: tsSourceLabel };
+    }
+  }
+
+  // ---------- PRIORITY 2: GeckoTerminal (FREE, broad new-pool coverage, up to 180 days) ----------
+  let geckoFiltered: Candle[] = [];
+  const geckoRangeOverlaps = clampedEnd >= nowMs - DEX_FREE_LOOKBACK_MS - 86_400_000;
+
+  if (geckoRangeOverlaps && !isAborted()) {
+    const geckoStartSec = Math.max(startSec, Math.floor((nowMs - DEX_FREE_LOOKBACK_MS) / 1000));
+    const geckoEstBars = Math.max(1, Math.ceil(((endSec - geckoStartSec) * 1000) / rawStepMs));
+    const maxPages = Math.min(60, Math.max(1, Math.ceil(geckoEstBars / 950) + 1));
+
+    const rawCacheKey = cfg.resampleSec ? `${cfg.geckoTf}_${cfg.geckoAgg}` : intervalKey;
+    const cacheFile = getDexBacktestCacheFile(chainId, pairAddress, rawCacheKey);
+    const collected = new Map<number, Candle>();
+
+    const existingBuf = readFloat64File(cacheFile);
+    if (existingBuf && existingBuf.length > 0) {
+      for (const [t, c] of bufferToCandleMap(existingBuf)) collected.set(t, c);
+    }
+
+    if (!cfg.resampleSec) {
+      const chartCacheKey = makeDatasetCacheKey(
+        { marketType: 'dex', symbol: `${chainId}:${pairAddress}`, chainId, pairAddress },
+        intervalKey
+      );
+      const chartBuf = readFloat64File(getCacheFilePath(chartCacheKey));
+      if (chartBuf && chartBuf.length > 0) {
+        for (const [t, c] of bufferToCandleMap(chartBuf)) collected.set(t, c);
+      }
+    }
+
+    let cachedMinSec = Infinity;
+    let cachedMaxSec = -Infinity;
+    for (const t of collected.keys()) {
+      if (t < cachedMinSec) cachedMinSec = t;
+      if (t > cachedMaxSec) cachedMaxSec = t;
+    }
+
+    const freshToleranceSec = Math.max(120, Math.floor(rawStepMs / 1000) * 2);
+    const alreadyCovered =
+      collected.size >= 30 &&
+      cachedMinSec <= geckoStartSec + freshToleranceSec &&
+      cachedMaxSec >= endSec - freshToleranceSec;
+
+    onProgress({
+      completedMonths: alreadyCovered ? 1 : 0,
+      totalMonths: alreadyCovered ? 1 : maxPages,
+      currentMonth: new Date(clampedEnd).toISOString().slice(0, 10),
+      candlesLoaded: collected.size,
+      pct: alreadyCovered ? 90 : 3,
+      unit: 'page',
+    });
+
+    if (!alreadyCovered) {
+      let beforeTimestamp = endSec + Math.floor(rawStepMs / 1000);
+      let pagesFetched = 0;
+      let newBarsAdded = 0;
+
+      try {
+        for (let page = 0; page < maxPages && !isAborted(); page++) {
+          if (
+            Number.isFinite(cachedMinSec) &&
+            cachedMinSec <= geckoStartSec + freshToleranceSec &&
+            beforeTimestamp <= cachedMaxSec &&
+            beforeTimestamp >= cachedMinSec
+          ) {
+            break;
+          }
+
+          const params = new URLSearchParams({
+            aggregate: String(cfg.geckoAgg),
+            limit: '1000',
+            currency: 'usd',
+            token: 'base',
+            before_timestamp: String(beforeTimestamp),
+          });
+
+          const url = `${GECKOTERMINAL_API}/networks/${encodeURIComponent(chainMeta.geckoNetwork)}/pools/${encodeURIComponent(pairAddress)}/ohlcv/${cfg.geckoTf}?${params.toString()}`;
+          let payload: { data?: { attributes?: { ohlcv_list?: number[][] } } };
+          try {
+            payload = await fetchGeckoOhlcvJson<{
+              data?: { attributes?: { ohlcv_list?: number[][] } };
+            }>(url, {
+              timeoutMs: 14_000,
+              maxRetries: 5,
+              isAborted,
+              onCooldownWait: (waitSec) => {
+                onProgress({
+                  completedMonths: pagesFetched,
+                  totalMonths: maxPages,
+                  currentMonth: `انتظار رفع محدودیت (${waitSec}s)`,
+                  candlesLoaded: collected.size,
+                  pct: Math.min(92, Math.max(5, Math.round((pagesFetched / Math.max(1, maxPages)) * 90))),
+                  unit: 'page',
+                });
+              },
+            });
+          } catch (err) {
+            const inWindowCount = Array.from(collected.keys()).filter((t) => t >= startSec && t <= endSec).length;
+            if (inWindowCount >= 40 || canUseTheGraph) {
+              break;
+            }
+            throw err;
+          }
+
+          const list = payload.data?.attributes?.ohlcv_list;
+          pagesFetched++;
+          if (!Array.isArray(list) || list.length === 0) break;
+
+          let oldestSec = Infinity;
+          for (const row of list) {
+            if (!Array.isArray(row) || row.length < 6) continue;
+            const t = normalizeTimestampToSec(Number(row[0]));
+            const o = Number(row[1]);
+            const h = Number(row[2]);
+            const l = Number(row[3]);
+            const cl = Number(row[4]);
+            const v = Number(row[5]);
+            if (!Number.isFinite(t) || !Number.isFinite(cl)) continue;
+            if (t < oldestSec) oldestSec = t;
+            if (!collected.has(t)) newBarsAdded++;
+            collected.set(t, { time: t, open: o, high: h, low: l, close: cl, volume: Number.isFinite(v) ? v : 0 });
+          }
+
+          const reachedDate = Number.isFinite(oldestSec)
+            ? new Date(oldestSec * 1000).toISOString().slice(0, 10)
+            : '';
+          const spanTotal = Math.max(1, endSec - geckoStartSec);
+          const spanCovered = Number.isFinite(oldestSec) ? Math.min(spanTotal, Math.max(0, endSec - oldestSec)) : 0;
+          const pct = Math.min(92, Math.max(5, Math.round((spanCovered / spanTotal) * 90)));
+
+          onProgress({
+            completedMonths: pagesFetched,
+            totalMonths: maxPages,
+            currentMonth: reachedDate,
+            candlesLoaded: collected.size,
+            pct,
+            unit: 'page',
+          });
+
+          if (!Number.isFinite(oldestSec) || oldestSec <= geckoStartSec || list.length < 200 || oldestSec >= beforeTimestamp) {
+            break;
+          }
+
+          beforeTimestamp = oldestSec;
+        }
+      } finally {
+        if (newBarsAdded > 0 && collected.size > 0) {
+          const allSorted = Array.from(collected.values()).sort((a, b) => a.time - b.time);
+          writeFloat64File(cacheFile, candlesToFloat64(allSorted));
+        }
+      }
+    }
+
+    if (isAborted()) return { buffer: new Float64Array(0), source: `GeckoTerminal (${chainMeta.label})` };
+
+    let sortedGecko = Array.from(collected.values()).sort((a, b) => a.time - b.time);
+    if (cfg.resampleSec) {
+      sortedGecko = resampleCandles(sortedGecko, cfg.resampleSec);
+    }
+    geckoFiltered = sortedGecko.filter((c) => c.time >= startSec && c.time <= endSec);
+
+    // Merge TradingStrategy.ai history with GeckoTerminal exact-pool bars when either:
+    //  a) TradingStrategy.ai had a stale tail (e.g. BSC), OR
+    //  b) TradingStrategy.ai resolved a sibling Uniswap/PancakeSwap pool for an unindexed DEX (e.g. Aerodrome/V4)
+    if (tsFiltered.length >= 20) {
+      const merged = new Map<number, Candle>();
+      for (const c of tsFiltered) merged.set(c.time, c);
+      const tsLast = tsFiltered[tsFiltered.length - 1];
+      const geckoLast = geckoFiltered[geckoFiltered.length - 1];
+      const priceRatio =
+        geckoLast && tsLast && tsLast.close > 0 && geckoLast.close > 0
+          ? Math.max(geckoLast.close / tsLast.close, tsLast.close / geckoLast.close)
+          : Infinity;
+      if (priceRatio <= 4) {
+        for (const c of geckoFiltered) {
+          if (tsWasSibling || c.time > tsLast.time) {
+            merged.set(c.time, c);
+          }
+        }
+      }
+      const combined = Array.from(merged.values()).sort((a, b) => a.time - b.time);
+      return {
+        buffer: candlesToFloat64(combined),
+        source: priceRatio <= 4 ? `${tsSourceLabel} + GeckoTerminal` : tsSourceLabel,
+      };
+    }
+
+    const requestedOlderThanGecko = clampedStart < nowMs - DEX_FREE_LOOKBACK_MS - 86_400_000;
+    const geckoCoversRequestedStart =
+      geckoFiltered.length >= 20 &&
+      (!requestedOlderThanGecko || !canUseTheGraph || geckoFiltered[0].time <= startSec + Math.max(86_400, (cfg.ms / 1000) * 5));
+
+    if (geckoCoversRequestedStart) {
+      return { buffer: candlesToFloat64(geckoFiltered), source: `GeckoTerminal (${chainMeta.label})` };
+    }
+  }
+
+  // If TradingStrategy.ai had history and GeckoTerminal couldn't overlap, still return TradingStrategy.ai if >=20 bars
+  if (tsFiltered.length >= 20 && !canUseTheGraph) {
+    return { buffer: candlesToFloat64(tsFiltered), source: tsSourceLabel };
+  }
+
+  // ---------- PRIORITY 3 (Last Resort): The Graph Token API ----------
+  if (canUseTheGraph && !isAborted()) {
+    const graphCacheFile = getDexBacktestCacheFile(chainId, pairAddress, `tg_${intervalKey}`);
+    const graphMap = new Map<number, Candle>();
+    const existingGraphBuf = readFloat64File(graphCacheFile);
+    if (existingGraphBuf && existingGraphBuf.length > 0) {
+      for (const [t, c] of bufferToCandleMap(existingGraphBuf)) graphMap.set(t, c);
+    }
+
+    let gMin = Infinity;
+    let gMax = -Infinity;
+    for (const t of graphMap.keys()) {
+      if (t < gMin) gMin = t;
+      if (t > gMax) gMax = t;
+    }
+    const tolSec = Math.max(120, Math.floor(cfg.ms / 1000) * 2);
+    const graphCovered = graphMap.size >= 30 && gMin <= startSec + tolSec && gMax >= endSec - tolSec;
+
+    if (!graphCovered) {
+      const targetBars = Math.max(50, Math.ceil((clampedEnd - clampedStart) / cfg.ms) + 5);
+      const graphCandles = await fetchTheGraphPoolCandles({
+        chainId,
+        pairAddress,
+        intervalKey,
+        targetBars,
+        startSec,
+        endSec,
+        maxRequests: 80,
+        isAborted,
+        onProgress: (info) => {
+          onProgress({
+            completedMonths: info.completedPages,
+            totalMonths: info.totalPages,
+            currentMonth: info.dateLabel || new Date(clampedEnd).toISOString().slice(0, 10),
+            candlesLoaded: info.loaded,
+            pct: info.pct,
+            unit: 'page',
+          });
+        },
       });
 
-      if (!Number.isFinite(oldestSec) || oldestSec <= startSec || list.length < 200 || oldestSec >= beforeTimestamp) {
-        break;
-      }
-
-      beforeTimestamp = oldestSec;
-      // Polite pacing to stay safely under GeckoTerminal's 30 req/min public limit
-      if (page + 1 < maxPages && !isAborted()) {
-        await new Promise((r) => setTimeout(r, 2100));
+      if (graphCandles.length > 0) {
+        for (const c of graphCandles) graphMap.set(c.time, c);
+        const allSorted = Array.from(graphMap.values()).sort((a, b) => a.time - b.time);
+        writeFloat64File(graphCacheFile, candlesToFloat64(allSorted));
       }
     }
 
-    // Persist accumulated candles to disk even if partially aborted so next run resumes instantly
-    if (newBarsAdded > 0 && collected.size > 0) {
-      const allSorted = Array.from(collected.values()).sort((a, b) => a.time - b.time);
-      const saveArr = new Float64Array(allSorted.length * FLOATS_PER_CANDLE);
-      for (let i = 0; i < allSorted.length; i++) {
-        const c = allSorted[i];
-        const off = i * FLOATS_PER_CANDLE;
-        saveArr[off] = c.time;
-        saveArr[off + 1] = c.open;
-        saveArr[off + 2] = c.high;
-        saveArr[off + 3] = c.low;
-        saveArr[off + 4] = c.close;
-        saveArr[off + 5] = c.volume;
+    // Merge GeckoTerminal recent candles with The Graph older candles if GeckoTerminal had partial coverage
+    if (geckoFiltered.length > 0) {
+      for (const c of geckoFiltered) {
+        if (!graphMap.has(c.time)) graphMap.set(c.time, c);
       }
-      writeFloat64File(cacheFile, saveArr);
+    }
+
+    const graphFiltered = Array.from(graphMap.values())
+      .filter((c) => c.time >= startSec && c.time <= endSec)
+      .sort((a, b) => a.time - b.time);
+
+    if (graphFiltered.length >= 20) {
+      return { buffer: candlesToFloat64(graphFiltered), source: `The Graph (${chainMeta.label})` };
     }
   }
 
-  if (isAborted()) return new Float64Array(0);
-
-  let sorted = Array.from(collected.values()).sort((a, b) => a.time - b.time);
-  if (cfg.resampleSec) {
-    sorted = resampleCandles(sorted, cfg.resampleSec);
-  }
-
-  const filtered = sorted.filter((c) => c.time >= startSec && c.time <= endSec);
-  const out = new Float64Array(filtered.length * FLOATS_PER_CANDLE);
-  for (let i = 0; i < filtered.length; i++) {
-    const c = filtered[i];
-    const off = i * FLOATS_PER_CANDLE;
-    out[off] = c.time;
-    out[off + 1] = c.open;
-    out[off + 2] = c.high;
-    out[off + 3] = c.low;
-    out[off + 4] = c.close;
-    out[off + 5] = c.volume;
-  }
-  return out;
+  return {
+    buffer: candlesToFloat64(geckoFiltered),
+    source: `GeckoTerminal (${chainMeta.label})`,
+  };
 }
 
 // ---------------- Chart Historical Sync (CEX & DEX) ----------------
@@ -2721,7 +4353,7 @@ async function syncHistoricalKlinesCex(
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, Math.max(1, totalWindows)) }, () => worker()));
 
   const sorted = Array.from(collected.values()).sort((a, b) => a.time - b.time);
-  const trimmed = sorted.slice(-MAX_CHART_CANDLES);
+  const trimmed = sorted.slice(-FREE_MAX_CHART_CANDLES);
   const ds = saveDiskCache(cacheKey, intervalKey, trimmed, sourceLabel);
 
   onProgress?.({
@@ -2734,6 +4366,194 @@ async function syncHistoricalKlinesCex(
 
   return ds;
 }
+
+/**
+ * Memory-efficient disk-streaming archive sync for VIP deep chart history (up to 3,000,000 candles).
+ * Streams monthly Binance Vision ZIPs directly to a flat binary .deep.f64 file on disk in small
+ * batches so Node RAM stays tiny even for 3,000,000 1m candles.
+ */
+async function syncDeepHistoricalKlinesCex(
+  symbol: string,
+  intervalKey: string,
+  requestedLimit: number,
+  isAborted: () => boolean,
+  onProgress?: (info: { loaded: number; target: number; pct: number; source: string; fromCache: boolean }) => void
+): Promise<DeepDiskMeta> {
+  const cfg = INTERVAL_CONFIG[intervalKey] ?? INTERVAL_CONFIG['15m'];
+  const targetLimit = Math.min(Math.max(requestedLimit, FREE_MAX_CHART_CANDLES), MAX_CHART_CANDLES);
+  const nowMs = Date.now();
+  const maxPossible = Math.max(100, Math.floor((nowMs - CRYPTO_GENESIS_MS) / cfg.ms));
+  const effectiveTarget = Math.min(targetLimit, maxPossible);
+
+  const sourceLabel = 'Binance Vision Archive (VIP 3M)';
+  const cacheKey = makeDatasetCacheKey({ marketType: 'cex', symbol }, intervalKey);
+  const existing = loadDeepDiskMeta(cacheKey);
+  const existingNewestMs = existing ? existing.newestTime * 1000 : 0;
+
+  if (
+    existing &&
+    existing.count >= effectiveTarget * 0.96 &&
+    nowMs - existingNewestMs < Math.max(90_000, cfg.ms * 2)
+  ) {
+    onProgress?.({
+      loaded: Math.min(existing.count, effectiveTarget),
+      target: effectiveTarget,
+      pct: 100,
+      source: existing.source,
+      fromCache: true,
+    });
+    return existing;
+  }
+
+  const desiredStartMs = Math.max(CRYPTO_GENESIS_MS, nowMs - effectiveTarget * cfg.ms);
+  const startSec = Math.floor(desiredStartMs / 1000);
+  const endSec = Math.floor(nowMs / 1000);
+  const months = listMonthsInRange(desiredStartMs, nowMs);
+
+  const dataPath = getDeepCacheFilePath(cacheKey);
+  const metaPath = getDeepMetaFilePath(cacheKey);
+  const tmpPath = `${dataPath}.${process.pid}.${Date.now()}.tmp`;
+
+  let totalWritten = 0;
+  let lastTime = -1;
+  let oldestTime = 0;
+  let newestTime = 0;
+  let completedMonths = 0;
+
+  onProgress?.({
+    loaded: 0,
+    target: effectiveTarget,
+    pct: 2,
+    source: sourceLabel,
+    fromCache: false,
+  });
+
+  const BATCH_SIZE = 6;
+  const fd = fs.openSync(tmpPath, 'w');
+  try {
+    for (let base = 0; base < months.length; base += BATCH_SIZE) {
+      if (isAborted()) {
+        throw new Error('همگام‌سازی لغو شد.');
+      }
+      const batch = months.slice(base, base + BATCH_SIZE);
+      const buffers = await Promise.all(
+        batch.map((spec) =>
+          loadMonthBuffer(symbol, intervalKey, cfg, spec, desiredStartMs, nowMs, isAborted)
+        )
+      );
+
+      for (let bIdx = 0; bIdx < buffers.length; bIdx++) {
+        const b = buffers[bIdx];
+        completedMonths++;
+        if (b && b.length >= FLOATS_PER_CANDLE) {
+          const barCount = Math.floor(b.length / FLOATS_PER_CANDLE);
+          const filtered = new Float64Array(barCount * FLOATS_PER_CANDLE);
+          let outBars = 0;
+          for (let i = 0; i < barCount; i++) {
+            const srcOff = i * FLOATS_PER_CANDLE;
+            const t = b[srcOff];
+            if (t < startSec || t > endSec || t <= lastTime) continue;
+            const dstOff = outBars * FLOATS_PER_CANDLE;
+            filtered[dstOff] = t;
+            filtered[dstOff + 1] = b[srcOff + 1];
+            filtered[dstOff + 2] = b[srcOff + 2];
+            filtered[dstOff + 3] = b[srcOff + 3];
+            filtered[dstOff + 4] = b[srcOff + 4];
+            filtered[dstOff + 5] = b[srcOff + 5];
+            if (oldestTime === 0) oldestTime = t;
+            newestTime = t;
+            lastTime = t;
+            outBars++;
+          }
+          if (outBars > 0) {
+            const view = Buffer.from(filtered.buffer, 0, outBars * BYTES_PER_CANDLE);
+            fs.writeSync(fd, view);
+            totalWritten += outBars;
+          }
+        }
+        const pct = Math.min(97, Math.max(3, Math.round((completedMonths / Math.max(1, months.length)) * 96)));
+        onProgress?.({
+          loaded: Math.min(totalWritten, effectiveTarget),
+          target: effectiveTarget,
+          pct,
+          source: sourceLabel,
+          fromCache: false,
+        });
+      }
+    }
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  fs.closeSync(fd);
+
+  let finalCount = totalWritten;
+  if (totalWritten > effectiveTarget) {
+    // Stream-copy only the trailing effectiveTarget candles in 4MB chunks
+    const dropCandles = totalWritten - effectiveTarget;
+    const dropBytes = dropCandles * BYTES_PER_CANDLE;
+    const trimTmp = `${dataPath}.trim.${process.pid}.${Date.now()}.tmp`;
+    const rFd = fs.openSync(tmpPath, 'r');
+    const wFd = fs.openSync(trimTmp, 'w');
+    const chunk = Buffer.allocUnsafe(4 * 1024 * 1024);
+    try {
+      let readPos = dropBytes;
+      const totalBytes = totalWritten * BYTES_PER_CANDLE;
+      let firstChunk = true;
+      while (readPos < totalBytes) {
+        const toRead = Math.min(chunk.length, totalBytes - readPos);
+        const n = fs.readSync(rFd, chunk, 0, toRead, readPos);
+        if (n <= 0) break;
+        if (firstChunk && n >= 8) {
+          oldestTime = chunk.readDoubleLE(0);
+          firstChunk = false;
+        }
+        fs.writeSync(wFd, chunk, 0, n);
+        readPos += n;
+      }
+    } finally {
+      fs.closeSync(rFd);
+      fs.closeSync(wFd);
+    }
+    fs.unlinkSync(tmpPath);
+    fs.renameSync(trimTmp, dataPath);
+    finalCount = effectiveTarget;
+  } else {
+    fs.renameSync(tmpPath, dataPath);
+  }
+
+  const meta: DeepDiskMeta = {
+    count: finalCount,
+    oldestTime,
+    newestTime,
+    source: sourceLabel,
+    updatedAt: Date.now(),
+  };
+  const metaTmp = `${metaPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(metaTmp, JSON.stringify(meta), 'utf8');
+  fs.renameSync(metaTmp, metaPath);
+
+  onProgress?.({
+    loaded: finalCount,
+    target: effectiveTarget,
+    pct: 100,
+    source: sourceLabel,
+    fromCache: false,
+  });
+
+  return meta;
+}
+
+const inFlightDexSync = new Map<string, Promise<CachedDataset>>();
 
 async function syncHistoricalKlinesDex(
   chainId: string,
@@ -2754,94 +4574,421 @@ async function syncHistoricalKlinesDex(
     intervalKey
   );
 
-  // DEX pools politely fetch up to 1,000–2,000 candles (respecting public rate limits)
-  const dexTarget = Math.min(Math.max(requestedLimit, 100), 2000);
-  const cached = loadDiskCache(cacheKey, intervalKey, sourceLabel);
+  // Deduplicate simultaneous syncs for the exact same pool + timeframe
+  const existingFlight = inFlightDexSync.get(cacheKey);
+  if (existingFlight) {
+    const ds = await existingFlight;
+    onProgress?.({
+      loaded: ds.count,
+      target: ds.count,
+      pct: 100,
+      source: ds.source,
+      fromCache: true,
+    });
+    return ds;
+  }
+
+  const dexTarget = Math.min(Math.max(requestedLimit, 100), 10_000);
+  const canUseTradingStrategy = Boolean(
+    DEX_CHAIN_TO_TRADINGSTRATEGY[chainId] && INTERVAL_TO_TRADINGSTRATEGY[intervalKey]
+  );
+  const canUseTheGraph = Boolean(getTheGraphApiKey() && DEX_CHAIN_TO_PINAX[chainId] && INTERVAL_TO_PINAX[intervalKey]);
+  const defaultSourceLabel = canUseTradingStrategy
+    ? `TradingStrategy.ai (${chainMeta.label})`
+    : sourceLabel;
+  const cached = loadDiskCache(cacheKey, intervalKey, defaultSourceLabel);
   const nowMs = Date.now();
   const cachedNewestMs =
     cached && cached.count > 0 ? cached.buffer[(cached.count - 1) * FLOATS_PER_CANDLE] * 1000 : 0;
 
-  if (cached && cached.count >= 100 && nowMs - cachedNewestMs < Math.max(120_000, cfg.ms * 2)) {
+  // Reuse cached chart candles for up to 5 minutes (live SSE stream updates the current candle via DexScreener)
+  // If TradingStrategy.ai is available and existing cache has <500 bars while user wants deeper history, allow upgrade
+  const cacheDeepEnough = !canUseTradingStrategy || (cached?.count ?? 0) >= Math.min(dexTarget, 500);
+  if (cached && cached.count >= 50 && cacheDeepEnough && nowMs - cachedNewestMs < Math.max(300_000, cfg.ms * 2)) {
     onProgress?.({
       loaded: cached.count,
       target: Math.max(cached.count, dexTarget),
       pct: 100,
-      source: sourceLabel,
+      source: cached.source || defaultSourceLabel,
       fromCache: true,
     });
     return cached;
   }
 
-  const collected = new Map<number, Candle>();
-  const pages = dexTarget > 1000 || cfg.resampleSec ? 2 : 1;
-  let beforeTimestamp: number | undefined = undefined;
-
-  for (let p = 0; p < pages; p++) {
-    const params = new URLSearchParams({
-      aggregate: String(cfg.geckoAgg),
-      limit: '1000',
-      currency: 'usd',
-      token: 'base',
-    });
-    if (beforeTimestamp !== undefined) {
-      params.set('before_timestamp', String(beforeTimestamp));
+  const runSync = async (): Promise<CachedDataset> => {
+    // Seed with existing disk cache so partial refreshes or rate limits never lose history
+    const collected = new Map<number, Candle>();
+    if (cached && cached.count > 0 && !cfg.resampleSec) {
+      for (const [t, c] of bufferToCandleMap(cached.buffer)) {
+        collected.set(t, c);
+      }
     }
 
-    const url = `${GECKOTERMINAL_API}/networks/${encodeURIComponent(chainMeta.geckoNetwork)}/pools/${encodeURIComponent(pairAddress)}/ohlcv/${cfg.geckoTf}?${params.toString()}`;
-    const payload = await fetchJsonWithRetry<{
-      data?: { attributes?: { ohlcv_list?: number[][] } };
-    }>(url, 12_000, 2, { Accept: 'application/json;version=20230302' });
+    // ---------- PRIORITY 1: TradingStrategy.ai (FREE, 10,000 candles/req, Uniswap & PancakeSwap EVM pools) ----------
+    let tsStaleHistory: Candle[] = [];
+    let tsStaleSourceLabel = `TradingStrategy.ai (${chainMeta.label})`;
+    let tsStaleIsSibling = false;
 
-    const list = payload.data?.attributes?.ohlcv_list;
-    if (!Array.isArray(list) || list.length === 0) break;
+    if (canUseTradingStrategy) {
+      const tsRes = await fetchTradingStrategyPoolCandles({
+        chainId,
+        pairAddress,
+        intervalKey,
+        targetBars: dexTarget,
+        endSec: Math.floor(Date.now() / 1000),
+        maxPages: 3,
+        onProgress: (info) => {
+          onProgress?.({
+            loaded: info.loaded,
+            target: dexTarget,
+            pct: info.pct,
+            source: `TradingStrategy.ai (${info.pairInfo.exchangeName})`,
+            fromCache: false,
+          });
+        },
+      });
 
-    let oldestSec = Infinity;
-    for (const row of list) {
-      if (!Array.isArray(row) || row.length < 6) continue;
-      const t = normalizeTimestampToSec(Number(row[0]));
-      const o = Number(row[1]);
-      const h = Number(row[2]);
-      const l = Number(row[3]);
-      const cl = Number(row[4]);
-      const v = Number(row[5]);
-      if (!Number.isFinite(t) || !Number.isFinite(cl)) continue;
-      if (t < oldestSec) oldestSec = t;
-      collected.set(t, { time: t, open: o, high: h, low: l, close: cl, volume: Number.isFinite(v) ? v : 0 });
+      if (tsRes.candles.length >= 10) {
+        const tsSourceLabel = tsRes.pairInfo
+          ? `TradingStrategy.ai (${tsRes.pairInfo.exchangeName})`
+          : `TradingStrategy.ai (${chainMeta.label})`;
+        const tsMap = new Map<number, Candle>();
+        for (const c of tsRes.candles) tsMap.set(c.time, c);
+        const sortedTs = Array.from(tsMap.values()).sort((a, b) => a.time - b.time);
+        const newestTsSec = sortedTs[sortedTs.length - 1].time;
+        const staleLimitSec = Math.max(Math.floor(cfg.ms / 1000) * 8, 48 * 3600);
+        const isFresh = Math.floor(Date.now() / 1000) - newestTsSec <= staleLimitSec;
+        const isSibling = Boolean(tsRes.pairInfo?.isSiblingMatch);
+
+        if (isFresh && !isSibling) {
+          const ds = saveDiskCache(cacheKey, intervalKey, sortedTs, tsSourceLabel);
+          onProgress?.({
+            loaded: ds.count,
+            target: ds.count,
+            pct: 100,
+            source: tsSourceLabel,
+            fromCache: false,
+          });
+          return ds;
+        }
+
+        // Either chain indexer lagged (e.g. BSC) OR matched a sibling Uniswap/PancakeSwap pool for an unindexed DEX (e.g. Aerodrome/V4):
+        // keep deep TradingStrategy history and combine with dense exact-pool bars from GeckoTerminal!
+        tsStaleHistory = sortedTs;
+        tsStaleSourceLabel = tsSourceLabel;
+        tsStaleIsSibling = isSibling;
+      }
     }
 
+    // ---------- PRIORITY 2: GeckoTerminal OHLCV (FREE, 1,000 candles/page, up to 5 pages = 5,000 candles) ----------
+    const baseGeckoPages = Math.min(5, Math.max(cfg.resampleSec ? 2 : 1, Math.ceil(dexTarget / 1000)));
+    const pages = tsStaleHistory.length >= 10 && !tsStaleIsSibling ? (cfg.resampleSec ? 2 : 1) : baseGeckoPages;
+    let fetchedAnyPage = false;
+    let geckoErr: unknown = null;
+    // Auto-select token=base vs token=quote when topping up stale TradingStrategy.ai history so prices align 100%
+    const fetchGeckoTail = async (tokenSide: 'base' | 'quote'): Promise<Candle[]> => {
+      const sideMap = new Map<number, Candle>();
+      let sideBefore: number | undefined = undefined;
+      for (let p = 0; p < pages; p++) {
+        const params = new URLSearchParams({
+          aggregate: String(cfg.geckoAgg),
+          limit: '1000',
+          currency: 'usd',
+          token: tokenSide,
+        });
+        if (sideBefore !== undefined) {
+          params.set('before_timestamp', String(sideBefore));
+        }
+
+        const url = `${GECKOTERMINAL_API}/networks/${encodeURIComponent(chainMeta.geckoNetwork)}/pools/${encodeURIComponent(pairAddress)}/ohlcv/${cfg.geckoTf}?${params.toString()}`;
+        let payload: { data?: { attributes?: { ohlcv_list?: number[][] } } };
+        try {
+          payload = await fetchGeckoOhlcvJson<{
+            data?: { attributes?: { ohlcv_list?: number[][] } };
+          }>(url, {
+            timeoutMs: 12_000,
+            maxRetries: 4,
+            onCooldownWait: (waitSec) => {
+              onProgress?.({
+                loaded: collected.size,
+                target: dexTarget,
+                pct: Math.min(85, Math.max(10, Math.round((p / pages) * 80))),
+                source: `در انتظار رفع محدودیت سرور (${waitSec}s)...`,
+                fromCache: false,
+              });
+            },
+          });
+        } catch (err) {
+          geckoErr = err;
+          break;
+        }
+
+        const list = payload.data?.attributes?.ohlcv_list;
+        if (!Array.isArray(list) || list.length === 0) break;
+        fetchedAnyPage = true;
+
+        let oldestSec = Infinity;
+        for (const row of list) {
+          if (!Array.isArray(row) || row.length < 6) continue;
+          const t = normalizeTimestampToSec(Number(row[0]));
+          const o = Number(row[1]);
+          const h = Number(row[2]);
+          const l = Number(row[3]);
+          const cl = Number(row[4]);
+          const v = Number(row[5]);
+          if (!Number.isFinite(t) || !Number.isFinite(cl)) continue;
+          if (t < oldestSec) oldestSec = t;
+          sideMap.set(t, { time: t, open: o, high: h, low: l, close: cl, volume: Number.isFinite(v) ? v : 0 });
+        }
+
+        onProgress?.({
+          loaded: sideMap.size + tsStaleHistory.length,
+          target: dexTarget,
+          pct: Math.min(95, Math.round(((p + 1) / pages) * 90)),
+          source: tsStaleHistory.length > 0 ? `${tsStaleSourceLabel} + GeckoTerminal` : sourceLabel,
+          fromCache: false,
+        });
+
+        if (list.length < 950 || !Number.isFinite(oldestSec)) break;
+        sideBefore = oldestSec;
+      }
+      let out = Array.from(sideMap.values()).sort((a, b) => a.time - b.time);
+      if (cfg.resampleSec) out = resampleCandles(out, cfg.resampleSec);
+      return out;
+    };
+
+    let geckoBars = await fetchGeckoTail('base');
+    if (tsStaleHistory.length >= 10 && geckoBars.length > 0) {
+      const tsLast = tsStaleHistory[tsStaleHistory.length - 1];
+      const geckoLast = geckoBars[geckoBars.length - 1];
+      const ratio =
+        tsLast.close > 0 && geckoLast.close > 0
+          ? Math.max(geckoLast.close / tsLast.close, tsLast.close / geckoLast.close)
+          : Infinity;
+      if (ratio > 4) {
+        // Pool token0/token1 on GeckoTerminal is reversed vs DexScreener/TradingStrategy -> try token=quote!
+        const quoteBars = await fetchGeckoTail('quote');
+        if (quoteBars.length > 0) {
+          const qLast = quoteBars[quoteBars.length - 1];
+          const qRatio =
+            tsLast.close > 0 && qLast.close > 0
+              ? Math.max(qLast.close / tsLast.close, tsLast.close / qLast.close)
+              : Infinity;
+          if (qRatio <= 4) {
+            geckoBars = quoteBars;
+          }
+        }
+      }
+    }
+
+    if (tsStaleHistory.length >= 10) {
+      const merged = new Map<number, Candle>();
+      for (const c of tsStaleHistory) merged.set(c.time, c);
+      const tsLast = tsStaleHistory[tsStaleHistory.length - 1];
+      let stitched = false;
+      if (geckoBars.length > 0) {
+        const gLast = geckoBars[geckoBars.length - 1];
+        const ratio =
+          tsLast.close > 0 && gLast.close > 0
+            ? Math.max(gLast.close / tsLast.close, tsLast.close / gLast.close)
+            : Infinity;
+        if (ratio <= 4) {
+          for (const c of geckoBars) {
+            if (tsStaleIsSibling || c.time > tsLast.time) {
+              merged.set(c.time, c);
+              stitched = true;
+            }
+          }
+        }
+      }
+      const combined = Array.from(merged.values()).sort((a, b) => a.time - b.time);
+      const finalLabel = stitched ? `${tsStaleSourceLabel} + GeckoTerminal` : tsStaleSourceLabel;
+      const ds = saveDiskCache(cacheKey, intervalKey, combined, finalLabel);
+      onProgress?.({
+        loaded: ds.count,
+        target: ds.count,
+        pct: 100,
+        source: finalLabel,
+        fromCache: false,
+      });
+      return ds;
+    }
+
+    for (const c of geckoBars) collected.set(c.time, c);
+
+    if (fetchedAnyPage && collected.size >= 10) {
+      const sorted = Array.from(collected.values()).sort((a, b) => a.time - b.time);
+      const ds = saveDiskCache(cacheKey, intervalKey, sorted, sourceLabel);
+      onProgress?.({
+        loaded: ds.count,
+        target: ds.count,
+        pct: 100,
+        source: sourceLabel,
+        fromCache: false,
+      });
+      return ds;
+    }
+
+    // ---------- PRIORITY 3 (Last Resort): The Graph Token API ----------
+    if (canUseTheGraph) {
+      const tgLabel = `The Graph (${chainMeta.label})`;
+      const tgTarget = Math.min(dexTarget, theGraphDetectedMaxLimit <= 50 ? 250 : 10_000);
+      const tgCandles = await fetchTheGraphPoolCandles({
+        chainId,
+        pairAddress,
+        intervalKey,
+        targetBars: tgTarget,
+        endSec: Math.floor(Date.now() / 1000),
+        maxRequests: theGraphDetectedMaxLimit <= 50 ? 28 : 20,
+        onProgress: (info) => {
+          onProgress?.({
+            loaded: info.loaded,
+            target: tgTarget,
+            pct: info.pct,
+            source: tgLabel,
+            fromCache: false,
+          });
+        },
+      });
+
+      if (tgCandles.length >= 10) {
+        for (const c of tgCandles) {
+          collected.set(c.time, c);
+        }
+        const sortedTg = Array.from(collected.values()).sort((a, b) => a.time - b.time);
+        const ds = saveDiskCache(cacheKey, intervalKey, sortedTg, tgLabel);
+        onProgress?.({
+          loaded: ds.count,
+          target: ds.count,
+          pct: 100,
+          source: tgLabel,
+          fromCache: false,
+        });
+        return ds;
+      }
+    }
+
+    // Final graceful fallback to existing disk cache if all live providers failed
+    if (cached && cached.count > 0) {
+      onProgress?.({
+        loaded: cached.count,
+        target: cached.count,
+        pct: 100,
+        source: `${cached.source || sourceLabel} (کش محلی)`,
+        fromCache: true,
+      });
+      return cached;
+    }
+
+    if (geckoErr) {
+      throw geckoErr;
+    }
+
+    let sorted = Array.from(collected.values()).sort((a, b) => a.time - b.time);
+    if (cfg.resampleSec) {
+      sorted = resampleCandles(sorted, cfg.resampleSec);
+    }
+    if (sorted.length === 0) {
+      throw new Error('کندل تاریخی برای این استخر DEX یافت نشد (ممکن است استخر تازه ساخته شده باشد).');
+    }
+
+    const ds = saveDiskCache(cacheKey, intervalKey, sorted, sourceLabel);
     onProgress?.({
-      loaded: collected.size,
-      target: dexTarget,
-      pct: Math.min(95, Math.round(((p + 1) / pages) * 90)),
+      loaded: ds.count,
+      target: ds.count,
+      pct: 100,
       source: sourceLabel,
       fromCache: false,
     });
+    return ds;
+  };
 
-    if (list.length < 950 || !Number.isFinite(oldestSec)) break;
-    beforeTimestamp = oldestSec;
-    if (p + 1 < pages) {
-      await new Promise((r) => setTimeout(r, 850));
+  const promise = runSync().finally(() => {
+    if (inFlightDexSync.get(cacheKey) === promise) {
+      inFlightDexSync.delete(cacheKey);
+    }
+  });
+  inFlightDexSync.set(cacheKey, promise);
+  return promise;
+}
+
+const inFlightForexSync = new Map<string, Promise<CachedDataset>>();
+
+async function syncHistoricalKlinesForex(
+  symbol: string,
+  intervalKey: string,
+  requestedLimit: number,
+  onProgress?: (info: { loaded: number; target: number; pct: number; source: string; fromCache: boolean }) => void
+): Promise<CachedDataset> {
+  const cfg = INTERVAL_CONFIG[intervalKey] ?? INTERVAL_CONFIG['15m'];
+  const cacheKey = `forex_${symbol.toLowerCase()}_${intervalKey}`;
+  const existing = loadDiskCache(cacheKey, intervalKey, 'Forex · Yahoo');
+  const maxStaleMs = Math.max(cfg.ms * 2, 120_000);
+
+  if (existing && existing.count >= 50 && Date.now() - existing.updatedAt < maxStaleMs) {
+    if (existing.count >= requestedLimit || !process.env.OANDA_API_TOKEN) {
+      onProgress?.({
+        loaded: existing.count,
+        target: existing.count,
+        pct: 100,
+        source: existing.source,
+        fromCache: true,
+      });
+      return existing;
     }
   }
 
-  let sorted = Array.from(collected.values()).sort((a, b) => a.time - b.time);
-  if (cfg.resampleSec) {
-    sorted = resampleCandles(sorted, cfg.resampleSec);
-  }
+  const existingInFlight = inFlightForexSync.get(cacheKey);
+  if (existingInFlight) return existingInFlight;
 
-  if (sorted.length === 0) {
-    throw new Error('کندل تاریخی برای این استخر DEX یافت نشد (ممکن است استخر تازه ساخته شده باشد).');
-  }
+  const task = (async (): Promise<CachedDataset> => {
+    const { candles: freshCandles, source } = await fetchForexHistoricalCandles(
+      symbol,
+      intervalKey,
+      requestedLimit,
+      { onProgress }
+    );
 
-  const ds = saveDiskCache(cacheKey, intervalKey, sorted, sourceLabel);
-  onProgress?.({
-    loaded: ds.count,
-    target: ds.count,
-    pct: 100,
-    source: sourceLabel,
-    fromCache: false,
+    // Merge with any previously cached older candles on disk so history only deepens over time
+    const byTime = new Map<number, Candle>();
+    if (existing && existing.count > 0) {
+      for (let i = 0; i < existing.count; i++) {
+        const off = i * FLOATS_PER_CANDLE;
+        byTime.set(existing.buffer[off], {
+          time: existing.buffer[off],
+          open: existing.buffer[off + 1],
+          high: existing.buffer[off + 2],
+          low: existing.buffer[off + 3],
+          close: existing.buffer[off + 4],
+          volume: existing.buffer[off + 5],
+        });
+      }
+    }
+    for (const c of freshCandles) {
+      byTime.set(c.time, c);
+    }
+
+    const merged = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+    const trimmed =
+      merged.length > FREE_MAX_CHART_CANDLES
+        ? merged.slice(merged.length - FREE_MAX_CHART_CANDLES)
+        : merged;
+
+    const ds = saveDiskCache(cacheKey, intervalKey, trimmed, source);
+    onProgress?.({
+      loaded: ds.count,
+      target: ds.count,
+      pct: 100,
+      source: ds.source,
+      fromCache: false,
+    });
+    return ds;
+  })().finally(() => {
+    inFlightForexSync.delete(cacheKey);
   });
-  return ds;
+
+  inFlightForexSync.set(cacheKey, task);
+  return task;
 }
 
 async function syncHistoricalKlines(
@@ -2852,6 +4999,9 @@ async function syncHistoricalKlines(
 ): Promise<CachedDataset> {
   if (market.marketType === 'dex' && market.chainId && market.pairAddress) {
     return syncHistoricalKlinesDex(market.chainId, market.pairAddress, intervalKey, requestedLimit, onProgress);
+  }
+  if (market.marketType === 'forex') {
+    return syncHistoricalKlinesForex(market.symbol, intervalKey, requestedLimit, onProgress);
   }
   return syncHistoricalKlinesCex(market.symbol, intervalKey, requestedLimit, onProgress);
 }
@@ -2929,8 +5079,10 @@ async function fetchDexTicker(chainId: string, pairAddress: string): Promise<Tic
     priceChangePercent: pct,
     highPrice: price,
     lowPrice: price,
-    volume: 0,
+    volume: Number(p.volume?.m5 ?? 0),
     quoteVolume: Number(p.volume?.h24 ?? 0),
+    volume5mUsd: Number(p.volume?.m5 ?? 0),
+    volume1hUsd: Number(p.volume?.h1 ?? 0),
     openPrice,
     liquidityUsd: Number(p.liquidity?.usd ?? 0),
     baseAddress: p.baseToken?.address,
@@ -2943,6 +5095,9 @@ async function fetchDexTicker(chainId: string, pairAddress: string): Promise<Tic
 async function fetchMarketTicker(market: MarketRequest): Promise<TickerPayload> {
   if (market.marketType === 'dex' && market.chainId && market.pairAddress) {
     return fetchDexTicker(market.chainId, market.pairAddress);
+  }
+  if (market.marketType === 'forex') {
+    return fetchForexTicker(market.symbol);
   }
   return fetchCexTicker(market.symbol);
 }
@@ -2969,9 +5124,10 @@ app.get('/api/search', async (req, res) => {
         const entry = catalog.get(sym);
         if (entry) popularCex.push(catalogEntryToMarketPair(entry));
       }
-      const [trendingDex, ethTopPage] = await Promise.all([
+      const [trendingDex, ethTopPage, forexPairs] = await Promise.all([
         getTrendingDexPools(forceFresh),
         fetchDexPaprikaPools({ network: 'ethereum', limit: 60, forceFresh }),
+        searchForexPairs('', forceFresh).catch(() => [] as MarketPair[]),
       ]);
       const mergedDexMap = new Map<string, MarketPair>();
       for (const tp of trendingDex) {
@@ -2991,13 +5147,14 @@ app.get('/api/search', async (req, res) => {
         isContractQuery: false,
         cexCount: popularCex.length,
         dexCount: dexList.length,
+        forexCount: forexPairs.length,
         updatedAt: Date.now(),
         pagination: {
           hasMore: ethTopPage.hasNextPage,
           nextCursor: ethTopPage.nextCursor,
           network: 'ethereum',
         },
-        pairs: [...popularCex, ...dexList],
+        pairs: [...popularCex, ...forexPairs, ...dexList],
       });
       return;
     }
@@ -3065,8 +5222,8 @@ app.get('/api/search', async (req, res) => {
       for (const pp of paprikaTokenPage.pools) ingestPool(pp);
       for (const pp of paprika1000.pools) ingestPool(pp);
 
-      // Full 3-layer batch enrichment: DexScreener (up to ~1,050 pools) + GeckoTerminal (top 120) + On-Chain RPC fee()!
-      await enrichDexPoolsMap(mergedDexMap, chainProfile.network, 4, 36);
+      // Full 3-layer batch enrichment: DexScreener (up to ~1,050 pools) + GeckoTerminal (top 30) + On-Chain RPC fee()!
+      await enrichDexPoolsMap(mergedDexMap, chainProfile.network, 1, 36);
 
       // Also enrich on-chain fees for major secondary EVM chains in results
       await Promise.all(
@@ -3235,8 +5392,20 @@ app.get('/api/search', async (req, res) => {
 
     scoredCex.sort((a, b) => b.score - a.score);
     const topCex = scoredCex.slice(0, 100).map((s) => catalogEntryToMarketPair(s.entry));
+    const topForex = !isContract
+      ? await searchForexPairs(rawInput || effectiveQ, forceFresh).catch(() => [] as MarketPair[])
+      : [];
 
-    const pairs = isContract ? [...topDex, ...topCex] : [...topCex, ...topDex];
+    const hasExactForex =
+      topForex.length > 0 &&
+      (resolveForexSpec(rawInput) !== null ||
+        /^(forex|fx|gold|silver|xau|xag|فارکس|طلا|نقره|یورو|پوند|نفت)$/i.test(rawInput.trim()));
+
+    const pairs = isContract
+      ? [...topDex, ...topCex]
+      : hasExactForex
+        ? [...topForex, ...topCex, ...topDex]
+        : [...topCex, ...topForex, ...topDex];
 
     res.json({
       query: rawInput,
@@ -3244,6 +5413,7 @@ app.get('/api/search', async (req, res) => {
       isContractQuery: isContract,
       cexCount: topCex.length,
       dexCount: topDex.length,
+      forexCount: topForex.length,
       updatedAt: Date.now(),
       pagination,
       pairs,
@@ -3551,7 +5721,7 @@ app.get('/api/dex-trending', async (req, res) => {
         for (const p of batch) ingest(p);
       }
 
-      await enrichDexPoolsMap(mergedMap, network, 3, 10);
+      await enrichDexPoolsMap(mergedMap, network, 1, 10);
     }
 
     const validPools: MarketPair[] = [];
@@ -3603,6 +5773,16 @@ app.get('/api/dex-trending', async (req, res) => {
  * OR on-chain DEX pools (up to 180 days via GeckoTerminal + disk cache) strictly for server-side backtesting.
  */
 app.post('/api/backtest-range', async (req, res) => {
+  const canUseRangeBacktest = await accessControl.checkRequestCanUseFeature(req, 'range_backtest');
+  if (!canUseRangeBacktest) {
+    res.status(403).json({
+      error:
+        'بکتست بازه تاریخ دستی مخصوص کاربران پرمیوم یا دوره ترایال ۷ روزه است. با جیمیل وارد شوید یا ولت دارای توکن را متصل کنید.',
+      code: 'PREMIUM_REQUIRED',
+    });
+    return;
+  }
+
   const body = req.body as {
     marketType?: string;
     symbol?: string;
@@ -3618,7 +5798,7 @@ app.post('/api/backtest-range', async (req, res) => {
   let market: MarketRequest;
   try {
     market = parseMarketQuery({
-      marketType: body.marketType === 'dex' ? 'dex' : 'cex',
+      marketType: body.marketType === 'dex' ? 'dex' : body.marketType === 'forex' ? 'forex' : 'cex',
       symbol: body.symbol,
       chainId: body.chainId,
       pairAddress: body.pairAddress,
@@ -3643,14 +5823,7 @@ app.post('/api/backtest-range', async (req, res) => {
     return;
   }
 
-  const settings: BacktestSettings = {
-    initialCapital: Number(body.settings?.initialCapital) || 10000,
-    positionSizePct: Number(body.settings?.positionSizePct) || 100,
-    commissionPct: Number(body.settings?.commissionPct) ?? 0.05,
-    stopLossPct: Number(body.settings?.stopLossPct) || 0,
-    takeProfitPct: Number(body.settings?.takeProfitPct) || 0,
-    allowShort: body.settings?.allowShort ?? true,
-  };
+  const settings = sanitizeServerBacktestSettings(body.settings);
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -3672,29 +5845,65 @@ app.post('/api/backtest-range', async (req, res) => {
 
   const t0 = Date.now();
   try {
-    const buffer =
-      market.marketType === 'dex' && market.chainId && market.pairAddress
-        ? await loadDexDateRangeBuffer(
-            market.chainId,
-            market.pairAddress,
-            interval,
-            startMs,
-            endMs,
-            () => aborted,
-            (progress) => {
-              sendEvent({ type: 'progress', stage: 'downloading', ...progress });
-            }
-          )
-        : await loadCustomDateRangeBuffer(
-            market.symbol,
-            interval,
-            startMs,
-            endMs,
-            () => aborted,
-            (progress) => {
-              sendEvent({ type: 'progress', stage: 'downloading', unit: 'month', ...progress });
-            }
-          );
+    let buffer: Float64Array;
+    let dataSource = 'Binance Vision Archive';
+
+    if (market.marketType === 'dex' && market.chainId && market.pairAddress) {
+      const dexRange = await loadDexDateRangeBuffer(
+        market.chainId,
+        market.pairAddress,
+        interval,
+        startMs,
+        endMs,
+        () => aborted,
+        (progress) => {
+          sendEvent({ type: 'progress', stage: 'downloading', ...progress });
+        }
+      );
+      buffer = dexRange.buffer;
+      dataSource = dexRange.source;
+    } else if (market.marketType === 'forex') {
+      const forexRange = await fetchForexHistoricalCandles(market.symbol, interval, 100_000, {
+        startMs,
+        endMs,
+        isAborted: () => aborted,
+        onProgress: (progress) => {
+          sendEvent({
+            type: 'progress',
+            stage: 'downloading',
+            candlesLoaded: progress.loaded,
+            pct: Math.min(92, progress.pct),
+          });
+        },
+      });
+      const startSec = Math.floor(startMs / 1000);
+      const endSec = Math.floor(endMs / 1000);
+      const filtered = forexRange.candles.filter((c) => c.time >= startSec && c.time <= endSec);
+      const chosen = filtered.length >= 30 ? filtered : forexRange.candles;
+      buffer = new Float64Array(chosen.length * FLOATS_PER_CANDLE);
+      for (let i = 0; i < chosen.length; i++) {
+        const c = chosen[i];
+        const off = i * FLOATS_PER_CANDLE;
+        buffer[off] = c.time;
+        buffer[off + 1] = c.open;
+        buffer[off + 2] = c.high;
+        buffer[off + 3] = c.low;
+        buffer[off + 4] = c.close;
+        buffer[off + 5] = c.volume;
+      }
+      dataSource = forexRange.source;
+    } else {
+      buffer = await loadCustomDateRangeBuffer(
+        market.symbol,
+        interval,
+        startMs,
+        endMs,
+        () => aborted,
+        (progress) => {
+          sendEvent({ type: 'progress', stage: 'downloading', unit: 'month', ...progress });
+        }
+      );
+    }
 
     if (aborted) return;
 
@@ -3704,8 +5913,10 @@ app.post('/api/backtest-range', async (req, res) => {
         type: 'error',
         message:
           market.marketType === 'dex'
-            ? 'در این بازه تاریخی کندل کافی برای این استخر DEX یافت نشد (سرویس رایگان DEX تا ۱۸۰ روز اخیر را پوشش می‌دهد).'
-            : `در این بازه تاریخی کندل کافی برای ${market.symbol} در آرشیو یافت نشد (ممکن است تاریخ لیست شدن ارز جدیدتر باشد یا فقط در MEXC لیست باشد).`,
+            ? 'در این بازه تاریخی کندل کافی برای این استخر DEX یافت نشد (ممکن است استخر در این بازه هنوز ساخته نشده باشد).'
+            : market.marketType === 'forex'
+              ? `در این بازه تاریخی کندل کافی برای ${market.symbol} در تایم‌فریم ${interval} موجود نیست (برای تایم‌فریم‌های کوتاه بدون کلید OANDA معمولاً ۶۰ روز اخیر در دسترس است).`
+              : `در این بازه تاریخی کندل کافی برای ${market.symbol} در آرشیو یافت نشد (ممکن است تاریخ لیست شدن ارز جدیدتر باشد یا فقط در MEXC لیست باشد).`,
       });
       res.end();
       return;
@@ -3740,7 +5951,7 @@ app.post('/api/backtest-range', async (req, res) => {
       oldestTime,
       newestTime,
       elapsedMs: Date.now() - t0,
-      source: market.marketType === 'dex' ? 'GeckoTerminal DEX Archive' : 'Binance Vision Archive',
+      source: dataSource,
       result,
     });
     res.end();
@@ -3753,7 +5964,130 @@ app.post('/api/backtest-range', async (req, res) => {
   }
 });
 
-// SSE Endpoint: Sync chart deep history for any CEX pair (up to 300k candles) or DEX pool
+/**
+ * POST /api/backtest-deep
+ * Runs the Pine Script strategy live on the ENTIRE selected chart history span
+ * (e.g., all 3,000,000 cached candles on disk) so bottom backtest KPIs, equity/drawdown curve,
+ * and trade list reflect the full selected range instead of only the 50K chart render window.
+ */
+app.post('/api/backtest-deep', async (req, res) => {
+  const body = req.body as {
+    marketType?: string;
+    symbol?: string;
+    chainId?: string;
+    pairAddress?: string;
+    interval?: string;
+    limit?: number;
+    script?: string;
+    settings?: Partial<BacktestSettings>;
+  };
+
+  let market: MarketRequest;
+  try {
+    market = parseMarketQuery({
+      marketType: body.marketType === 'dex' ? 'dex' : body.marketType === 'forex' ? 'forex' : 'cex',
+      symbol: body.symbol,
+      chainId: body.chainId,
+      pairAddress: body.pairAddress,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'مشخصات جفت‌ارز نامعتبر است.' });
+    return;
+  }
+
+  const interval =
+    typeof body.interval === 'string' && body.interval in INTERVAL_CONFIG ? body.interval : '15m';
+  const limit = Math.min(MAX_CHART_CANDLES, Math.max(100, Math.floor(Number(body.limit) || 50_000)));
+
+  if (limit > FREE_MAX_CHART_CANDLES) {
+    const canUseDeep = await accessControl.checkRequestCanUseFeature(req, 'deep_history_3m');
+    if (!canUseDeep) {
+      res.status(403).json({
+        error: 'بکتست کامل ۳,۰۰۰,۰۰۰ کندل مخصوص کاربران VIP است.',
+        code: 'PREMIUM_REQUIRED',
+      });
+      return;
+    }
+  }
+
+  if (typeof body.script !== 'string' || !body.script.trim()) {
+    res.status(400).json({ error: 'کد استراتژی خالی است.' });
+    return;
+  }
+
+  const settings = sanitizeServerBacktestSettings(body.settings);
+  const t0 = Date.now();
+
+  try {
+    const cacheKey = makeDatasetCacheKey(market, interval);
+    if (market.marketType === 'cex' && limit > FREE_MAX_CHART_CANDLES) {
+      let meta = loadDeepDiskMeta(cacheKey);
+      if (!meta || meta.count < 30) {
+        meta = await syncDeepHistoricalKlinesCex(market.symbol, interval, limit, () => false);
+      }
+      const totalCount = Math.min(meta.count, limit);
+      const fileStartCandle = Math.max(0, meta.count - totalCount);
+      const cols = readDeepDiskColumns(cacheKey, fileStartCandle, totalCount);
+      const actualCount = cols.close.length;
+      if (actualCount < 30) {
+        res.status(400).json({ error: 'کندل کافی برای اجرای بکتست کامل موجود نیست.' });
+        return;
+      }
+
+      const result = runPineBacktestFromColumns(body.script, cols, settings, {
+        includePlots: false,
+        includeMarkers: false,
+        maxTrades: 2000,
+      });
+
+      res.json({
+        ok: true,
+        symbol: market.symbol,
+        interval,
+        candleCount: actualCount,
+        oldestTime: cols.times[0],
+        newestTime: cols.times[actualCount - 1],
+        durationMs: Date.now() - t0,
+        source: meta.source,
+        result,
+      });
+      return;
+    }
+
+    const effectiveLimit = Math.min(limit, FREE_MAX_CHART_CANDLES);
+    const defaultSrc =
+      market.marketType === 'dex' ? 'GeckoTerminal' : market.marketType === 'forex' ? 'Forex · Yahoo' : 'MEXC Spot';
+    let ds = loadDiskCache(cacheKey, interval, defaultSrc);
+    if (!ds || ds.count < Math.min(effectiveLimit, 100)) {
+      ds = await syncHistoricalKlines(market, interval, effectiveLimit);
+    }
+    const takeCount = Math.min(ds.count, effectiveLimit);
+    const startFloats = (ds.count - takeCount) * FLOATS_PER_CANDLE;
+    const slice = ds.buffer.subarray(startFloats);
+    const result = runPineBacktestFromBuffer(body.script, slice, settings, {
+      includePlots: false,
+      includeMarkers: false,
+      maxTrades: 2000,
+    });
+
+    res.json({
+      ok: true,
+      symbol: market.symbol,
+      interval,
+      candleCount: takeCount,
+      oldestTime: slice[0] || 0,
+      newestTime: slice[(takeCount - 1) * FLOATS_PER_CANDLE] || 0,
+      durationMs: Date.now() - t0,
+      source: ds.source,
+      result,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'خطا در اجرای بکتست کامل روی سرور.';
+    res.status(500).json({ error: message });
+  }
+});
+
+// SSE Endpoint: Sync chart deep history for any CEX pair (up to 300k free, 3M VIP) or DEX pool
 app.get('/api/sync-history', async (req, res) => {
   let market: MarketRequest;
   try {
@@ -3767,7 +6101,19 @@ app.get('/api/sync-history', async (req, res) => {
     typeof req.query.interval === 'string' && req.query.interval in INTERVAL_CONFIG
       ? req.query.interval
       : '15m';
-  const limit = Math.min(MAX_CHART_CANDLES, Math.max(100, Number(req.query.limit) || 1500));
+  const requestedLimit = Number(req.query.limit) || 1500;
+  const limit = Math.min(MAX_CHART_CANDLES, Math.max(100, requestedLimit));
+
+  if (limit > FREE_MAX_CHART_CANDLES) {
+    const canUseDeep = await accessControl.checkRequestCanUseFeature(req, 'deep_history_3m');
+    if (!canUseDeep) {
+      res.status(403).json({
+        error: 'مشاهده ۳,۰۰۰,۰۰۰ کندل مخصوص کاربران VIP است. لطفاً با جیمیل وارد شوید یا اشتراک پرمیوم فعال کنید.',
+        code: 'PREMIUM_REQUIRED',
+      });
+      return;
+    }
+  }
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -3780,7 +6126,39 @@ app.get('/api/sync-history', async (req, res) => {
   });
 
   try {
-    const ds = await syncHistoricalKlines(market, interval, limit, (progress) => {
+    if (market.marketType === 'cex' && limit > FREE_MAX_CHART_CANDLES) {
+      const meta = await syncDeepHistoricalKlinesCex(
+        market.symbol,
+        interval,
+        limit,
+        () => closed,
+        (progress) => {
+          if (!closed) {
+            res.write(`data: ${JSON.stringify({ type: 'progress', ...progress })}\n\n`);
+          }
+        }
+      );
+
+      if (!closed) {
+        const actualCount = Math.min(meta.count, limit);
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'done',
+            interval,
+            count: actualCount,
+            totalCount: actualCount,
+            source: meta.source,
+            oldestTime: meta.oldestTime,
+            newestTime: meta.newestTime,
+            isDeep: true,
+          })}\n\n`
+        );
+        res.end();
+      }
+      return;
+    }
+
+    const ds = await syncHistoricalKlines(market, interval, Math.min(limit, FREE_MAX_CHART_CANDLES), (progress) => {
       if (!closed) {
         res.write(`data: ${JSON.stringify({ type: 'progress', ...progress })}\n\n`);
       }
@@ -3797,9 +6175,11 @@ app.get('/api/sync-history', async (req, res) => {
           type: 'done',
           interval,
           count: actualCount,
+          totalCount: actualCount,
           source: ds.source,
           oldestTime,
           newestTime,
+          isDeep: false,
         })}\n\n`
       );
       res.end();
@@ -3813,7 +6193,7 @@ app.get('/api/sync-history', async (req, res) => {
   }
 });
 
-// Binary Fast-Transfer Endpoint
+// Binary Fast-Transfer Endpoint (supports full <=300k slices AND byte-range windowed slicing for 3M VIP datasets)
 app.get('/api/klines-bin', async (req, res) => {
   let market: MarketRequest;
   try {
@@ -3830,19 +6210,74 @@ app.get('/api/klines-bin', async (req, res) => {
         : '15m';
     const limit = Math.min(MAX_CHART_CANDLES, Math.max(100, Number(req.query.limit) || 1500));
 
-    const cacheKey = makeDatasetCacheKey(market, interval);
-    let ds = loadDiskCache(cacheKey, interval, market.marketType === 'dex' ? 'GeckoTerminal' : 'MEXC Spot');
-    if (!ds || ds.count < Math.min(limit, 100)) {
-      ds = await syncHistoricalKlines(market, interval, limit);
+    if (limit > FREE_MAX_CHART_CANDLES) {
+      const canUseDeep = await accessControl.checkRequestCanUseFeature(req, 'deep_history_3m');
+      if (!canUseDeep) {
+        res.status(403).json({
+          error: 'مشاهده ۳,۰۰۰,۰۰۰ کندل مخصوص کاربران VIP است.',
+          code: 'PREMIUM_REQUIRED',
+        });
+        return;
+      }
+
+      if (market.marketType === 'cex') {
+        const cacheKey = makeDatasetCacheKey(market, interval);
+        let meta = loadDeepDiskMeta(cacheKey);
+        if (!meta || meta.count < 10) {
+          meta = await syncDeepHistoricalKlinesCex(market.symbol, interval, limit, () => false);
+        }
+        const totalCount = Math.min(meta.count, limit);
+        const requestedWindow = Number(req.query.window);
+        const windowSize =
+          Number.isFinite(requestedWindow) && requestedWindow > 0
+            ? Math.min(FREE_MAX_CHART_CANDLES, Math.max(1000, Math.floor(requestedWindow)))
+            : Math.min(totalCount, DEEP_WINDOW_DEFAULT);
+        const sliceCount = Math.min(totalCount, windowSize);
+        const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : NaN;
+        const rawTargetTime = req.query.targetTime !== undefined ? Number(req.query.targetTime) : NaN;
+        const maxOffset = Math.max(0, totalCount - sliceCount);
+        const baseStartCandle = Math.max(0, meta.count - totalCount);
+        let sliceOffset: number;
+        if (Number.isFinite(rawTargetTime) && rawTargetTime > 0) {
+          const foundIdx = findDeepDiskTimeIndex(cacheKey, baseStartCandle, totalCount, rawTargetTime);
+          sliceOffset = Math.min(maxOffset, Math.max(0, foundIdx - Math.floor(sliceCount / 2)));
+        } else if (Number.isFinite(rawOffset)) {
+          sliceOffset = Math.min(maxOffset, Math.max(0, Math.floor(rawOffset)));
+        } else {
+          sliceOffset = maxOffset;
+        }
+
+        const fileStartCandle = baseStartCandle + sliceOffset;
+        const outBuf = readDeepDiskSlice(cacheKey, fileStartCandle, sliceCount);
+
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('X-Candle-Count', String(Math.floor(outBuf.byteLength / BYTES_PER_CANDLE)));
+        res.setHeader('X-Total-Candles', String(totalCount));
+        res.setHeader('X-Window-Offset', String(sliceOffset));
+        res.setHeader('X-Data-Source', meta.source);
+        res.send(outBuf);
+        return;
+      }
     }
 
-    const takeCount = Math.min(ds.count, limit);
+    const effectiveLimit = Math.min(limit, FREE_MAX_CHART_CANDLES);
+    const cacheKey = makeDatasetCacheKey(market, interval);
+    const defaultSrc =
+      market.marketType === 'dex' ? 'GeckoTerminal' : market.marketType === 'forex' ? 'Forex · Yahoo' : 'MEXC Spot';
+    let ds = loadDiskCache(cacheKey, interval, defaultSrc);
+    if (!ds || ds.count < Math.min(effectiveLimit, 100)) {
+      ds = await syncHistoricalKlines(market, interval, effectiveLimit);
+    }
+
+    const takeCount = Math.min(ds.count, effectiveLimit);
     const startFloats = (ds.count - takeCount) * FLOATS_PER_CANDLE;
     const slice = ds.buffer.subarray(startFloats);
     const outBuf = Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength);
 
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('X-Candle-Count', String(takeCount));
+    res.setHeader('X-Total-Candles', String(takeCount));
+    res.setHeader('X-Window-Offset', '0');
     res.setHeader('X-Data-Source', ds.source);
     res.send(outBuf);
   } catch (err) {
@@ -3936,6 +6371,51 @@ app.get('/api/stream', (req, res) => {
 
   let closed = false;
   let lastDexCandle: Candle | null = null;
+  let prevDexCandle: Candle | null = null;
+  let lastTickerQuoteVol: number | null = null;
+  let lastTickerVol5m: number | null = null;
+  let lastGeckoLiveSyncAt = 0;
+
+  const fetchLatestDexBars = async (chainId: string, pairAddress: string): Promise<Candle[]> => {
+    const chainMeta = DEX_CHAIN_TO_GECKO[chainId];
+    if (!chainMeta) return [];
+    const params = new URLSearchParams({
+      aggregate: String(cfg.geckoAgg),
+      limit: '4',
+      currency: 'usd',
+      token: 'base',
+    });
+    const url = `${GECKOTERMINAL_API}/networks/${encodeURIComponent(chainMeta.geckoNetwork)}/pools/${encodeURIComponent(pairAddress)}/ohlcv/${cfg.geckoTf}?${params.toString()}`;
+    const payload = await fetchGeckoBackgroundJson<{
+      data?: { attributes?: { ohlcv_list?: number[][] } };
+    }>(url, 6500);
+    const list = payload?.data?.attributes?.ohlcv_list;
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const parsed: Candle[] = [];
+    for (const row of list) {
+      if (!Array.isArray(row) || row.length < 6) continue;
+      const t = normalizeTimestampToSec(Number(row[0]));
+      const o = Number(row[1]);
+      const h = Number(row[2]);
+      const l = Number(row[3]);
+      const cl = Number(row[4]);
+      const v = Number(row[5]);
+      if (!Number.isFinite(t) || !Number.isFinite(cl)) continue;
+      parsed.push({
+        time: t,
+        open: o,
+        high: h,
+        low: l,
+        close: cl,
+        volume: Number.isFinite(v) && v >= 0 ? v : 0,
+      });
+    }
+    parsed.sort((a, b) => a.time - b.time);
+    if (cfg.resampleSec) {
+      return resampleCandles(parsed, cfg.resampleSec);
+    }
+    return parsed;
+  };
 
   const pushUpdate = async () => {
     if (closed) return;
@@ -3944,17 +6424,43 @@ app.get('/api/stream', (req, res) => {
         const ticker = await fetchDexTicker(market.chainId, market.pairAddress);
         if (closed) return;
 
-        const bucketSec = Math.floor(Date.now() / cfg.ms) * Math.floor(cfg.ms / 1000);
+        const nowMs = Date.now();
+        const intervalSec = Math.floor(cfg.ms / 1000);
+        const bucketSec = Math.floor(nowMs / cfg.ms) * intervalSec;
         const price = ticker.lastPrice;
+
+        // Compute live USD volume delta from DexScreener ticker snapshots
+        const currQuoteVol = Number.isFinite(ticker.quoteVolume) ? ticker.quoteVolume : 0;
+        const currVol5m = Number.isFinite(ticker.volume5mUsd) ? (ticker.volume5mUsd as number) : 0;
+        let deltaVolUsd = 0;
+        if (lastTickerQuoteVol !== null && currQuoteVol > lastTickerQuoteVol) {
+          deltaVolUsd = Math.max(deltaVolUsd, currQuoteVol - lastTickerQuoteVol);
+        }
+        if (lastTickerVol5m !== null && currVol5m > lastTickerVol5m) {
+          deltaVolUsd = Math.max(deltaVolUsd, currVol5m - lastTickerVol5m);
+        }
+        // Guard against anomalous jumps (e.g. feed switch)
+        if (deltaVolUsd > Math.max(currVol5m * 3, 50_000_000)) {
+          deltaVolUsd = 0;
+        }
+        lastTickerQuoteVol = currQuoteVol;
+        lastTickerVol5m = currVol5m;
+
+        const isNewBucket = !lastDexCandle || lastDexCandle.time !== bucketSec;
+
         if (price > 0) {
-          if (lastDexCandle && lastDexCandle.time === bucketSec) {
+          if (!isNewBucket && lastDexCandle) {
             lastDexCandle = {
               ...lastDexCandle,
               high: Math.max(lastDexCandle.high, price),
               low: Math.min(lastDexCandle.low, price),
               close: price,
+              volume: (Number.isFinite(lastDexCandle.volume) ? lastDexCandle.volume : 0) + deltaVolUsd,
             };
           } else {
+            if (lastDexCandle && lastDexCandle.time < bucketSec) {
+              prevDexCandle = { ...lastDexCandle };
+            }
             // Seed from cache's latest candle if same bucket
             const cacheKey = makeDatasetCacheKey(market, interval);
             const ds = memoryDatasets.get(cacheKey);
@@ -3966,19 +6472,74 @@ app.get('/api/stream', (req, res) => {
                 high: Math.max(ds.buffer[lastBarIdx + 2], price),
                 low: Math.min(ds.buffer[lastBarIdx + 3], price),
                 close: price,
-                volume: ds.buffer[lastBarIdx + 5],
+                volume: (Number.isFinite(ds.buffer[lastBarIdx + 5]) ? ds.buffer[lastBarIdx + 5] : 0) + deltaVolUsd,
               };
             } else {
+              // Estimate initial volume from delta or proportional 5m flow until GeckoTerminal syncs exact bar volume
+              const fallbackInitVol =
+                deltaVolUsd > 0
+                  ? deltaVolUsd
+                  : currVol5m > 0
+                    ? Math.max(0, (currVol5m / 300) * Math.min(intervalSec, Math.max(6, Math.floor((nowMs / 1000) - bucketSec))))
+                    : 0;
               lastDexCandle = {
                 time: bucketSec,
                 open: lastDexCandle ? lastDexCandle.close : price,
                 high: price,
                 low: price,
                 close: price,
-                volume: 0,
+                volume: fallbackInitVol,
               };
             }
           }
+        }
+
+        // Periodically reconcile exact on-chain OHLCV & volume from GeckoTerminal (every 18s or on new bucket)
+        if (nowMs - lastGeckoLiveSyncAt >= 18_000 || (isNewBucket && nowMs - lastGeckoLiveSyncAt >= 6000)) {
+          lastGeckoLiveSyncAt = nowMs;
+          const geckoBars = await fetchLatestDexBars(market.chainId, market.pairAddress).catch(() => []);
+          if (!closed && geckoBars.length > 0) {
+            const matchCurr = geckoBars.find((b) => b.time === bucketSec);
+            const matchPrev = prevDexCandle
+              ? geckoBars.find((b) => b.time === prevDexCandle!.time)
+              : geckoBars.length >= 2
+                ? geckoBars[geckoBars.length - 2]
+                : undefined;
+
+            if (matchPrev && (!lastDexCandle || matchPrev.time < lastDexCandle.time)) {
+              prevDexCandle = {
+                ...matchPrev,
+                volume: Math.max(matchPrev.volume, prevDexCandle?.time === matchPrev.time ? prevDexCandle.volume : 0),
+              };
+            }
+            if (matchCurr && lastDexCandle) {
+              // Keep live price orientation consistent with DexScreener ticker
+              const ratio = matchCurr.close > 0 && price > 0 ? price / matchCurr.close : 1;
+              if (ratio > 0.25 && ratio < 4) {
+                lastDexCandle = {
+                  time: bucketSec,
+                  open: matchCurr.open,
+                  high: Math.max(matchCurr.high, lastDexCandle.high, price),
+                  low: Math.min(matchCurr.low, lastDexCandle.low, price),
+                  close: price > 0 ? price : matchCurr.close,
+                  volume: Math.max(matchCurr.volume, lastDexCandle.volume),
+                };
+              } else if (matchCurr.volume > 0) {
+                lastDexCandle = {
+                  ...lastDexCandle,
+                  volume: Math.max(matchCurr.volume, lastDexCandle.volume),
+                };
+              }
+            }
+          }
+        }
+
+        const outCandles: Candle[] = [];
+        if (prevDexCandle && (!lastDexCandle || prevDexCandle.time < lastDexCandle.time)) {
+          outCandles.push(prevDexCandle);
+        }
+        if (lastDexCandle) {
+          outCandles.push(lastDexCandle);
         }
 
         res.write(
@@ -3986,7 +6547,21 @@ app.get('/api/stream', (req, res) => {
             type: 'tick',
             interval,
             ticker,
-            candles: lastDexCandle ? [lastDexCandle] : [],
+            candles: outCandles,
+          })}\n\n`
+        );
+        return;
+      }
+
+      if (market.marketType === 'forex') {
+        const { ticker, candles } = await fetchForexLiveUpdate(market.symbol, interval);
+        if (closed) return;
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'tick',
+            interval,
+            ticker,
+            candles,
           })}\n\n`
         );
         return;
@@ -4034,7 +6609,7 @@ app.get('/api/stream', (req, res) => {
   };
 
   void pushUpdate();
-  const pollMs = market.marketType === 'dex' ? 6000 : 2500;
+  const pollMs = market.marketType === 'dex' ? 6000 : market.marketType === 'forex' ? 3500 : 2500;
   const timer = setInterval(() => {
     void pushUpdate();
   }, pollMs);
@@ -4043,6 +6618,38 @@ app.get('/api/stream', (req, res) => {
     closed = true;
     clearInterval(timer);
   });
+});
+
+// 24/7 Server-Side Background Alert Engine (stays active when browsers are closed)
+registerAlertEngine(app, CACHE_DIR, {
+  fetchLivePrice: async (market) => {
+    try {
+      const ticker = await fetchMarketTicker(market);
+      return Number.isFinite(ticker.lastPrice) && ticker.lastPrice > 0 ? ticker.lastPrice : null;
+    } catch {
+      return null;
+    }
+  },
+  fetchRecentCandles: async (market, timeframe, limit) => {
+    const safeInterval = timeframe in INTERVAL_CONFIG ? timeframe : '15m';
+    const safeLimit = Math.min(500, Math.max(100, limit));
+    const ds = await syncHistoricalKlines(market, safeInterval, safeLimit);
+    const takeCount = Math.min(ds.count, safeLimit);
+    const startIdx = ds.count - takeCount;
+    const out: Candle[] = new Array(takeCount);
+    for (let i = 0; i < takeCount; i++) {
+      const off = (startIdx + i) * FLOATS_PER_CANDLE;
+      out[i] = {
+        time: ds.buffer[off],
+        open: ds.buffer[off + 1],
+        high: ds.buffer[off + 2],
+        low: ds.buffer[off + 3],
+        close: ds.buffer[off + 4],
+        volume: ds.buffer[off + 5],
+      };
+    }
+    return out;
+  },
 });
 
 async function startServer() {
@@ -4061,7 +6668,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`ETHLab server running on http://0.0.0.0:${PORT}`);
   });
 }

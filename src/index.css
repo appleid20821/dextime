@@ -3,9 +3,14 @@
 
 @layer base {
   :root {
-    --font-sans: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', 'Vazirmatn', system-ui, -apple-system, sans-serif;
     --font-display: 'Plus Jakarta Sans', 'Vazirmatn', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html[dir='rtl'] {
+    --font-sans: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-display: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, sans-serif;
   }
 
   body {
@@ -36,3 +41,135 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.45);
 }
+
+/* Glossy metallic gold VIP micro-label */
+@keyframes vip-gold-shimmer {
+  0% {
+    background-position: 200% 50%;
+  }
+  100% {
+    background-position: -200% 50%;
+  }
+}
+
+.vip-gold-text {
+  background-image: linear-gradient(
+    110deg,
+    #b45309 0%,
+    #f59e0b 24%,
+    #fef08a 46%,
+    #ffffff 50%,
+    #fde047 54%,
+    #d97706 76%,
+    #f59e0b 100%
+  );
+  background-size: 220% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 4px rgba(251, 191, 36, 0.45));
+  animation: vip-gold-shimmer 2.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vip-gold-text,
+  .chat-emoji-bounce,
+  .chat-emoji-wiggle,
+  .chat-emoji-pulse,
+  .chat-emoji-float,
+  .chat-emoji-rocket,
+  .chat-emoji-spin,
+  .chat-gift-float,
+  .chat-gift-shimmer {
+    animation: none !important;
+  }
+  .vip-gold-text {
+    background-position: 50% 50%;
+  }
+}
+
+/* Animated chat emojis */
+@keyframes chat-emoji-bounce {
+  0%, 100% { transform: translateY(0) scale(1); }
+  45% { transform: translateY(-4px) scale(1.1); }
+}
+
+@keyframes chat-emoji-wiggle {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-12deg) scale(1.08); }
+  75% { transform: rotate(12deg) scale(1.08); }
+}
+
+@keyframes chat-emoji-pulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.22); }
+}
+
+@keyframes chat-emoji-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+
+@keyframes chat-emoji-rocket {
+  0%, 100% { transform: translate(0, 0) rotate(0deg); }
+  50% { transform: translate(2px, -4px) rotate(-6deg) scale(1.1); }
+}
+
+@keyframes chat-emoji-spin {
+  0% { transform: rotate(0deg) scale(1); }
+  50% { transform: rotate(180deg) scale(1.08); }
+  100% { transform: rotate(360deg) scale(1); }
+}
+
+/* VIP / Admin animated gift cards */
+@keyframes chat-gift-float {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-5px) scale(1.07); }
+}
+
+@keyframes chat-gift-shimmer {
+  0% { background-position: 200% 50%; }
+  100% { background-position: -200% 50%; }
+}
+
+.chat-emoji-bounce {
+  display: inline-block;
+  animation: chat-emoji-bounce 1.3s ease-in-out infinite;
+}
+
+.chat-emoji-wiggle {
+  display: inline-block;
+  animation: chat-emoji-wiggle 1.2s ease-in-out infinite;
+}
+
+.chat-emoji-pulse {
+  display: inline-block;
+  animation: chat-emoji-pulse 1.15s ease-in-out infinite;
+}
+
+.chat-emoji-float {
+  display: inline-block;
+  animation: chat-emoji-float 1.8s ease-in-out infinite;
+}
+
+.chat-emoji-rocket {
+  display: inline-block;
+  animation: chat-emoji-rocket 1.4s ease-in-out infinite;
+}
+
+.chat-emoji-spin {
+  display: inline-block;
+  animation: chat-emoji-spin 2.8s linear infinite;
+}
+
+.chat-gift-float {
+  display: inline-flex;
+  animation: chat-gift-float 2.1s ease-in-out infinite;
+}
+
+.chat-gift-shimmer {
+  background-size: 220% 220%;
+  animation: chat-gift-shimmer 3.4s linear infinite;
+}
+
+

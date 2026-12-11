@@ -1,12 +1,40 @@
 <!doctype html>
-<html lang="fa" dir="rtl" class="dark">
+<html lang="en" dir="ltr" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ETHLab — چارت زنده و بکتست استراتژی اتریوم</title>
-    <meta name="description" content="پلتفرم چارت زنده اتریوم (ETH/USDT) با دیتای مستقیم صرافی MEXC و موتور بکتست استراتژی‌های Pine Script v5." />
-    <meta property="og:title" content="ETHLab — چارت زنده و بکتست استراتژی اتریوم" />
-    <meta property="og:description" content="پلتفرم چارت زنده اتریوم (ETH/USDT) با دیتای مستقیم صرافی MEXC و موتور بکتست استراتژی‌های Pine Script v5." />
+    <script>
+      (function () {
+        function isWalletExtensionConflict(msg, filename, stack) {
+          var m = String(msg || '');
+          var f = String(filename || '');
+          var s = String(stack || '');
+          var isExt =
+            /^(chrome|moz|safari|safari-web)-extension:\/\//i.test(f) ||
+            /(chrome|moz|safari|safari-web)-extension:\/\//i.test(s);
+          if (!isExt) return false;
+          return /Cannot redefine property:\s*ethereum|Cannot set property ethereum|evmAsk|window\.ethereum/i.test(
+            m + ' ' + f + ' ' + s
+          );
+        }
+        window.addEventListener(
+          'error',
+          function (event) {
+            var msg = event && (event.message || (event.error && event.error.message));
+            var stack = event && event.error && event.error.stack;
+            if (isWalletExtensionConflict(msg, event && event.filename, stack)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
+    <title>ETHLab — Live Crypto Chart &amp; Pine Script Strategy Backtester</title>
+    <meta name="description" content="Real-time Ethereum (ETH/USDT) &amp; DEX live chart platform with direct MEXC market data and a Pine Script v5 strategy backtesting engine." />
+    <meta property="og:title" content="ETHLab — Live Crypto Chart &amp; Pine Script Strategy Backtester" />
+    <meta property="og:description" content="Real-time Ethereum (ETH/USDT) &amp; DEX live chart platform with direct MEXC market data and a Pine Script v5 strategy backtesting engine." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />

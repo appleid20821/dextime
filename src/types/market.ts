@@ -1,6 +1,8 @@
 export type Timeframe = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d' | '1w';
 
-export type MarketType = 'cex' | 'dex';
+export type MarketType = 'cex' | 'dex' | 'forex';
+
+export type ForexCategory = 'major' | 'minor' | 'metal' | 'exotic';
 
 export interface MarketPair {
   id: string;
@@ -12,6 +14,10 @@ export interface MarketPair {
   // CEX fields
   symbol?: string;
   cexSources?: ('binance' | 'mexc')[];
+  // Forex & Metals fields
+  forexCategory?: ForexCategory;
+  forexSource?: string;
+  priceDecimals?: number;
   // DEX fields
   chainId?: string;
   chainLabel?: string;
@@ -85,13 +91,33 @@ export interface Ticker24h {
   updatedAt: number;
 }
 
+export type TrailingStopType = 'percent' | 'atr' | 'swing' | 'step' | 'parabolic';
+export type PositionSizeMode = 'percent' | 'fixed_usd';
+
 export interface BacktestSettings {
   initialCapital: number;
-  positionSizePct: number; // % of current equity per trade
+  positionSizePct: number; // % of initial capital per trade
+  positionSizeMode?: PositionSizeMode; // 'percent' (% of initial capital) or 'fixed_usd' (fixed USDT per trade)
+  positionSizeUsd?: number; // fixed dollar stake per trade when positionSizeMode === 'fixed_usd'
+  compoundProfit?: boolean; // when fixed_usd: reinvest realized profits into each trade size
   commissionPct: number; // per side, e.g. 0.05 = 0.05%
   stopLossPct: number; // 0 = disabled
   takeProfitPct: number; // 0 = disabled
   allowShort: boolean;
+  // Independent toggles & advanced Trailing Stop configuration
+  stopLossEnabled?: boolean;
+  takeProfitEnabled?: boolean;
+  trailingStopEnabled?: boolean;
+  trailingStopType?: TrailingStopType;
+  trailingStopPct?: number; // % distance behind peak/trough (percent / step)
+  trailingActivationPct?: number; // % favorable profit required before trailing activates (0 = immediate)
+  trailingAtrPeriod?: number; // ATR lookback for atr/chandelier mode
+  trailingAtrMult?: number; // ATR multiplier for atr/chandelier mode
+  trailingSwingLookback?: number; // N-bar lookback for swing high/low trailing mode
+  trailingStepPct?: number; // discrete step increment % for step/breakeven-ladder mode
+  trailingSarStep?: number; // acceleration step for parabolic SAR mode (e.g. 0.02)
+  trailingSarMax?: number; // max acceleration factor for parabolic SAR mode (e.g. 0.2)
+  showRiskLevelsOnChart?: boolean; // draw SL / TP / Trailing Stop overlays & live lines on chart
 }
 
 export interface PlotLine {
@@ -99,6 +125,20 @@ export interface PlotLine {
   color: string;
   isOverlay: boolean;
   values: Float64Array;
+  lineStyle?: 'solid' | 'dashed' | 'dotted';
+  lineWidth?: number;
+}
+
+export interface LiveRiskLevels {
+  direction: 'long' | 'short';
+  entryPrice: number;
+  entryTime: number;
+  fixedStopPrice: number | null;
+  trailingStopPrice: number | null;
+  effectiveStopPrice: number | null;
+  takeProfitPrice: number | null;
+  trailingType?: TrailingStopType;
+  trailingActivated?: boolean;
 }
 
 export interface TradeRecord {
@@ -113,7 +153,7 @@ export interface TradeRecord {
   pnlPct: number;
   commission: number;
   barsHeld: number;
-  exitReason: 'سیگنال' | 'حد سود' | 'حد ضرر' | 'بسته در پایان';
+  exitReason: 'سیگنال' | 'حد سود' | 'حد ضرر' | 'استاپ تریل' | 'بسته در پایان';
 }
 
 export interface ChartMarker {
@@ -150,6 +190,7 @@ export interface BacktestResult {
   equityCurve: { time: number; value: number }[];
   plots: PlotLine[];
   markers: ChartMarker[];
+  liveRiskLevels?: LiveRiskLevels | null;
   error?: string;
 }
 

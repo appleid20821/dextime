@@ -1,0 +1,458 @@
+export type ExchangeWebhookPresetId =
+  | 'okx'
+  | 'bybit'
+  | 'bitget'
+  | 'mexc'
+  | 'pionex_bingx'
+  | 'threecommas'
+  | 'custom';
+
+export type ExchangeOrderType = 'market' | 'limit';
+
+export interface ExchangeWebhookConfig {
+  enabled: boolean;
+  presetId: ExchangeWebhookPresetId;
+  webhookUrl: string;
+  signalToken: string;
+  botId: string;
+  symbolOverride: string;
+  orderSize: string;
+  buyOrderType: ExchangeOrderType;
+  sellOrderType: ExchangeOrderType;
+  limitOffsetPct: number;
+  customTemplate: string;
+}
+
+export interface ExchangeWebhookPreset {
+  id: ExchangeWebhookPresetId;
+  name: string;
+  shortName: string;
+  defaultUrl: string;
+  urlPlaceholder: string;
+  tokenLabel: string;
+  tokenPlaceholder: string;
+  guideFa: string;
+  template: string;
+  needsBotId?: boolean;
+}
+
+export const DEFAULT_EXCHANGE_WEBHOOK_CONFIG: ExchangeWebhookConfig = {
+  enabled: false,
+  presetId: 'okx',
+  webhookUrl: '',
+  signalToken: '',
+  botId: '',
+  symbolOverride: '',
+  orderSize: '10',
+  buyOrderType: 'market',
+  sellOrderType: 'market',
+  limitOffsetPct: 0,
+  customTemplate: '',
+};
+
+export const EXCHANGE_WEBHOOK_PRESETS: ExchangeWebhookPreset[] = [
+  {
+    id: 'okx',
+    name: 'OKX Signal Bot',
+    shortName: 'OKX',
+    defaultUrl: 'https://www.okx.com/algo/signal/trigger',
+    urlPlaceholder: 'https://www.okx.com/algo/signal/trigger',
+    tokenLabel: 'Signal Token صرافی OKX',
+    tokenPlaceholder: 'توکن اختصاصی Signal Bot از پنل OKX',
+    guideFa: 'در OKX بخش Trading Bots > Signal Trading > Add Custom Signal آدرس و Signal Token را کپی کنید.',
+    template: `{
+  "id": "{{signal_token}}",
+  "action": "{{okx_action}}",
+  "instrument": "{{okx_instrument}}",
+  "signalToken": "{{signal_token}}",
+  "timestamp": "{{timenow}}",
+  "maxLag": "60",
+  "orderType": "{{order_type}}",
+  "orderPriceOffset": "{{limit_offset_pct}}",
+  "price": "{{order_price}}",
+  "investmentType": "percentage_balance",
+  "amount": "{{order_size}}"
+}`,
+  },
+  {
+    id: 'bybit',
+    name: 'Bybit Webhook Signal',
+    shortName: 'Bybit',
+    defaultUrl: 'https://api2.bybit.com/contract/v5/webhook/trigger',
+    urlPlaceholder: 'آدرس Webhook ساخته‌شده در بخش Webhook Signal Trading بای‌بیت',
+    tokenLabel: 'Signal Token / Passphrase (اختیاری)',
+    tokenPlaceholder: 'توکن یا کلید تایید سیگنال Bybit',
+    guideFa: 'در Bybit بخش Derivatives > Tools > Webhook Signal Trading یک سیگنال بسازید و URL آن را اینجا قرار دهید.',
+    template: `{
+  "symbol": "{{ticker}}",
+  "side": "{{side_capitalized}}",
+  "order_type": "{{order_type_capitalized}}",
+  "qty": "{{order_size}}",
+  "price": "{{order_price}}",
+  "trigger_time": "{{timenow}}",
+  "market_position": "{{market_position}}",
+  "strategy_name": "{{strategy_name}}",
+  "signal_token": "{{signal_token}}"
+}`,
+  },
+  {
+    id: 'bitget',
+    name: 'Bitget Signal Bot',
+    shortName: 'Bitget',
+    defaultUrl: 'https://api.bitget.com/api/v2/mix/signal/trigger',
+    urlPlaceholder: 'آدرس Webhook اختصاصی Signal Bot بیت‌گت',
+    tokenLabel: 'Signal Token صرافی Bitget',
+    tokenPlaceholder: 'توکن Signal Bot از پنل Bitget',
+    guideFa: 'در Bitget بخش Trading Bots > Signal Bot > Create Signal آدرس Webhook و Signal Token را کپی کنید.',
+    template: `{
+  "id": "{{signal_token}}",
+  "action": "{{action}}",
+  "symbol": "{{ticker}}",
+  "signalToken": "{{signal_token}}",
+  "timestamp": "{{timenow}}",
+  "maxLag": "60",
+  "orderType": "{{order_type}}",
+  "size": "{{order_size}}",
+  "price": "{{order_price}}"
+}`,
+  },
+  {
+    id: 'mexc',
+    name: 'MEXC Signal Bot / Webhook',
+    shortName: 'MEXC',
+    defaultUrl: 'https://contract.mexc.com/api/v1/private/signal/webhook',
+    urlPlaceholder: 'آدرس Webhook سیگنال MEXC یا ربات متصل به API مکسی',
+    tokenLabel: 'Signal Token / Webhook Key مکسی (MEXC)',
+    tokenPlaceholder: 'توکن سیگنال یا کلید تایید Webhook مکسی',
+    guideFa: 'کتابخانه آماده مکسی (MEXC) با فرمت نماد ETH_USDT و پشتیبانی کامل از سفارش مارکت (MARKET) و لیمیت (LIMIT) برای Buy و Sell.',
+    template: `{
+  "exchange": "MEXC",
+  "signal_token": "{{signal_token}}",
+  "symbol": "{{mexc_symbol}}",
+  "ticker": "{{ticker}}",
+  "action": "{{action}}",
+  "side": "{{side}}",
+  "order_type": "{{order_type_upper}}",
+  "price": "{{order_price}}",
+  "qty": "{{order_size}}",
+  "market_position": "{{market_position}}",
+  "timeframe": "{{timeframe}}",
+  "strategy_name": "{{strategy_name}}",
+  "timestamp": "{{timenow}}"
+}`,
+  },
+  {
+    id: 'pionex_bingx',
+    name: 'BingX / Pionex Signal Bot',
+    shortName: 'BingX / Pionex',
+    defaultUrl: 'https://www.pionex.com/signal/api/v1/signal_listener/trading_view',
+    urlPlaceholder: 'https://www.pionex.com/signal/api/v1/signal_listener/trading_view?key=...',
+    tokenLabel: 'Signal Type / Key',
+    tokenPlaceholder: 'شناسه signal_type یا کلید ربات BingX / Pionex',
+    guideFa: 'در Pionex یا BingX بخش Signal Trading یک Webhook بسازید و URL کامل به همراه پارامتر key را وارد کنید.',
+    template: `{
+  "signal_type": "{{signal_token}}",
+  "base": "{{base_asset}}",
+  "quote": "{{quote_asset}}",
+  "action": "{{action}}",
+  "order_type": "{{order_type}}",
+  "price": "{{order_price}}",
+  "time": "{{timenow}}",
+  "data": {
+    "action": "{{action}}",
+    "order_type": "{{order_type}}",
+    "price": "{{order_price}}",
+    "contracts": "{{order_size}}",
+    "position_size": "{{position_size}}"
+  }
+}`,
+  },
+  {
+    id: 'threecommas',
+    name: '3Commas / Binance Bot',
+    shortName: '3Commas',
+    defaultUrl: 'https://app.3commas.io/trade_signal/trading_view',
+    urlPlaceholder: 'https://app.3commas.io/trade_signal/trading_view',
+    tokenLabel: 'Email Token / Secret Token',
+    tokenPlaceholder: 'email_token اختصاصی از تنظیمات Bot در 3Commas',
+    guideFa: 'مناسب اتصال به Binance، MEXC، KuCoin و سایر صرافی‌ها از طریق Webhook رسمی 3Commas یا WunderTrading.',
+    needsBotId: true,
+    template: `{
+  "message_type": "bot",
+  "bot_id": "{{bot_id}}",
+  "email_token": "{{signal_token}}",
+  "delay_seconds": 0,
+  "action": "{{action}}",
+  "order_type": "{{order_type}}",
+  "pair": "{{quote_asset}}_{{base_asset}}",
+  "price": "{{order_price}}",
+  "amount": "{{order_size}}",
+  "strategy": "{{strategy_name}}"
+}`,
+  },
+  {
+    id: 'custom',
+    name: 'سفارشی (Custom JSON)',
+    shortName: 'سفارشی',
+    defaultUrl: '',
+    urlPlaceholder: 'https://api.your-exchange-or-bot.com/webhook',
+    tokenLabel: 'توکن / Passphrase (متغیر {{signal_token}})',
+    tokenPlaceholder: 'اختیاری — داخل JSON با {{signal_token}} جایگزین می‌شود',
+    guideFa: 'فرمت JSON دلخواه هر صرافی یا ربات ترید را با متغیرهای استراتژی ({{action}}، {{order_type}}، {{order_price}} و ...) تنظیم کنید.',
+    template: `{
+  "token": "{{signal_token}}",
+  "action": "{{action}}",
+  "side": "{{side}}",
+  "order_type": "{{order_type}}",
+  "symbol": "{{ticker}}",
+  "price": "{{order_price}}",
+  "amount": "{{order_size}}",
+  "timeframe": "{{timeframe}}",
+  "strategy": "{{strategy_name}}",
+  "timestamp": "{{timenow}}"
+}`,
+  },
+];
+
+export const TEMPLATE_PLACEHOLDER_CHIPS = [
+  '{{action}}',
+  '{{side}}',
+  '{{order_type}}',
+  '{{order_type_upper}}',
+  '{{order_price}}',
+  '{{ticker}}',
+  '{{mexc_symbol}}',
+  '{{price}}',
+  '{{order_size}}',
+  '{{signal_token}}',
+  '{{timeframe}}',
+  '{{strategy_name}}',
+  '{{okx_action}}',
+  '{{okx_instrument}}',
+  '{{timenow}}',
+] as const;
+
+const PRESET_MAP = new Map<ExchangeWebhookPresetId, ExchangeWebhookPreset>(
+  EXCHANGE_WEBHOOK_PRESETS.map((p) => [p.id, p])
+);
+
+export function getExchangeWebhookPreset(id: string | undefined): ExchangeWebhookPreset {
+  if (id && PRESET_MAP.has(id as ExchangeWebhookPresetId)) {
+    return PRESET_MAP.get(id as ExchangeWebhookPresetId)!;
+  }
+  return EXCHANGE_WEBHOOK_PRESETS[0];
+}
+
+export function isValidExchangePresetId(id: string): id is ExchangeWebhookPresetId {
+  return PRESET_MAP.has(id as ExchangeWebhookPresetId);
+}
+
+export function normalizeExchangeOrderType(raw: unknown): ExchangeOrderType {
+  return raw === 'limit' ? 'limit' : 'market';
+}
+
+export function clampLimitOffsetPct(raw: unknown): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-10, Math.min(10, Number(n.toFixed(4))));
+}
+
+/**
+ * Computes the target order price for an exchange signal.
+ * When orderType is 'limit' and offsetPct != 0:
+ * - Positive offsetPct makes entries/exits more favorable (Buy lower by offsetPct%, Sell higher by offsetPct%).
+ * - Negative offsetPct crosses the spread slightly for faster fill.
+ */
+export function computeExchangeOrderPrice(
+  signalPrice: number,
+  action: 'buy' | 'sell',
+  orderType: ExchangeOrderType,
+  limitOffsetPct: number
+): number {
+  if (!Number.isFinite(signalPrice) || signalPrice <= 0) return 0;
+  if (orderType !== 'limit') return signalPrice;
+  const offset = clampLimitOffsetPct(limitOffsetPct);
+  if (offset === 0) return signalPrice;
+  const factor = action === 'buy' ? 1 - offset / 100 : 1 + offset / 100;
+  return Math.max(0.00000001, signalPrice * factor);
+}
+
+export interface ExchangeTemplateContext {
+  action: 'buy' | 'sell';
+  pairLabel: string;
+  symbol?: string;
+  symbolOverride?: string;
+  price: number;
+  timeframe?: string;
+  strategyName?: string;
+  signalToken?: string;
+  botId?: string;
+  orderSize?: string;
+  buyOrderType?: ExchangeOrderType;
+  sellOrderType?: ExchangeOrderType;
+  limitOffsetPct?: number;
+  message?: string;
+  timestampIso?: string;
+}
+
+function splitBaseQuote(pairLabel: string, rawSymbol?: string): { base: string; quote: string; ticker: string } {
+  const slashParts = pairLabel
+    .split('/')
+    .map((p) => p.replace(/[^A-Za-z0-9]/g, '').toUpperCase())
+    .filter(Boolean);
+  if (slashParts.length >= 2) {
+    return {
+      base: slashParts[0],
+      quote: slashParts[1],
+      ticker: `${slashParts[0]}${slashParts[1]}`,
+    };
+  }
+  const cleanSym = (rawSymbol || pairLabel).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  const knownQuotes = ['USDT', 'USDC', 'FDUSD', 'USD', 'BUSD', 'BTC', 'ETH', 'BNB', 'EUR'];
+  for (const q of knownQuotes) {
+    if (cleanSym.endsWith(q) && cleanSym.length > q.length) {
+      return {
+        base: cleanSym.slice(0, cleanSym.length - q.length),
+        quote: q,
+        ticker: cleanSym,
+      };
+    }
+  }
+  return {
+    base: cleanSym || 'ETH',
+    quote: 'USDT',
+    ticker: cleanSym || 'ETHUSDT',
+  };
+}
+
+function escapeJsonStringValue(value: string): string {
+  return JSON.stringify(value).slice(1, -1);
+}
+
+export function inferTradeActionFromSignal(params: {
+  kind: 'price' | 'oscillator' | 'pine';
+  condition?: string;
+  signalSummary?: string;
+  signalType?: 'buy' | 'sell' | null;
+}): 'buy' | 'sell' {
+  if (params.signalType === 'buy' || params.signalType === 'sell') {
+    return params.signalType;
+  }
+  const summary = (params.signalSummary || '').toLowerCase();
+  if (summary.includes('sell') || summary.includes('short') || summary.includes('فروش') || summary.includes('نزولی')) {
+    return 'sell';
+  }
+  if (summary.includes('buy') || summary.includes('long') || summary.includes('خرید') || summary.includes('صعودی')) {
+    return 'buy';
+  }
+  if (params.condition === 'crossing_down' || params.condition === 'signal_cross_down') {
+    return 'sell';
+  }
+  return 'buy';
+}
+
+function formatCleanPrice(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return '0';
+  if (val >= 1000) return String(Number(val.toFixed(2)));
+  if (val >= 1) return String(Number(val.toFixed(4)));
+  return String(Number(val.toFixed(8)));
+}
+
+/**
+ * Safely renders an exchange webhook JSON template using TradingView-compatible placeholders.
+ * Never uses eval or Function; validates resulting JSON with JSON.parse.
+ */
+export function renderExchangeWebhookPayload(
+  presetId: ExchangeWebhookPresetId,
+  customTemplate: string | undefined,
+  ctx: ExchangeTemplateContext
+): { ok: true; payloadObj: Record<string, unknown>; payloadStr: string } | { ok: false; error: string } {
+  const preset = getExchangeWebhookPreset(presetId);
+  const rawTemplate = (customTemplate || '').trim() || preset.template;
+  if (rawTemplate.length > 8192) {
+    return { ok: false, error: 'قالب پیام وبهوک صرافی بیش از حد طولانی است (حداکثر ۸ کیلوبایت).' };
+  }
+
+  const { base, quote, ticker: autoTicker } = splitBaseQuote(ctx.pairLabel, ctx.symbol);
+  const override = (ctx.symbolOverride || '').trim();
+  const ticker = override || autoTicker;
+  const okxInstrument = override || `${base}-${quote}-SWAP`;
+  const mexcSymbol = override || `${base}_${quote}`;
+
+  const action = ctx.action === 'sell' ? 'sell' : 'buy';
+  const buyOrderType = normalizeExchangeOrderType(ctx.buyOrderType);
+  const sellOrderType = normalizeExchangeOrderType(ctx.sellOrderType);
+  const activeOrderType: ExchangeOrderType = action === 'sell' ? sellOrderType : buyOrderType;
+  const orderTypeUpper = activeOrderType.toUpperCase();
+  const orderTypeCap = activeOrderType === 'limit' ? 'Limit' : 'Market';
+  const limitOffsetPct = clampLimitOffsetPct(ctx.limitOffsetPct ?? 0);
+
+  const sideUpper = action.toUpperCase();
+  const sideCap = action === 'buy' ? 'Buy' : 'Sell';
+  const okxAction = action === 'buy' ? 'ENTER_LONG' : 'ENTER_SHORT';
+  const marketPos = action === 'buy' ? 'long' : 'short';
+  const posSize = action === 'buy' ? (ctx.orderSize || '1') : `-${ctx.orderSize || '1'}`;
+
+  const priceStr = formatCleanPrice(ctx.price);
+  const computedOrderPrice = computeExchangeOrderPrice(ctx.price, action, activeOrderType, limitOffsetPct);
+  const orderPriceStr = formatCleanPrice(computedOrderPrice);
+  const timestamp = ctx.timestampIso || new Date().toISOString();
+
+  const vars: Record<string, string> = {
+    action,
+    'strategy.order.action': action,
+    side: sideUpper,
+    side_lower: action,
+    side_capitalized: sideCap,
+    order_type: activeOrderType,
+    order_type_upper: orderTypeUpper,
+    order_type_capitalized: orderTypeCap,
+    buy_order_type: buyOrderType,
+    sell_order_type: sellOrderType,
+    limit_offset_pct: activeOrderType === 'limit' ? String(limitOffsetPct) : '0',
+    okx_action: okxAction,
+    market_position: marketPos,
+    'strategy.market_position': marketPos,
+    position_size: posSize,
+    ticker,
+    symbol: ticker,
+    okx_instrument: okxInstrument,
+    mexc_symbol: mexcSymbol,
+    base_asset: base,
+    quote_asset: quote,
+    price: priceStr,
+    close: priceStr,
+    order_price: orderPriceStr,
+    limit_price: orderPriceStr,
+    order_size: (ctx.orderSize || '10').trim() || '10',
+    amount: (ctx.orderSize || '10').trim() || '10',
+    timeframe: (ctx.timeframe || '15m').trim(),
+    interval: (ctx.timeframe || '15m').trim(),
+    timenow: timestamp,
+    timestamp,
+    strategy_name: (ctx.strategyName || 'ETHLab Strategy').trim().slice(0, 80),
+    signal_token: (ctx.signalToken || '').trim().slice(0, 256),
+    bot_id: (ctx.botId || '').trim().slice(0, 64),
+    message: (ctx.message || '').trim().slice(0, 240),
+  };
+
+  const rendered = rawTemplate.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_match, rawKey: string) => {
+    const key = rawKey.toLowerCase();
+    const val = vars[key];
+    return val !== undefined ? escapeJsonStringValue(val) : '';
+  });
+
+  try {
+    const parsed = JSON.parse(rendered) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'فرمت پیام صرافی باید یک آبجکت JSON معتبر (شروع با { و پایان با }) باشد.' };
+    }
+    return {
+      ok: true,
+      payloadObj: parsed as Record<string, unknown>,
+      payloadStr: JSON.stringify(parsed),
+    };
+  } catch {
+    return { ok: false, error: 'فرمت JSON قالب پیام صرافی دارای خطای نحوی است. لطفاً گیومه‌ها و کاماها را بررسی کنید.' };
+  }
+}
