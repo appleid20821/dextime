@@ -14,9 +14,18 @@ import { registerAccountRoutes } from './src/server/accountStore.ts';
 import { registerNftRoutes } from './src/server/nftStore.ts';
 import { registerAccessControlRoutes } from './src/server/accessControl.ts';
 import { registerChatSystem } from './src/server/chatStore.ts';
+import { registerSshTerminalWs } from './src/server/sshTerminal.ts';
+import { createDebugHttpMiddleware, registerDebugConsole } from './src/server/debugLogStore.ts';
+import { registerPineCatalogRoutes } from './src/server/pineCatalogStore.ts';
+import { registerStrategyOptimizerRoutes } from './src/server/strategyOptimizer.ts';
 import { getApiTimeoutMs, isApiEnabled, type ManagedApiId } from './src/server/apiRegistry.ts';
 import { registerAlertRoutes } from './src/server/alertDispatch.ts';
 import { registerAlertEngine } from './src/server/alertEngine.ts';
+import {
+  buildRobotsTxt,
+  buildSitemapXml,
+  injectSiteSeoIntoHtml,
+} from './src/server/siteSettingsStore.ts';
 import {
   fetchForexHistoricalCandles,
   fetchForexLiveUpdate,
@@ -60,6 +69,7 @@ app.use((_req, res, next) => {
   next();
 });
 app.use(express.json({ limit: '1mb' }));
+app.use(createDebugHttpMiddleware());
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -113,6 +123,9 @@ const accessControl = registerAccessControlRoutes(app, CACHE_DIR, {
   },
 });
 registerChatSystem(app, httpServer, CACHE_DIR, accessControl);
+registerSshTerminalWs(httpServer, accessControl);
+registerDebugConsole(app, httpServer, CACHE_DIR, accessControl);
+registerPineCatalogRoutes(app, CACHE_DIR, accessControl);
 
 const SYMBOL_REGEX = /^[A-Z0-9]{2,24}$/;
 const CHAIN_REGEX = /^[a-z0-9-]{2,32}$/;
@@ -902,7 +915,21 @@ function sanitizeServerBacktestSettings(raw?: Partial<BacktestSettings>): Backte
     commissionPct: clampNum(raw?.commissionPct, 0.05, 0, 5),
     stopLossPct: clampNum(raw?.stopLossPct, 0, 0, 99),
     takeProfitPct: clampNum(raw?.takeProfitPct, 0, 0, 1000),
-    allowShort: raw?.allowShort ?? true,
+    allowShort:
+      raw?.tradeDirection === 'long_only'
+        ? false
+        : raw?.tradeDirection === 'short_only' || raw?.tradeDirection === 'both'
+          ? true
+          : (raw?.allowShort ?? true),
+    tradeDirection:
+      raw?.tradeDirection === 'long_only' ||
+      raw?.tradeDirection === 'short_only' ||
+      raw?.tradeDirection === 'both'
+        ? raw.tradeDirection
+        : raw?.allowShort === false
+          ? 'long_only'
+          : 'both',
+    reverseSignals: Boolean(raw?.reverseSignals),
     stopLossEnabled:
       typeof raw?.stopLossEnabled === 'boolean' ? raw.stopLossEnabled : undefined,
     takeProfitEnabled:
@@ -917,7 +944,7 @@ function sanitizeServerBacktestSettings(raw?: Partial<BacktestSettings>): Backte
     trailingStepPct: clampNum(raw?.trailingStepPct, 1.0, 0.05, 30),
     trailingSarStep: clampNum(raw?.trailingSarStep, 0.02, 0.002, 0.2),
     trailingSarMax: clampNum(raw?.trailingSarMax, 0.2, 0.02, 0.5),
-    showRiskLevelsOnChart: raw?.showRiskLevelsOnChart !== false,
+    showRiskLevelsOnChart: raw?.showRiskLevelsOnChart === true,
   };
 }
 
@@ -6087,6 +6114,162 @@ app.post('/api/backtest-deep', async (req, res) => {
   }
 });
 
+// Server-side Strategy Parameter Auto-Optimizer (Random non-repeating search + sortable Excel export)
+registerStrategyOptimizerRoutes(app, {
+  cacheDir: CACHE_DIR,
+  checkFeatureAccess: (req, featureId) => accessControl.checkRequestCanUseFeature(req, featureId),
+  checkHasPremium: (req) => accessControl.checkRequestHasPremium(req),
+  resolveOwnerKey: async (req) => {
+    try {
+      const auth = await accessControl.resolveRequestChatAuth(req);
+      if (auth?.authenticated && auth.email) return `email:${auth.email.toLowerCase()}`;
+    } catch {
+      // fallback to wallet or client fingerprint
+    }
+    const walletHdr = String(req.headers['x-wallet-address'] || '').trim().toLowerCase();
+    if (/^0x[a-f0-9]{40}$/.test(walletHdr)) {
+      return `wallet:${walletHdr}`;
+    }
+    const raw = `${req.ip || 'unknown'}|${String(req.headers['user-agent'] || '').slice(0, 80)}`;
+    return `guest:${crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24)}`;
+  },
+  sanitizeSettings: (raw) => sanitizeServerBacktestSettings(raw),
+  isValidInterval: (interval) => interval in INTERVAL_CONFIG,
+  loadCandles: async (marketInput, interval, candleCount, allowDeepHistory) => {
+    const market = parseMarketQuery({
+      marketType: marketInput.marketType,
+      symbol: marketInput.symbol,
+      chainId: marketInput.chainId,
+      pairAddress: marketInput.pairAddress,
+    });
+    const cacheKey = makeDatasetCacheKey(market, interval);
+
+    if (market.marketType === 'cex' && allowDeepHistory && candleCount > FREE_MAX_CHART_CANDLES) {
+      let meta = loadDeepDiskMeta(cacheKey);
+      if (!meta || meta.count < Math.min(candleCount, 100)) {
+        meta = await syncDeepHistoricalKlinesCex(market.symbol, interval, candleCount, () => false);
+      }
+      const totalCount = Math.min(meta.count, candleCount);
+      const fileStart = Math.max(0, meta.count - totalCount);
+      const cols = readDeepDiskColumns(cacheKey, fileStart, totalCount);
+      return {
+        symbol: market.symbol,
+        interval,
+        candleCount: cols.close.length,
+        columns: cols,
+      };
+    }
+
+    const effectiveLimit = Math.min(candleCount, FREE_MAX_CHART_CANDLES);
+    const defaultSrc =
+      market.marketType === 'dex'
+        ? 'GeckoTerminal'
+        : market.marketType === 'forex'
+          ? 'Forex · Yahoo'
+          : 'MEXC Spot';
+    let ds = loadDiskCache(cacheKey, interval, defaultSrc);
+    if (!ds || ds.count < Math.min(effectiveLimit, 100)) {
+      ds = await syncHistoricalKlines(market, interval, effectiveLimit);
+    }
+    const takeCount = Math.min(ds.count, effectiveLimit);
+    const startFloats = (ds.count - takeCount) * FLOATS_PER_CANDLE;
+    const slice = ds.buffer.subarray(startFloats);
+    return {
+      symbol: market.symbol,
+      interval,
+      candleCount: takeCount,
+      buffer: slice,
+    };
+  },
+});
+
+// Per-account Strategy & Chart Profiles backup store (.cache/workspace-profiles.json)
+// Automatically included in Admin JSON data backups, Full-Site .tar.gz backups, and Google Drive backups.
+const WORKSPACE_PROFILES_FILE = path.resolve(CACHE_DIR, 'workspace-profiles.json');
+const SAFE_PROFILE_ID_RE = /^[a-zA-Z0-9_\-]{3,128}$/;
+
+function loadWorkspaceProfilesStore(): Record<string, unknown[]> {
+  try {
+    if (!fs.existsSync(WORKSPACE_PROFILES_FILE)) return {};
+    const raw = JSON.parse(fs.readFileSync(WORKSPACE_PROFILES_FILE, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return raw as Record<string, unknown[]>;
+    }
+  } catch {
+    // ignore corrupted store
+  }
+  return {};
+}
+
+function saveWorkspaceProfilesStore(store: Record<string, unknown[]>): void {
+  if (!fs.existsSync(CACHE_DIR)) fs.mkdirSync(CACHE_DIR, { recursive: true });
+  const tmpPath = `${WORKSPACE_PROFILES_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+  fs.renameSync(tmpPath, WORKSPACE_PROFILES_FILE);
+}
+
+async function resolveProfileAccountKey(req: express.Request): Promise<string | null> {
+  try {
+    const auth = await accessControl.resolveRequestChatAuth(req);
+    if (auth?.authenticated && auth.email) {
+      return `email:${auth.email.toLowerCase()}`;
+    }
+  } catch {
+    // fallback to wallet header
+  }
+  const walletHdr = String(req.headers['x-wallet-address'] || '').trim().toLowerCase();
+  if (/^0x[a-f0-9]{40}$/.test(walletHdr)) {
+    return `wallet:${walletHdr}`;
+  }
+  return null;
+}
+
+app.get('/api/profiles', async (req, res) => {
+  const ownerKey = await resolveProfileAccountKey(req);
+  if (!ownerKey) {
+    res.json({ ok: true, profiles: [] });
+    return;
+  }
+  const store = loadWorkspaceProfilesStore();
+  const list = Array.isArray(store[ownerKey]) ? store[ownerKey] : [];
+  res.json({ ok: true, profiles: list });
+});
+
+app.put('/api/profiles', async (req, res) => {
+  if (req.headers['x-requested-with'] !== 'ETHLab') {
+    res.status(403).json({ error: 'درخواست نامعتبر است.' });
+    return;
+  }
+  const ownerKey = await resolveProfileAccountKey(req);
+  if (!ownerKey) {
+    res.status(401).json({ error: 'برای پشتیبان‌گیری روی سرور ابتدا وارد حساب کاربری شوید.' });
+    return;
+  }
+  const body = (req.body ?? {}) as { profiles?: unknown };
+  if (!Array.isArray(body.profiles)) {
+    res.status(400).json({ error: 'فرمت لیست پروفایل‌ها نامعتبر است.' });
+    return;
+  }
+  const cleanProfiles = body.profiles.filter((item): item is Record<string, unknown> => {
+    if (!item || typeof item !== 'object') return false;
+    const obj = item as Record<string, unknown>;
+    return (
+      typeof obj.id === 'string' &&
+      SAFE_PROFILE_ID_RE.test(obj.id) &&
+      typeof obj.name === 'string' &&
+      obj.name.trim().length > 0
+    );
+  });
+  try {
+    const store = loadWorkspaceProfilesStore();
+    store[ownerKey] = cleanProfiles;
+    saveWorkspaceProfilesStore(store);
+    res.json({ ok: true, count: cleanProfiles.length });
+  } catch {
+    res.status(500).json({ error: 'خطا در ذخیره بکاپ پروفایل‌ها روی سرور.' });
+  }
+});
+
 // SSE Endpoint: Sync chart deep history for any CEX pair (up to 300k free, 3M VIP) or DEX pool
 app.get('/api/sync-history', async (req, res) => {
   let market: MarketRequest;
@@ -6652,19 +6835,66 @@ registerAlertEngine(app, CACHE_DIR, {
   },
 });
 
+function resolveRequestOrigin(req: express.Request): string {
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto =
+    typeof protoHeader === 'string' && protoHeader.split(',')[0].trim()
+      ? protoHeader.split(',')[0].trim()
+      : req.protocol || 'https';
+  const hostHeader = req.headers['x-forwarded-host'] || req.headers.host;
+  const host = typeof hostHeader === 'string' ? hostHeader.split(',')[0].trim() : '';
+  if (host && /^[a-z0-9.:-]+$/i.test(host)) {
+    return `${proto}://${host}`;
+  }
+  return process.env.APP_URL || '';
+}
+
+app.get('/robots.txt', (req, res) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.send(buildRobotsTxt(resolveRequestOrigin(req)));
+});
+
+app.get('/sitemap.xml', (req, res) => {
+  res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+  res.send(buildSitemapXml(resolveRequestOrigin(req)));
+});
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
-      appType: 'spa',
+      appType: 'custom',
     });
     app.use(vite.middlewares);
+    app.use('*', async (req, res, next) => {
+      if (req.method !== 'GET' || req.originalUrl.startsWith('/api/')) {
+        next();
+        return;
+      }
+      try {
+        const indexPath = path.resolve(__dirname, 'index.html');
+        let html = fs.readFileSync(indexPath, 'utf8');
+        html = injectSiteSeoIntoHtml(html, resolveRequestOrigin(req));
+        html = await vite.transformIndexHtml(req.originalUrl, html);
+        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(html);
+      } catch (err) {
+        vite.ssrFixStacktrace(err as Error);
+        next(err);
+      }
+    });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', (req, res) => {
+      const indexPath = path.join(distDir, 'index.html');
+      try {
+        const rawHtml = fs.readFileSync(indexPath, 'utf8');
+        const html = injectSiteSeoIntoHtml(rawHtml, resolveRequestOrigin(req));
+        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).send(html);
+      } catch {
+        res.sendFile(indexPath);
+      }
     });
   }
 

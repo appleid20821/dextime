@@ -6,6 +6,12 @@ import type {
   PlotLine,
   TradeRecord,
 } from '../types/market.ts';
+import type { PineScriptKind, PineScriptVersion } from '../types/access.ts';
+import {
+  extractPineFunctions,
+  resolveRuntimePineLibrary,
+  type ParsedPineFunctionDef,
+} from './pineLibraryRegistry.ts';
 
 type SeriesVal = Float64Array; // length === candles.length, NaN for unavailable
 type BoolSeries = Uint8Array; // 0 or 1 for compact memory & speed at 300k bars
@@ -30,7 +36,31 @@ const COLOR_MAP: Record<string, string> = {
   'color.gray': '#94A3B8',
   'color.silver': '#CBD5E1',
   'color.white': '#F8FAFC',
+  'color.black': '#0F172A',
+  'color.maroon': '#9F1239',
+  'color.navy': '#1E3A8A',
+  'color.olive': '#65A30D',
+  // Legacy Pine Script v2/v3 bare color names
+  blue: '#3B82F6',
+  aqua: '#06B6D4',
+  teal: '#14B8A6',
+  green: '#10B981',
+  lime: '#84CC16',
+  yellow: '#EAB308',
+  orange: '#F59E0B',
+  red: '#F43F5E',
+  purple: '#A855F7',
+  fuchsia: '#D946EF',
+  gray: '#94A3B8',
+  silver: '#CBD5E1',
+  white: '#F8FAFC',
+  black: '#0F172A',
+  maroon: '#9F1239',
+  navy: '#1E3A8A',
+  olive: '#65A30D',
 };
+
+const MAX_PINE_CALL_DEPTH = 16;
 
 // ---------------- High-Speed Float64 Technical Indicators (300k+ bars) ----------------
 
@@ -672,6 +702,344 @@ function calcPivots(
   return [pArr, r1Arr, s1Arr];
 }
 
+// ---------------- Extended Pine v2–v6 Technical & Math Helpers ----------------
+
+function calcTrueRange(high: SeriesVal, low: SeriesVal, close: SeriesVal, handleNa = false): SeriesVal {
+  const n = close.length;
+  const tr = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const h = high[i];
+    const l = low[i];
+    if (i === 0) {
+      tr[i] = handleNa ? h - l : NaN;
+    } else {
+      const pc = close[i - 1];
+      const a = h - l;
+      const b = Math.abs(h - pc);
+      const d = Math.abs(l - pc);
+      tr[i] = a >= b ? (a >= d ? a : d) : b >= d ? b : d;
+    }
+  }
+  return tr;
+}
+
+function calcVWMA(src: SeriesVal, vol: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const pv = new Float64Array(n);
+  for (let i = 0; i < n; i++) pv[i] = src[i] * vol[i];
+  const sumPv = calcSMA(pv, length);
+  const sumVol = calcSMA(vol, length);
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    out[i] = sumVol[i] > 0 ? sumPv[i] / sumVol[i] : NaN;
+  }
+  return out;
+}
+
+function calcSWMA(src: SeriesVal): SeriesVal {
+  const n = src.length;
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = 3; i < n; i++) {
+    out[i] = src[i - 3] * (1 / 6) + src[i - 2] * (2 / 6) + src[i - 1] * (2 / 6) + src[i] * (1 / 6);
+  }
+  return out;
+}
+
+function calcALMA(src: SeriesVal, length: number, offset = 0.85, sigma = 6): SeriesVal {
+  const n = src.length;
+  const len = Math.max(1, Math.round(length));
+  const out = new Float64Array(n).fill(NaN);
+  const m = offset * (len - 1);
+  const s = len / Math.max(0.0001, sigma);
+  const weights = new Float64Array(len);
+  let norm = 0;
+  for (let j = 0; j < len; j++) {
+    const w = Math.exp(-((j - m) * (j - m)) / (2 * s * s));
+    weights[j] = w;
+    norm += w;
+  }
+  for (let i = len - 1; i < n; i++) {
+    let acc = 0;
+    for (let j = 0; j < len; j++) {
+      acc += src[i - len + 1 + j] * weights[j];
+    }
+    out[i] = norm > 0 ? acc / norm : NaN;
+  }
+  return out;
+}
+
+function calcSum(src: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const len = Math.max(1, Math.round(length));
+  const out = new Float64Array(n).fill(NaN);
+  let sum = 0;
+  let valid = 0;
+  for (let i = 0; i < n; i++) {
+    const v = src[i];
+    if (v === v) {
+      sum += v;
+      valid++;
+    }
+    if (i >= len) {
+      const old = src[i - len];
+      if (old === old) {
+        sum -= old;
+        valid--;
+      }
+    }
+    if (i >= len - 1 && valid === len) out[i] = sum;
+  }
+  return out;
+}
+
+function calcChange(src: SeriesVal, length = 1): SeriesVal {
+  const n = src.length;
+  const len = Math.max(1, Math.round(length));
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = len; i < n; i++) out[i] = src[i] - src[i - len];
+  return out;
+}
+
+function calcROC(src: SeriesVal, length = 1): SeriesVal {
+  const n = src.length;
+  const len = Math.max(1, Math.round(length));
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = len; i < n; i++) {
+    const prev = src[i - len];
+    out[i] = prev !== 0 ? ((src[i] - prev) / prev) * 100 : NaN;
+  }
+  return out;
+}
+
+function calcCum(src: SeriesVal): SeriesVal {
+  const n = src.length;
+  const out = new Float64Array(n);
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    if (src[i] === src[i]) acc += src[i];
+    out[i] = acc;
+  }
+  return out;
+}
+
+function calcRising(src: SeriesVal, length: number): BoolSeries {
+  const n = src.length;
+  const len = Math.max(1, Math.round(length));
+  const out = new Uint8Array(n);
+  for (let i = len; i < n; i++) {
+    const cur = src[i];
+    if (cur !== cur) continue;
+    let ok = 1;
+    for (let k = 1; k <= len; k++) {
+      if (!(cur > src[i - k])) {
+        ok = 0;
+        break;
+      }
+    }
+    out[i] = ok;
+  }
+  return out;
+}
+
+function calcFalling(src: SeriesVal, length: number): BoolSeries {
+  const n = src.length;
+  const len = Math.max(1, Math.round(length));
+  const out = new Uint8Array(n);
+  for (let i = len; i < n; i++) {
+    const cur = src[i];
+    if (cur !== cur) continue;
+    let ok = 1;
+    for (let k = 1; k <= len; k++) {
+      if (!(cur < src[i - k])) {
+        ok = 0;
+        break;
+      }
+    }
+    out[i] = ok;
+  }
+  return out;
+}
+
+function calcBarsSince(cond: BoolSeries): SeriesVal {
+  const n = cond.length;
+  const out = new Float64Array(n).fill(NaN);
+  let count = -1;
+  for (let i = 0; i < n; i++) {
+    if (cond[i]) {
+      count = 0;
+    } else if (count >= 0) {
+      count++;
+    }
+    if (count >= 0) out[i] = count;
+  }
+  return out;
+}
+
+function calcValueWhen(cond: BoolSeries, src: SeriesVal, occurrence = 0): SeriesVal {
+  const n = src.length;
+  const occ = Math.max(0, Math.round(occurrence));
+  const out = new Float64Array(n).fill(NaN);
+  const ring: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (cond[i]) {
+      ring.push(src[i]);
+      if (ring.length > occ + 2) ring.shift();
+    }
+    const idx = ring.length - 1 - occ;
+    if (idx >= 0) out[i] = ring[idx];
+  }
+  return out;
+}
+
+function calcPivotHigh(src: SeriesVal, leftBars: number, rightBars: number): SeriesVal {
+  const n = src.length;
+  const lb = Math.max(1, Math.round(leftBars));
+  const rb = Math.max(1, Math.round(rightBars));
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = lb + rb; i < n; i++) {
+    const pivotIdx = i - rb;
+    const pivotVal = src[pivotIdx];
+    if (pivotVal !== pivotVal) continue;
+    let isPivot = true;
+    for (let j = pivotIdx - lb; j <= i; j++) {
+      if (j === pivotIdx) continue;
+      if (src[j] >= pivotVal) {
+        isPivot = false;
+        break;
+      }
+    }
+    if (isPivot) out[i] = pivotVal;
+  }
+  return out;
+}
+
+function calcPivotLow(src: SeriesVal, leftBars: number, rightBars: number): SeriesVal {
+  const n = src.length;
+  const lb = Math.max(1, Math.round(leftBars));
+  const rb = Math.max(1, Math.round(rightBars));
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = lb + rb; i < n; i++) {
+    const pivotIdx = i - rb;
+    const pivotVal = src[pivotIdx];
+    if (pivotVal !== pivotVal) continue;
+    let isPivot = true;
+    for (let j = pivotIdx - lb; j <= i; j++) {
+      if (j === pivotIdx) continue;
+      if (src[j] <= pivotVal) {
+        isPivot = false;
+        break;
+      }
+    }
+    if (isPivot) out[i] = pivotVal;
+  }
+  return out;
+}
+
+function calcLinReg(src: SeriesVal, length: number, offset = 0): SeriesVal {
+  const n = src.length;
+  const len = Math.max(2, Math.round(length));
+  const off = Math.round(offset);
+  const out = new Float64Array(n).fill(NaN);
+  const xMean = (len - 1) / 2;
+  let denom = 0;
+  for (let j = 0; j < len; j++) {
+    const dx = j - xMean;
+    denom += dx * dx;
+  }
+  for (let i = len - 1; i < n; i++) {
+    let sumY = 0;
+    let valid = true;
+    for (let j = 0; j < len; j++) {
+      const v = src[i - len + 1 + j];
+      if (v !== v) {
+        valid = false;
+        break;
+      }
+      sumY += v;
+    }
+    if (!valid) continue;
+    const yMean = sumY / len;
+    let num = 0;
+    for (let j = 0; j < len; j++) {
+      num += (j - xMean) * (src[i - len + 1 + j] - yMean);
+    }
+    const slope = denom > 0 ? num / denom : 0;
+    const intercept = yMean - slope * xMean;
+    out[i] = intercept + slope * (len - 1 - off);
+  }
+  return out;
+}
+
+function calcCMO(src: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const up = new Float64Array(n);
+  const down = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    const d = src[i] - src[i - 1];
+    if (d > 0) up[i] = d;
+    else if (d < 0) down[i] = -d;
+  }
+  const sUp = calcSum(up, length);
+  const sDown = calcSum(down, length);
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    const denom = sUp[i] + sDown[i];
+    out[i] = denom > 0 ? ((sUp[i] - sDown[i]) / denom) * 100 : 0;
+  }
+  return out;
+}
+
+function calcTSI(src: SeriesVal, shortLen: number, longLen: number): SeriesVal {
+  const pc = calcChange(src, 1);
+  const absPc = new Float64Array(src.length);
+  for (let i = 0; i < src.length; i++) absPc[i] = Math.abs(pc[i]);
+  const dsPc = calcEMA(calcEMA(pc, longLen), shortLen);
+  const dsAbs = calcEMA(calcEMA(absPc, longLen), shortLen);
+  const out = new Float64Array(src.length).fill(NaN);
+  for (let i = 0; i < src.length; i++) {
+    out[i] = dsAbs[i] !== 0 ? (dsPc[i] / dsAbs[i]) * 100 : 0;
+  }
+  return out;
+}
+
+function calcHighestBars(src: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const len = Math.max(1, Math.round(length));
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = len - 1; i < n; i++) {
+    let bestVal = -Infinity;
+    let bestOffset = 0;
+    for (let k = 0; k < len; k++) {
+      const v = src[i - k];
+      if (v > bestVal) {
+        bestVal = v;
+        bestOffset = -k;
+      }
+    }
+    out[i] = bestOffset;
+  }
+  return out;
+}
+
+function calcLowestBars(src: SeriesVal, length: number): SeriesVal {
+  const n = src.length;
+  const len = Math.max(1, Math.round(length));
+  const out = new Float64Array(n).fill(NaN);
+  for (let i = len - 1; i < n; i++) {
+    let bestVal = Infinity;
+    let bestOffset = 0;
+    for (let k = 0; k < len; k++) {
+      const v = src[i - k];
+      if (v < bestVal) {
+        bestVal = v;
+        bestOffset = -k;
+      }
+    }
+    out[i] = bestOffset;
+  }
+  return out;
+}
+
 // ---------------- Expression Tokenizer & Parser ----------------
 
 type TokenType =
@@ -746,8 +1114,13 @@ function tokenize(expr: string): Token[] {
       continue;
     }
 
-    if ('+-*/><='.includes(ch)) {
+    if ('+-*/%><='.includes(ch)) {
       tokens.push({ type: 'op', value: ch });
+      i++;
+      continue;
+    }
+    if (ch === '!') {
+      tokens.push({ type: 'op', value: 'not' });
       i++;
       continue;
     }
@@ -806,11 +1179,21 @@ class ExprEvaluator {
   private pos = 0;
   private env: Map<string, EvalValue>;
   private n: number;
+  private funcs: Map<string, ParsedPineFunctionDef>;
+  private depth: number;
 
-  constructor(expr: string, env: Map<string, EvalValue>, n: number) {
+  constructor(
+    expr: string,
+    env: Map<string, EvalValue>,
+    n: number,
+    funcs?: Map<string, ParsedPineFunctionDef>,
+    depth = 0
+  ) {
     this.tokens = tokenize(expr);
     this.env = env;
     this.n = n;
+    this.funcs = funcs ?? new Map();
+    this.depth = depth;
   }
 
   private peek(): Token {
@@ -965,13 +1348,25 @@ class ExprEvaluator {
 
   private parseMulDiv(): EvalValue {
     let left = this.parseUnary();
-    while (this.peek().type === 'op' && (this.peek().value === '*' || this.peek().value === '/')) {
+    while (
+      this.peek().type === 'op' &&
+      (this.peek().value === '*' || this.peek().value === '/' || this.peek().value === '%')
+    ) {
       const op = this.consume().value;
       const right = this.parseUnary();
       if (left.kind === 'scalar' && right.kind === 'scalar') {
         left = {
           kind: 'scalar',
-          value: op === '*' ? left.value * right.value : right.value === 0 ? NaN : left.value / right.value,
+          value:
+            op === '*'
+              ? left.value * right.value
+              : op === '%'
+                ? right.value === 0
+                  ? NaN
+                  : left.value % right.value
+                : right.value === 0
+                  ? NaN
+                  : left.value / right.value,
         };
       } else {
         const l = this.toSeries(left);
@@ -979,6 +1374,8 @@ class ExprEvaluator {
         const out = new Float64Array(this.n);
         if (op === '*') {
           for (let i = 0; i < this.n; i++) out[i] = l[i] * r[i];
+        } else if (op === '%') {
+          for (let i = 0; i < this.n; i++) out[i] = r[i] === 0 ? NaN : l[i] % r[i];
         } else {
           for (let i = 0; i < this.n; i++) out[i] = r[i] === 0 ? NaN : l[i] / r[i];
         }
@@ -995,6 +1392,10 @@ class ExprEvaluator {
       const out = new Uint8Array(this.n);
       for (let i = 0; i < this.n; i++) out[i] = val[i] ? 0 : 1;
       return { kind: 'bool', data: out };
+    }
+    if (this.peek().type === 'op' && this.peek().value === '+') {
+      this.consume();
+      return this.parseUnary();
     }
     if (this.peek().type === 'op' && this.peek().value === '-') {
       this.consume();
@@ -1088,8 +1489,24 @@ class ExprEvaluator {
         return this.evalFunction(name, positional, named);
       }
 
-      if (name.startsWith('color.')) {
+      if (name.startsWith('color.') || COLOR_MAP[name]) {
         return { kind: 'string', value: COLOR_MAP[name] ?? '#3B82F6' };
+      }
+
+      if (
+        name.startsWith('plot.style_') ||
+        name.startsWith('shape.') ||
+        name.startsWith('location.') ||
+        name.startsWith('size.') ||
+        name.startsWith('hline.style_') ||
+        name.startsWith('strategy.') ||
+        name.startsWith('input.') ||
+        name.startsWith('timeframe.') ||
+        name.startsWith('syminfo.')
+      ) {
+        if (name === 'syminfo.mintick') return { kind: 'scalar', value: 0.01 };
+        if (name === 'strategy.position_size') return { kind: 'scalar', value: 0 };
+        return { kind: 'string', value: name };
       }
 
       const found = this.env.get(name);
@@ -1102,15 +1519,170 @@ class ExprEvaluator {
     throw new Error(`عبارت نامعتبر در "${tok.value || 'انتهای خط'}"`);
   }
 
+  private evalUserFunction(
+    fn: ParsedPineFunctionDef,
+    args: EvalValue[],
+    named: Record<string, EvalValue>
+  ): EvalValue {
+    if (this.depth >= MAX_PINE_CALL_DEPTH) {
+      throw new Error(`عمق فراخوانی تابع "${fn.name}" از حد مجاز فراتر رفت`);
+    }
+    const localEnv = new Map<string, EvalValue>(this.env);
+    for (let i = 0; i < fn.params.length; i++) {
+      const p = fn.params[i];
+      if (named[p.name] !== undefined) {
+        localEnv.set(p.name, named[p.name]);
+      } else if (args[i] !== undefined) {
+        localEnv.set(p.name, args[i]);
+      } else if (p.defaultExpr) {
+        localEnv.set(
+          p.name,
+          new ExprEvaluator(p.defaultExpr, localEnv, this.n, this.funcs, this.depth + 1).parse()
+        );
+      } else {
+        localEnv.set(p.name, { kind: 'scalar', value: NaN });
+      }
+    }
+
+    let lastVal: EvalValue = { kind: 'scalar', value: NaN };
+    for (const bodyLine of fn.bodyLines) {
+      const trimmed = bodyLine.trim();
+      if (!trimmed) continue;
+
+      const tupleRet = trimmed.match(/^\[([^\]]+)\]\s*$/);
+      if (tupleRet) {
+        const items: SeriesVal[] = [];
+        const parts = splitTopLevelArgs(tupleRet[1]);
+        for (const part of parts) {
+          const ev = new ExprEvaluator(part, localEnv, this.n, this.funcs, this.depth + 1).parse();
+          items.push(this.toSeries(ev));
+        }
+        lastVal = { kind: 'tuple', items };
+        continue;
+      }
+
+      const tupleAssign = trimmed.match(/^\[([^\]]+)\]\s*=\s*(.+)$/);
+      if (tupleAssign) {
+        const vars = tupleAssign[1].split(',').map((v) => v.trim());
+        const ev = new ExprEvaluator(tupleAssign[2].trim(), localEnv, this.n, this.funcs, this.depth + 1).parse();
+        if (ev.kind === 'tuple') {
+          vars.forEach((vn, vi) => {
+            if (vn && vn !== '_' && ev.items[vi]) {
+              localEnv.set(vn, { kind: 'series', data: ev.items[vi] });
+            }
+          });
+        }
+        lastVal = ev;
+        continue;
+      }
+
+      const assign = trimmed.match(
+        /^(?:(?:varip|var|const|simple|series|int|float|bool|string|color)\s+)*([a-zA-Z_][a-zA-Z0-9_]*)\s*:?=\s*(.+)$/
+      );
+      if (assign) {
+        const val = new ExprEvaluator(assign[2].trim(), localEnv, this.n, this.funcs, this.depth + 1).parse();
+        localEnv.set(assign[1], val);
+        lastVal = val;
+        continue;
+      }
+
+      lastVal = new ExprEvaluator(trimmed, localEnv, this.n, this.funcs, this.depth + 1).parse();
+    }
+
+    return lastVal;
+  }
+
   private evalFunction(
     name: string,
     args: EvalValue[],
     named: Record<string, EvalValue>
   ): EvalValue {
-    if (name === 'input' || name === 'input.int' || name === 'input.float' || name === 'input.source') {
+    const userFn = this.funcs.get(name);
+    if (userFn) {
+      return this.evalUserFunction(userFn, args, named);
+    }
+
+    if (
+      name === 'input' ||
+      name === 'input.int' ||
+      name === 'input.float' ||
+      name === 'input.source' ||
+      name === 'input.bool' ||
+      name === 'input.string' ||
+      name === 'input.color' ||
+      name === 'input.timeframe' ||
+      name === 'input.session' ||
+      name === 'input.symbol'
+    ) {
       const def = named.defval ?? args[0];
-      if (!def) throw new Error(`مقدار پیش‌فرض در ${name} مشخص نشده است`);
+      if (!def) {
+        if (name === 'input.bool') return { kind: 'bool', data: new Uint8Array(this.n) };
+        if (name === 'input.string' || name === 'input.timeframe' || name === 'input.session') {
+          return { kind: 'string', value: '' };
+        }
+        throw new Error(`مقدار پیش‌فرض در ${name} مشخص نشده است`);
+      }
       return def;
+    }
+
+    if (name === 'iff') {
+      const c = this.toBool(args[0]);
+      const a = this.toSeries(args[1]);
+      const b = this.toSeries(args[2]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = c[i] ? a[i] : b[i];
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'nz') {
+      const s = this.toSeries(args[0]);
+      const repl = args[1] ? this.toSeries(args[1]) : null;
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) {
+        out[i] = s[i] === s[i] ? s[i] : repl ? repl[i] : 0;
+      }
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'na') {
+      if (args.length === 0) return { kind: 'scalar', value: NaN };
+      const s = this.toSeries(args[0]);
+      const out = new Uint8Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = s[i] !== s[i] ? 1 : 0;
+      return { kind: 'bool', data: out };
+    }
+
+    if (name === 'fixnan') {
+      const s = this.toSeries(args[0]);
+      const out = new Float64Array(this.n);
+      let last = NaN;
+      for (let i = 0; i < this.n; i++) {
+        if (s[i] === s[i]) last = s[i];
+        out[i] = last;
+      }
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'int' || name === 'float') {
+      if (!args[0]) return { kind: 'scalar', value: NaN };
+      if (args[0].kind === 'scalar') {
+        return { kind: 'scalar', value: name === 'int' ? Math.trunc(args[0].value) : args[0].value };
+      }
+      const s = this.toSeries(args[0]);
+      if (name === 'float') return { kind: 'series', data: s };
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = Math.trunc(s[i]);
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'bool') {
+      return { kind: 'bool', data: this.toBool(args[0] ?? { kind: 'scalar', value: 0 }) };
+    }
+
+    if (name === 'request.security' || name === 'security') {
+      // Single-timeframe graceful compatibility passthrough (evaluates expression on active series)
+      const exprArg = args[2] ?? named.expression ?? args[0];
+      return exprArg ?? { kind: 'series', data: this.toSeries(this.env.get('close')!) };
     }
 
     if (name === 'ta.ema' || name === 'ema') {
@@ -1294,6 +1866,245 @@ class ExprEvaluator {
       return { kind: 'tuple', items: [p, r1, s1] };
     }
 
+    if (name === 'ta.tr' || name === 'tr') {
+      const h = this.toSeries(this.env.get('high')!);
+      const l = this.toSeries(this.env.get('low')!);
+      const c = this.toSeries(this.env.get('close')!);
+      const handleNa = args[0] ? this.toBool(args[0])[0] === 1 : false;
+      return { kind: 'series', data: calcTrueRange(h, l, c, handleNa) };
+    }
+
+    if (name === 'ta.vwma' || name === 'vwma') {
+      const vol = this.toSeries(this.env.get('volume')!);
+      return { kind: 'series', data: calcVWMA(this.toSeries(args[0]), vol, this.toScalar(args[1])) };
+    }
+
+    if (name === 'ta.swma' || name === 'swma') {
+      return { kind: 'series', data: calcSWMA(this.toSeries(args[0])) };
+    }
+
+    if (name === 'ta.alma' || name === 'alma') {
+      const off = args[2] ? this.toScalar(args[2]) : 0.85;
+      const sig = args[3] ? this.toScalar(args[3]) : 6;
+      return { kind: 'series', data: calcALMA(this.toSeries(args[0]), this.toScalar(args[1]), off, sig) };
+    }
+
+    if (name === 'ta.change' || name === 'change' || name === 'ta.mom' || name === 'mom') {
+      const len = args[1] ? this.toScalar(args[1]) : 1;
+      return { kind: 'series', data: calcChange(this.toSeries(args[0]), len) };
+    }
+
+    if (name === 'ta.roc' || name === 'roc') {
+      const len = args[1] ? this.toScalar(args[1]) : 1;
+      return { kind: 'series', data: calcROC(this.toSeries(args[0]), len) };
+    }
+
+    if (name === 'ta.cum' || name === 'cum') {
+      return { kind: 'series', data: calcCum(this.toSeries(args[0])) };
+    }
+
+    if (name === 'ta.rising' || name === 'rising') {
+      return { kind: 'bool', data: calcRising(this.toSeries(args[0]), this.toScalar(args[1])) };
+    }
+
+    if (name === 'ta.falling' || name === 'falling') {
+      return { kind: 'bool', data: calcFalling(this.toSeries(args[0]), this.toScalar(args[1])) };
+    }
+
+    if (name === 'ta.cross' || name === 'cross') {
+      const a = this.toSeries(args[0]);
+      const b = this.toSeries(args[1]);
+      const up = calcCrossover(a, b);
+      const dn = calcCrossunder(a, b);
+      const out = new Uint8Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = up[i] | dn[i];
+      return { kind: 'bool', data: out };
+    }
+
+    if (name === 'ta.barssince' || name === 'barssince') {
+      return { kind: 'series', data: calcBarsSince(this.toBool(args[0])) };
+    }
+
+    if (name === 'ta.valuewhen' || name === 'valuewhen') {
+      const occ = args[2] ? this.toScalar(args[2]) : 0;
+      return { kind: 'series', data: calcValueWhen(this.toBool(args[0]), this.toSeries(args[1]), occ) };
+    }
+
+    if (name === 'ta.pivothigh' || name === 'pivothigh') {
+      const hasSrc = args.length >= 3;
+      const src = hasSrc ? this.toSeries(args[0]) : this.toSeries(this.env.get('high')!);
+      const lb = this.toScalar(hasSrc ? args[1] : args[0]);
+      const rb = this.toScalar(hasSrc ? args[2] : args[1]);
+      return { kind: 'series', data: calcPivotHigh(src, lb, rb) };
+    }
+
+    if (name === 'ta.pivotlow' || name === 'pivotlow') {
+      const hasSrc = args.length >= 3;
+      const src = hasSrc ? this.toSeries(args[0]) : this.toSeries(this.env.get('low')!);
+      const lb = this.toScalar(hasSrc ? args[1] : args[0]);
+      const rb = this.toScalar(hasSrc ? args[2] : args[1]);
+      return { kind: 'series', data: calcPivotLow(src, lb, rb) };
+    }
+
+    if (name === 'ta.linreg' || name === 'linreg') {
+      const off = args[2] ? this.toScalar(args[2]) : 0;
+      return { kind: 'series', data: calcLinReg(this.toSeries(args[0]), this.toScalar(args[1]), off) };
+    }
+
+    if (name === 'ta.cmo' || name === 'cmo') {
+      return { kind: 'series', data: calcCMO(this.toSeries(args[0]), this.toScalar(args[1])) };
+    }
+
+    if (name === 'ta.tsi' || name === 'tsi') {
+      return { kind: 'series', data: calcTSI(this.toSeries(args[0]), this.toScalar(args[1]), this.toScalar(args[2])) };
+    }
+
+    if (name === 'ta.highestbars' || name === 'highestbars') {
+      const src = args.length >= 2 ? this.toSeries(args[0]) : this.toSeries(this.env.get('high')!);
+      const len = this.toScalar(args.length >= 2 ? args[1] : args[0]);
+      return { kind: 'series', data: calcHighestBars(src, len) };
+    }
+
+    if (name === 'ta.lowestbars' || name === 'lowestbars') {
+      const src = args.length >= 2 ? this.toSeries(args[0]) : this.toSeries(this.env.get('low')!);
+      const len = this.toScalar(args.length >= 2 ? args[1] : args[0]);
+      return { kind: 'series', data: calcLowestBars(src, len) };
+    }
+
+    if (name === 'ta.bbw' || name === 'bbw') {
+      const src = this.toSeries(args[0]);
+      const len = this.toScalar(args[1]);
+      const mult = this.toScalar(args[2]);
+      const basis = calcSMA(src, len);
+      const dev = calcStdev(src, len);
+      const out = new Float64Array(this.n).fill(NaN);
+      for (let i = 0; i < this.n; i++) {
+        out[i] = basis[i] !== 0 ? (2 * mult * dev[i]) / basis[i] : NaN;
+      }
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'ta.kcw' || name === 'kcw') {
+      const src = this.toSeries(args[0]);
+      const len = this.toScalar(args[1]);
+      const mult = this.toScalar(args[2]);
+      const mid = calcEMA(src, len);
+      const atr = calcATR(
+        this.toSeries(this.env.get('high')!),
+        this.toSeries(this.env.get('low')!),
+        this.toSeries(this.env.get('close')!),
+        len
+      );
+      const out = new Float64Array(this.n).fill(NaN);
+      for (let i = 0; i < this.n; i++) {
+        out[i] = mid[i] !== 0 ? (2 * mult * atr[i]) / mid[i] : NaN;
+      }
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'ta.variance' || name === 'variance') {
+      const sd = calcStdev(this.toSeries(args[0]), this.toScalar(args[1]));
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = sd[i] * sd[i];
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'ta.dev' || name === 'dev') {
+      const src = this.toSeries(args[0]);
+      const len = Math.max(1, Math.round(this.toScalar(args[1])));
+      const mean = calcSMA(src, len);
+      const out = new Float64Array(this.n).fill(NaN);
+      for (let i = len - 1; i < this.n; i++) {
+        let sum = 0;
+        for (let j = 0; j < len; j++) sum += Math.abs(src[i - j] - mean[i]);
+        out[i] = sum / len;
+      }
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.sum' || name === 'sum') {
+      return { kind: 'series', data: calcSum(this.toSeries(args[0]), this.toScalar(args[1])) };
+    }
+
+    if (name === 'math.avg' || name === 'avg') {
+      if (args.length === 0) return { kind: 'scalar', value: NaN };
+      const seriesList = args.map((a) => this.toSeries(a));
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) {
+        let s = 0;
+        for (let k = 0; k < seriesList.length; k++) s += seriesList[k][i];
+        out[i] = s / seriesList.length;
+      }
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.round' || name === 'round') {
+      const s = this.toSeries(args[0]);
+      const prec = args[1] ? Math.pow(10, Math.round(this.toScalar(args[1]))) : 1;
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = Math.round(s[i] * prec) / prec;
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.floor' || name === 'floor') {
+      const s = this.toSeries(args[0]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = Math.floor(s[i]);
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.ceil' || name === 'ceil') {
+      const s = this.toSeries(args[0]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = Math.ceil(s[i]);
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.pow' || name === 'pow') {
+      const a = this.toSeries(args[0]);
+      const b = this.toSeries(args[1]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = Math.pow(a[i], b[i]);
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.log' || name === 'log') {
+      const s = this.toSeries(args[0]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = s[i] > 0 ? Math.log(s[i]) : NaN;
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.log10' || name === 'log10') {
+      const s = this.toSeries(args[0]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = s[i] > 0 ? Math.log10(s[i]) : NaN;
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.exp' || name === 'exp') {
+      const s = this.toSeries(args[0]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = Math.exp(s[i]);
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.sign' || name === 'sign') {
+      const s = this.toSeries(args[0]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = Math.sign(s[i]);
+      return { kind: 'series', data: out };
+    }
+
+    if (name === 'math.clamp') {
+      const s = this.toSeries(args[0]);
+      const lo = this.toSeries(args[1]);
+      const hi = this.toSeries(args[2]);
+      const out = new Float64Array(this.n);
+      for (let i = 0; i < this.n; i++) out[i] = Math.min(hi[i], Math.max(lo[i], s[i]));
+      return { kind: 'series', data: out };
+    }
+
     if (name === 'math.sqrt' || name === 'sqrt') {
       const s = this.toSeries(args[0]);
       const out = new Float64Array(this.n);
@@ -1309,23 +2120,51 @@ class ExprEvaluator {
     }
 
     if (name === 'math.max' || name === 'max') {
-      const a = this.toSeries(args[0]);
-      const b = this.toSeries(args[1]);
+      if (args.length <= 2) {
+        const a = this.toSeries(args[0]);
+        const b = this.toSeries(args[1]);
+        const out = new Float64Array(this.n);
+        for (let i = 0; i < this.n; i++) out[i] = a[i] >= b[i] ? a[i] : b[i];
+        return { kind: 'series', data: out };
+      }
+      const list = args.map((x) => this.toSeries(x));
       const out = new Float64Array(this.n);
-      for (let i = 0; i < this.n; i++) out[i] = a[i] >= b[i] ? a[i] : b[i];
+      for (let i = 0; i < this.n; i++) {
+        let m = list[0][i];
+        for (let k = 1; k < list.length; k++) if (list[k][i] > m) m = list[k][i];
+        out[i] = m;
+      }
       return { kind: 'series', data: out };
     }
 
     if (name === 'math.min' || name === 'min') {
-      const a = this.toSeries(args[0]);
-      const b = this.toSeries(args[1]);
+      if (args.length <= 2) {
+        const a = this.toSeries(args[0]);
+        const b = this.toSeries(args[1]);
+        const out = new Float64Array(this.n);
+        for (let i = 0; i < this.n; i++) out[i] = a[i] <= b[i] ? a[i] : b[i];
+        return { kind: 'series', data: out };
+      }
+      const list = args.map((x) => this.toSeries(x));
       const out = new Float64Array(this.n);
-      for (let i = 0; i < this.n; i++) out[i] = a[i] <= b[i] ? a[i] : b[i];
+      for (let i = 0; i < this.n; i++) {
+        let m = list[0][i];
+        for (let k = 1; k < list.length; k++) if (list[k][i] < m) m = list[k][i];
+        out[i] = m;
+      }
       return { kind: 'series', data: out };
     }
 
-    if (name === 'color.new') {
+    if (name === 'color.new' || name === 'color.from_gradient') {
       return args[0] ?? { kind: 'string', value: '#3B82F6' };
+    }
+
+    if (name === 'color.rgb') {
+      const r = Math.max(0, Math.min(255, Math.round(args[0] ? this.toScalar(args[0]) : 59)));
+      const g = Math.max(0, Math.min(255, Math.round(args[1] ? this.toScalar(args[1]) : 130)));
+      const b = Math.max(0, Math.min(255, Math.round(args[2] ? this.toScalar(args[2]) : 246)));
+      const hex = `#${[r, g, b].map((c) => c.toString(16).padStart(2, '0')).join('')}`;
+      return { kind: 'string', value: hex };
     }
 
     throw new Error(`تابع "${name}" در این نسخه پشتیبانی نمی‌شود`);
@@ -1597,46 +2436,41 @@ function runPineBacktestCore(
     priceSum += cl;
   }
 
-  const env = new Map<string, EvalValue>([
-    ['__times', { kind: 'series', data: times }],
-    ['open', { kind: 'series', data: open }],
-    ['high', { kind: 'series', data: high }],
-    ['low', { kind: 'series', data: low }],
-    ['close', { kind: 'series', data: close }],
-    ['volume', { kind: 'series', data: volume }],
-    ['hl2', { kind: 'series', data: hl2 }],
-    ['hlc3', { kind: 'series', data: hlc3 }],
-    ['ohlc4', { kind: 'series', data: ohlc4 }],
-    ['ta.vwap', { kind: 'series', data: calcVWAP(times, high, low, close, volume) }],
-    ['ta.obv', { kind: 'series', data: calcOBV(close, volume) }],
-  ]);
+  const { env } = buildBasePineEnv(times, open, high, low, close, volume, hl2, hlc3, ohlc4);
 
   let strategyName = 'استراتژی سفارشی';
   const plots: PlotLine[] = [];
   const actions: StrategyAction[] = [];
 
-  const rawLines = script.split(/\r?\n/);
   let activeCondition: BoolSeries | null = null;
   let activeIndent = 0;
 
   const avgPrice = priceSum / n;
 
   try {
-    for (let idx = 0; idx < rawLines.length; idx++) {
-      const lineNumber = idx + 1;
-      const noComment = stripComment(rawLines[idx]);
-      if (!noComment.trim()) continue;
+    const prepared = preparePineScript(script);
+    if (prepared.missingImports.length > 0) {
+      throw new Error(
+        `کتابخانه پاین‌اسکریپت یافت نشد: "${prepared.missingImports[0]}". لطفاً آن را در بخش «کتابخانه‌های پاین‌اسکریپت» پنل ادمین اضافه و فعال کنید.`
+      );
+    }
+    const funcs = prepared.functions;
 
-      const indent = noComment.length - noComment.trimStart().length;
-      const trimmed = noComment.trim();
+    for (let idx = 0; idx < prepared.lines.length; idx++) {
+      const { lineNumber, indent, text: trimmed } = prepared.lines[idx];
+      if (!trimmed) continue;
 
       if (activeCondition && indent <= activeIndent) {
         activeCondition = null;
       }
 
-      if (/^(strategy|indicator)\s*\(/.test(trimmed)) {
-        const titleMatch = trimmed.match(/\(\s*["']([^"']+)["']/);
+      if (/^(strategy|indicator|study|library)\s*\(/.test(trimmed)) {
+        const titleMatch = trimmed.match(/\(\s*(?:title\s*=\s*)?["']([^"']+)["']/);
         if (titleMatch) strategyName = titleMatch[1];
+        continue;
+      }
+
+      if (/^import\s+/.test(trimmed)) {
         continue;
       }
 
@@ -1646,13 +2480,16 @@ function runPineBacktestCore(
         const argParts = splitTopLevelArgs(plotMatch[1]);
         if (argParts.length > 0) {
           const seriesExpr = argParts[0].replace(/^series\s*=\s*/, '');
-          const evaluated = new ExprEvaluator(seriesExpr, env, n).parse();
+          const evaluated = new ExprEvaluator(seriesExpr, env, n, funcs).parse();
           let seriesData: Float64Array | null = null;
           if (evaluated.kind === 'series') {
             seriesData = evaluated.data;
           } else if (evaluated.kind === 'scalar') {
             seriesData = new Float64Array(n);
             seriesData.fill(evaluated.value);
+          } else if (evaluated.kind === 'bool') {
+            seriesData = new Float64Array(n);
+            for (let k = 0; k < n; k++) seriesData[k] = evaluated.data[k];
           }
 
           if (seriesData) {
@@ -1674,8 +2511,8 @@ function runPineBacktestCore(
               const colorNamed = part.match(/^color\s*=\s*(.+)$/);
               if (colorNamed) {
                 const cVal = colorNamed[1].trim();
-                if (COLOR_MAP[cVal]) color = COLOR_MAP[cVal];
-                else if (/^["']#[0-9a-fA-F]{3,8}["']$/.test(cVal)) color = cVal.slice(1, -1);
+                const resolved = resolveColorLiteral(cVal);
+                if (resolved) color = resolved;
                 else {
                   const innerColor = cVal.match(/color\.[a-z]+/);
                   if (innerColor && COLOR_MAP[innerColor[0]]) color = COLOR_MAP[innerColor[0]];
@@ -1707,23 +2544,37 @@ function runPineBacktestCore(
         continue;
       }
 
-      if (/^(hline|fill|bgcolor|barcolor|plotshape|alertcondition)\s*\(/.test(trimmed)) {
+      if (
+        /^(hline|fill|bgcolor|barcolor|plotshape|plotchar|plotbar|plotcandle|alert|alertcondition|label\.|line\.|box\.|table\.|log\.|runtime\.)\s*[(a-zA-Z_]/.test(
+          trimmed
+        )
+      ) {
         continue;
       }
 
-      const ifMatch = trimmed.match(/^if\s+(.+)$/);
+      const ifMatch = trimmed.match(/^(?:else\s+)?if\s+(.+)$/);
       if (ifMatch) {
         const rest = ifMatch[1].trim();
         const inlineStratIdx = rest.indexOf('strategy.');
         if (inlineStratIdx > 0) {
           const condStr = rest.slice(0, inlineStratIdx).trim();
           const actionStr = rest.slice(inlineStratIdx).trim();
-          const condVal = new ExprEvaluator(condStr, env, n).parse();
+          const condVal = new ExprEvaluator(condStr, env, n, funcs).parse();
           const condBool = toBoolArray(condVal, n);
-          parseStrategyAction(actionStr, condBool, actions, lineNumber);
+          parseStrategyAction(actionStr, condBool, actions, lineNumber, env, n, funcs);
         } else {
-          const condVal = new ExprEvaluator(rest, env, n).parse();
+          const condVal = new ExprEvaluator(rest, env, n, funcs).parse();
           activeCondition = toBoolArray(condVal, n);
+          activeIndent = indent;
+        }
+        continue;
+      }
+
+      if (/^else\b/.test(trimmed)) {
+        if (activeCondition) {
+          const inv = new Uint8Array(n);
+          for (let k = 0; k < n; k++) inv[k] = activeCondition[k] ? 0 : 1;
+          activeCondition = inv;
           activeIndent = indent;
         }
         continue;
@@ -1731,14 +2582,14 @@ function runPineBacktestCore(
 
       if (trimmed.startsWith('strategy.')) {
         const cond = activeCondition ?? new Uint8Array(n);
-        parseStrategyAction(trimmed, cond, actions, lineNumber);
+        parseStrategyAction(trimmed, cond, actions, lineNumber, env, n, funcs);
         continue;
       }
 
       const tupleMatch = trimmed.match(/^\[([^\]]+)\]\s*=\s*(.+)$/);
       if (tupleMatch) {
         const vars = tupleMatch[1].split(',').map((v) => v.trim());
-        const exprVal = new ExprEvaluator(tupleMatch[2].trim(), env, n).parse();
+        const exprVal = new ExprEvaluator(tupleMatch[2].trim(), env, n, funcs).parse();
         if (exprVal.kind !== 'tuple') {
           throw new Error(`خط ${lineNumber}: خروجی عبارت چندمقداری (Tuple) نیست`);
         }
@@ -1751,17 +2602,28 @@ function runPineBacktestCore(
       }
 
       const assignMatch = trimmed.match(
-        /^(?:(?:var|int|float|bool|series)\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:?=\s*(.+)$/
+        /^(?:(?:export|varip|var|const|simple|series|int|float|bool|string|color)\s+)*([a-zA-Z_][a-zA-Z0-9_]*)\s*:?=\s*(.+)$/
       );
       if (assignMatch) {
         const varName = assignMatch[1];
         const exprStr = assignMatch[2].trim();
-        const val = new ExprEvaluator(exprStr, env, n).parse();
+        const val = new ExprEvaluator(exprStr, env, n, funcs).parse();
+        if (activeCondition && env.has(varName) && val.kind !== 'string' && val.kind !== 'tuple') {
+          const prevVal = env.get(varName)!;
+          if (prevVal.kind === 'series' || prevVal.kind === 'scalar' || prevVal.kind === 'bool') {
+            const prevSeries = toFloatSeries(prevVal, n);
+            const nextSeries = toFloatSeries(val, n);
+            const merged = new Float64Array(n);
+            for (let k = 0; k < n; k++) merged[k] = activeCondition[k] ? nextSeries[k] : prevSeries[k];
+            env.set(varName, { kind: 'series', data: merged });
+            continue;
+          }
+        }
         env.set(varName, val);
         continue;
       }
 
-      throw new Error(`خط ${lineNumber}: دستور ناشناخته یا پشتیبانی‌نشده: "${trimmed.slice(0, 40)}"`);
+      throw new Error(`خط ${lineNumber}: دستور ناشناخته یا پشتیبانی‌نشده: "${trimmed.slice(0, 48)}"`);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'خطا در تفسیر کد Pine Script';
@@ -1828,8 +2690,19 @@ function runPineBacktestCore(
   const trailSarMax = Math.max(trailSarStep, Math.min(0.5, Number(settings.trailingSarMax ?? 0.2)));
   const shouldEmitRiskPlots =
     includePlots &&
-    settings.showRiskLevelsOnChart !== false &&
+    settings.showRiskLevelsOnChart === true &&
     (slRate > 0 || tpRate > 0 || trailEnabled);
+  const reverseSignals = Boolean(settings.reverseSignals);
+  const tradeDirection: 'both' | 'long_only' | 'short_only' =
+    settings.tradeDirection === 'long_only' ||
+    settings.tradeDirection === 'short_only' ||
+    settings.tradeDirection === 'both'
+      ? settings.tradeDirection
+      : settings.allowShort === false
+        ? 'long_only'
+        : 'both';
+  const canOpenLong = tradeDirection === 'both' || tradeDirection === 'long_only';
+  const canOpenShort = tradeDirection === 'both' || tradeDirection === 'short_only';
 
   // Precompute ATR series only when ATR/Chandelier trailing stop is active
   let atrSeries: Float64Array | null = null;
@@ -1925,13 +2798,30 @@ function runPineBacktestCore(
       exitReason: reason,
     });
 
-    if (includeMarkers && (reason === 'حد سود' || reason === 'حد ضرر' || reason === 'استاپ تریل')) {
+    if (
+      includeMarkers &&
+      (reason === 'حد سود' || reason === 'حد ضرر' || reason === 'استاپ تریل' || reason === 'سیگنال')
+    ) {
       markers.push({
         time: exitTime,
         position: pos.direction === 'long' ? 'aboveBar' : 'belowBar',
-        color: reason === 'حد سود' ? '#10B981' : reason === 'استاپ تریل' ? '#F59E0B' : '#F43F5E',
+        color:
+          reason === 'حد سود'
+            ? '#10B981'
+            : reason === 'استاپ تریل'
+              ? '#F59E0B'
+              : reason === 'سیگنال'
+                ? '#38BDF8'
+                : '#F43F5E',
         shape: 'circle',
-        text: reason === 'حد سود' ? 'TP' : reason === 'استاپ تریل' ? 'TSL' : 'SL',
+        text:
+          reason === 'حد سود'
+            ? 'TP'
+            : reason === 'استاپ تریل'
+              ? 'TSL'
+              : reason === 'سیگنال'
+                ? 'Exit'
+                : 'SL',
       });
     }
 
@@ -2108,6 +2998,7 @@ function runPineBacktestCore(
     const barClose = close[i];
 
     // 1. Intrabar Fixed SL, Trailing Stop & Take Profit evaluation (using prior bar's active stop levels)
+    let closedByRiskThisBar = false;
     const activePos = portfolio.position;
     if (activePos && i > activePos.entryBar) {
       const fSl = activePos.fixedStopPrice;
@@ -2135,8 +3026,10 @@ function runPineBacktestCore(
 
         if (effectiveStop !== null && barLow <= effectiveStop) {
           closePosition(effectiveStop, barTime, i, stopReason);
+          closedByRiskThisBar = true;
         } else if (tp !== null && barHigh >= tp) {
           closePosition(tp, barTime, i, 'حد سود');
+          closedByRiskThisBar = true;
         }
       } else {
         let effectiveStop: number | null = null;
@@ -2159,8 +3052,10 @@ function runPineBacktestCore(
 
         if (effectiveStop !== null && barHigh >= effectiveStop) {
           closePosition(effectiveStop, barTime, i, stopReason);
+          closedByRiskThisBar = true;
         } else if (tp !== null && barLow <= tp) {
           closePosition(tp, barTime, i, 'حد سود');
+          closedByRiskThisBar = true;
         }
       }
 
@@ -2170,28 +3065,36 @@ function runPineBacktestCore(
       }
     }
 
-    // 2. Strategy signals
-    for (let a = 0; a < actionCount; a++) {
-      const act = actions[a];
-      if (!act.condition[i]) continue;
+    // 2. Strategy signals (skip same-bar re-entry if SL/TP/TSL just closed a position on this bar)
+    if (!closedByRiskThisBar) {
+      for (let a = 0; a < actionCount; a++) {
+        const act = actions[a];
+        if (!act.condition[i]) continue;
 
-      if (act.type === 'close' || act.type === 'close_all') {
-        if (portfolio.position) {
-          closePosition(barClose, barTime, i, 'سیگنال');
+        let effectiveType = act.type;
+        if (reverseSignals) {
+          if (act.type === 'entry_long') effectiveType = 'entry_short';
+          else if (act.type === 'entry_short') effectiveType = 'entry_long';
         }
-      } else if (act.type === 'entry_long') {
-        if (portfolio.position?.direction === 'short') {
-          closePosition(barClose, barTime, i, 'سیگنال');
-        }
-        if (!portfolio.position) {
-          openPosition('long', barClose, barTime, i);
-        }
-      } else if (act.type === 'entry_short') {
-        if (portfolio.position?.direction === 'long') {
-          closePosition(barClose, barTime, i, 'سیگنال');
-        }
-        if (settings.allowShort && !portfolio.position) {
-          openPosition('short', barClose, barTime, i);
+
+        if (effectiveType === 'close' || effectiveType === 'close_all') {
+          if (portfolio.position) {
+            closePosition(barClose, barTime, i, 'سیگنال');
+          }
+        } else if (effectiveType === 'entry_long') {
+          if (portfolio.position?.direction === 'short') {
+            closePosition(barClose, barTime, i, 'سیگنال');
+          }
+          if (canOpenLong && !portfolio.position) {
+            openPosition('long', barClose, barTime, i);
+          }
+        } else if (effectiveType === 'entry_short') {
+          if (portfolio.position?.direction === 'long') {
+            closePosition(barClose, barTime, i, 'سیگنال');
+          }
+          if (canOpenShort && !portfolio.position) {
+            openPosition('short', barClose, barTime, i);
+          }
         }
       }
     }
@@ -2349,18 +3252,211 @@ function toBoolArray(val: EvalValue, n: number): BoolSeries {
   return out;
 }
 
+function toFloatSeries(val: EvalValue, n: number): Float64Array {
+  if (val.kind === 'series') return val.data;
+  const out = new Float64Array(n);
+  if (val.kind === 'scalar') {
+    out.fill(val.value);
+    return out;
+  }
+  if (val.kind === 'bool') {
+    for (let i = 0; i < n; i++) out[i] = val.data[i];
+    return out;
+  }
+  out.fill(NaN);
+  return out;
+}
+
+function buildBasePineEnv(
+  times: Float64Array,
+  open: Float64Array,
+  high: Float64Array,
+  low: Float64Array,
+  close: Float64Array,
+  volume: Float64Array,
+  hl2: Float64Array,
+  hlc3: Float64Array,
+  ohlc4: Float64Array
+): { env: Map<string, EvalValue> } {
+  const n = close.length;
+  const barIndex = new Float64Array(n);
+  const timeMs = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    barIndex[i] = i;
+    timeMs[i] = times[i] * 1000;
+  }
+  const trSeries = calcTrueRange(high, low, close, true);
+  const vwapSeries = calcVWAP(times, high, low, close, volume);
+  const obvSeries = calcOBV(close, volume);
+
+  const env = new Map<string, EvalValue>([
+    ['__times', { kind: 'series', data: times }],
+    ['time', { kind: 'series', data: timeMs }],
+    ['bar_index', { kind: 'series', data: barIndex }],
+    ['open', { kind: 'series', data: open }],
+    ['high', { kind: 'series', data: high }],
+    ['low', { kind: 'series', data: low }],
+    ['close', { kind: 'series', data: close }],
+    ['volume', { kind: 'series', data: volume }],
+    ['hl2', { kind: 'series', data: hl2 }],
+    ['hlc3', { kind: 'series', data: hlc3 }],
+    ['ohlc4', { kind: 'series', data: ohlc4 }],
+    ['tr', { kind: 'series', data: trSeries }],
+    ['ta.tr', { kind: 'series', data: trSeries }],
+    ['vwap', { kind: 'series', data: vwapSeries }],
+    ['ta.vwap', { kind: 'series', data: vwapSeries }],
+    ['obv', { kind: 'series', data: obvSeries }],
+    ['ta.obv', { kind: 'series', data: obvSeries }],
+  ]);
+  return { env };
+}
+
+interface PreparedPineLine {
+  lineNumber: number;
+  indent: number;
+  text: string;
+}
+
+interface PreparedPineScript {
+  version: PineScriptVersion;
+  lines: PreparedPineLine[];
+  functions: Map<string, ParsedPineFunctionDef>;
+  imports: { path: string; alias: string; resolved: boolean }[];
+  missingImports: string[];
+}
+
+export function detectPineVersion(script: string): PineScriptVersion {
+  const m = script.match(/\/\/@version\s*=\s*([2-6])/);
+  if (m) {
+    const v = Number(m[1]);
+    if (v >= 2 && v <= 6) return v as PineScriptVersion;
+  }
+  if (/\bstudy\s*\(/.test(script)) return 4;
+  return 5;
+}
+
+export function detectPineKind(script: string): PineScriptKind {
+  if (/\bstrategy\s*\(/.test(script) || /\bstrategy\.(entry|order|close)\s*\(/.test(script)) {
+    return 'strategy';
+  }
+  return 'indicator';
+}
+
+function countOpenDelimiters(text: string): number {
+  let depth = 0;
+  let inStr: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth--;
+  }
+  return depth;
+}
+
+function joinMultilineStatements(rawLines: string[]): PreparedPineLine[] {
+  const out: PreparedPineLine[] = [];
+  let i = 0;
+  while (i < rawLines.length) {
+    const startLineNumber = i + 1;
+    const noComment = stripComment(rawLines[i]);
+    if (!noComment.trim()) {
+      i++;
+      continue;
+    }
+    const indent = noComment.length - noComment.trimStart().length;
+    let combined = noComment.trim();
+    let depth = countOpenDelimiters(combined);
+
+    while (
+      i + 1 < rawLines.length &&
+      (depth > 0 || /(?:,|\?|\band|\bor|\+|-|\*|\/)$/.test(combined))
+    ) {
+      i++;
+      const nextNoComment = stripComment(rawLines[i]).trim();
+      if (!nextNoComment) continue;
+      combined = `${combined} ${nextNoComment}`;
+      depth += countOpenDelimiters(nextNoComment);
+    }
+
+    out.push({ lineNumber: startLineNumber, indent, text: combined });
+    i++;
+  }
+  return out;
+}
+
+function preparePineScript(script: string): PreparedPineScript {
+  const version = detectPineVersion(script);
+  const { functions: userFuncs, remainingLines } = extractPineFunctions(script, false);
+  const lines = joinMultilineStatements(remainingLines);
+  const functions = new Map<string, ParsedPineFunctionDef>(userFuncs);
+  const imports: { path: string; alias: string; resolved: boolean }[] = [];
+  const missingImports: string[] = [];
+
+  for (const line of lines) {
+    const impMatch = line.text.match(/^import\s+([^\s]+)(?:\s+as\s+([a-zA-Z_][a-zA-Z0-9_]*))?$/);
+    if (!impMatch) continue;
+    const rawPath = impMatch[1].trim();
+    const pathParts = rawPath.split('/');
+    const fallbackAlias = pathParts.length >= 2 ? pathParts[1] : pathParts[0];
+    const alias = (impMatch[2] || fallbackAlias).trim();
+    const lib = resolveRuntimePineLibrary(rawPath);
+    if (!lib) {
+      imports.push({ path: rawPath, alias, resolved: false });
+      missingImports.push(rawPath);
+      continue;
+    }
+    imports.push({ path: rawPath, alias, resolved: true });
+    for (const [fnName, fnDef] of lib.functions.entries()) {
+      functions.set(`${alias}.${fnName}`, fnDef);
+    }
+  }
+
+  return { version, lines, functions, imports, missingImports };
+}
+
 function parseStrategyAction(
   stmt: string,
   condition: BoolSeries,
   actions: StrategyAction[],
-  lineNumber: number
+  lineNumber: number,
+  env?: Map<string, EvalValue>,
+  n?: number,
+  funcs?: Map<string, ParsedPineFunctionDef>
 ) {
-  if (/^strategy\.entry\s*\(/.test(stmt)) {
+  if (/^strategy\.(entry|order)\s*\(/.test(stmt)) {
     const isShort = /strategy\.short/.test(stmt);
     const labelMatch = stmt.match(/\(\s*["']([^"']+)["']/);
+    let effectiveCond = condition;
+    // Support inline Pine v2-v4 `when = cond` parameter inside strategy.entry(...)
+    const parenIdx = stmt.indexOf('(');
+    if (parenIdx >= 0 && stmt.endsWith(')') && env && n) {
+      const inner = stmt.slice(parenIdx + 1, -1);
+      const args = splitTopLevelArgs(inner);
+      for (const a of args) {
+        const whenMatch = a.match(/^when\s*=\s*(.+)$/);
+        if (whenMatch) {
+          const whenVal = new ExprEvaluator(whenMatch[1].trim(), env, n, funcs).parse();
+          const whenBool = toBoolArray(whenVal, n);
+          const combined = new Uint8Array(n);
+          const hasOuter = condition.some((v) => v === 1);
+          for (let i = 0; i < n; i++) {
+            combined[i] = hasOuter ? condition[i] & whenBool[i] : whenBool[i];
+          }
+          effectiveCond = combined;
+        }
+      }
+    }
     actions.push({
       type: isShort ? 'entry_short' : 'entry_long',
-      condition,
+      condition: effectiveCond,
       label: labelMatch?.[1] ?? (isShort ? 'Short' : 'Long'),
     });
     return;
@@ -2372,11 +3468,23 @@ function parseStrategyAction(
   }
 
   if (/^strategy\.close\s*\(/.test(stmt)) {
-    actions.push({ type: 'close', condition, label: 'Close' });
+    let effectiveCond = condition;
+    const parenIdx = stmt.indexOf('(');
+    if (parenIdx >= 0 && stmt.endsWith(')') && env && n) {
+      const args = splitTopLevelArgs(stmt.slice(parenIdx + 1, -1));
+      for (const a of args) {
+        const whenMatch = a.match(/^when\s*=\s*(.+)$/);
+        if (whenMatch) {
+          const whenVal = new ExprEvaluator(whenMatch[1].trim(), env, n, funcs).parse();
+          effectiveCond = toBoolArray(whenVal, n);
+        }
+      }
+    }
+    actions.push({ type: 'close', condition: effectiveCond, label: 'Close' });
     return;
   }
 
-  if (/^strategy\.exit\s*\(/.test(stmt)) {
+  if (/^strategy\.(exit|cancel|cancel_all|risk\.)/.test(stmt)) {
     return;
   }
 
@@ -2453,39 +3561,35 @@ export function evaluatePineIndicatorScript(
     ohlc4[i] = (c.open + c.high + c.low + c.close) * 0.25;
   }
 
-  const env = new Map<string, EvalValue>([
-    ['__times', { kind: 'series', data: times }],
-    ['open', { kind: 'series', data: open }],
-    ['high', { kind: 'series', data: high }],
-    ['low', { kind: 'series', data: low }],
-    ['close', { kind: 'series', data: close }],
-    ['volume', { kind: 'series', data: volume }],
-    ['hl2', { kind: 'series', data: hl2 }],
-    ['hlc3', { kind: 'series', data: hlc3 }],
-    ['ohlc4', { kind: 'series', data: ohlc4 }],
-    ['ta.vwap', { kind: 'series', data: calcVWAP(times, high, low, close, volume) }],
-    ['ta.obv', { kind: 'series', data: calcOBV(close, volume) }],
-  ]);
+  const { env } = buildBasePineEnv(times, open, high, low, close, volume, hl2, hlc3, ohlc4);
 
   let title: string | null = null;
   let isOverlay: boolean | null = null;
   const series: PineIndicatorSeriesOutput[] = [];
   const referenceLines: { value: number; color: string; label?: string }[] = [];
 
-  const rawLines = script.split(/\r?\n/);
-
   try {
-    for (let idx = 0; idx < rawLines.length; idx++) {
-      const lineNumber = idx + 1;
-      const noComment = stripComment(rawLines[idx]);
-      const trimmed = noComment.trim();
+    const prepared = preparePineScript(script);
+    if (prepared.missingImports.length > 0) {
+      throw new Error(
+        `کتابخانه پاین‌اسکریپت یافت نشد: "${prepared.missingImports[0]}". لطفاً آن را در بخش کتابخانه‌های پنل ادمین اضافه کنید.`
+      );
+    }
+    const funcs = prepared.functions;
+
+    for (let idx = 0; idx < prepared.lines.length; idx++) {
+      const { lineNumber, text: trimmed } = prepared.lines[idx];
       if (!trimmed) continue;
 
-      if (/^(indicator|strategy)\s*\(/.test(trimmed)) {
-        const titleMatch = trimmed.match(/\(\s*["']([^"']+)["']/);
+      if (/^(indicator|strategy|study|library)\s*\(/.test(trimmed)) {
+        const titleMatch = trimmed.match(/\(\s*(?:title\s*=\s*)?["']([^"']+)["']/);
         if (titleMatch) title = titleMatch[1];
         const overlayMatch = trimmed.match(/overlay\s*=\s*(true|false)/);
         if (overlayMatch) isOverlay = overlayMatch[1] === 'true';
+        continue;
+      }
+
+      if (/^import\s+/.test(trimmed)) {
         continue;
       }
 
@@ -2494,7 +3598,7 @@ export function evaluatePineIndicatorScript(
         const argParts = splitTopLevelArgs(hlineMatch[1]);
         if (argParts.length > 0) {
           const valExpr = argParts[0].replace(/^price\s*=\s*/, '');
-          const ev = new ExprEvaluator(valExpr, env, n).parse();
+          const ev = new ExprEvaluator(valExpr, env, n, funcs).parse();
           const numVal = ev.kind === 'scalar' ? ev.value : NaN;
           if (Number.isFinite(numVal)) {
             let color = 'rgba(148, 163, 184, 0.4)';
@@ -2528,12 +3632,15 @@ export function evaluatePineIndicatorScript(
         const argParts = splitTopLevelArgs(plotMatch[1]);
         if (argParts.length > 0) {
           const seriesExpr = argParts[0].replace(/^series\s*=\s*/, '');
-          const evaluated = new ExprEvaluator(seriesExpr, env, n).parse();
+          const evaluated = new ExprEvaluator(seriesExpr, env, n, funcs).parse();
           let seriesData: Float64Array | null = null;
           if (evaluated.kind === 'series') {
             seriesData = evaluated.data;
           } else if (evaluated.kind === 'scalar') {
             seriesData = new Float64Array(n).fill(evaluated.value);
+          } else if (evaluated.kind === 'bool') {
+            seriesData = new Float64Array(n);
+            for (let k = 0; k < n; k++) seriesData[k] = evaluated.data[k];
           }
 
           if (seriesData) {
@@ -2578,13 +3685,12 @@ export function evaluatePineIndicatorScript(
                 if (direct) {
                   color = direct;
                 } else {
-                  // Support dynamic ternary color: cond ? colorA : colorB
                   const ternMatch = cExpr.match(/^(.+?)\s*\?\s*([^:]+?)\s*:\s*(.+)$/);
                   if (ternMatch) {
                     const colA = resolveColorLiteral(ternMatch[2]);
                     const colB = resolveColorLiteral(ternMatch[3]);
                     if (colA && colB) {
-                      const condVal = new ExprEvaluator(ternMatch[1].trim(), env, n).parse();
+                      const condVal = new ExprEvaluator(ternMatch[1].trim(), env, n, funcs).parse();
                       const condBool = toBoolArray(condVal, n);
                       barColors = new Array(n);
                       for (let k = 0; k < n; k++) {
@@ -2615,9 +3721,12 @@ export function evaluatePineIndicatorScript(
         continue;
       }
 
-      const ifMatch = trimmed.match(/^if\s+(.+)$/);
+      const ifMatch = trimmed.match(/^(?:else\s+)?if\s+(.+)$/);
       if (ifMatch) {
-        new ExprEvaluator(ifMatch[1].trim(), env, n).parse();
+        const rest = ifMatch[1].trim();
+        const inlineStratIdx = rest.indexOf('strategy.');
+        const condStr = inlineStratIdx > 0 ? rest.slice(0, inlineStratIdx).trim() : rest;
+        new ExprEvaluator(condStr, env, n, funcs).parse();
         continue;
       }
 
@@ -2625,14 +3734,18 @@ export function evaluatePineIndicatorScript(
         continue;
       }
 
-      if (/^(fill|bgcolor|barcolor|plotshape|alertcondition|strategy\.)/.test(trimmed)) {
+      if (
+        /^(fill|bgcolor|barcolor|plotshape|plotchar|plotbar|plotcandle|alert|alertcondition|label\.|line\.|box\.|table\.|log\.|runtime\.|strategy\.)/.test(
+          trimmed
+        )
+      ) {
         continue;
       }
 
       const tupleMatch = trimmed.match(/^\[([^\]]+)\]\s*=\s*(.+)$/);
       if (tupleMatch) {
         const vars = tupleMatch[1].split(',').map((v) => v.trim());
-        const exprVal = new ExprEvaluator(tupleMatch[2].trim(), env, n).parse();
+        const exprVal = new ExprEvaluator(tupleMatch[2].trim(), env, n, funcs).parse();
         if (exprVal.kind !== 'tuple') {
           throw new Error(`خط ${lineNumber}: خروجی عبارت چندمقداری (Tuple) نیست`);
         }
@@ -2645,17 +3758,17 @@ export function evaluatePineIndicatorScript(
       }
 
       const assignMatch = trimmed.match(
-        /^(?:(?:var|int|float|bool|series)\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:?=\s*(.+)$/
+        /^(?:(?:export|varip|var|const|simple|series|int|float|bool|string|color)\s+)*([a-zA-Z_][a-zA-Z0-9_]*)\s*:?=\s*(.+)$/
       );
       if (assignMatch) {
         const varName = assignMatch[1];
         const exprStr = assignMatch[2].trim();
-        const val = new ExprEvaluator(exprStr, env, n).parse();
+        const val = new ExprEvaluator(exprStr, env, n, funcs).parse();
         env.set(varName, val);
         continue;
       }
 
-      throw new Error(`خط ${lineNumber}: دستور ناشناخته: "${trimmed.slice(0, 42)}"`);
+      throw new Error(`خط ${lineNumber}: دستور ناشناخته: "${trimmed.slice(0, 48)}"`);
     }
   } catch (err) {
     return {
@@ -2669,3 +3782,158 @@ export function evaluatePineIndicatorScript(
 
   return { title, isOverlay, series, referenceLines };
 }
+
+// ---------------- Admin Pine Script Validator & Live Tester ----------------
+
+export interface PineValidationReport {
+  ok: boolean;
+  version: PineScriptVersion;
+  kind: PineScriptKind;
+  title: string | null;
+  imports: { path: string; alias: string; resolved: boolean }[];
+  missingImports: string[];
+  plotCount: number;
+  totalTrades: number;
+  winRate: number;
+  netProfitPct: number;
+  summary: string;
+  error: string | null;
+}
+
+function generateSyntheticTestCandles(count = 400): Candle[] {
+  const out: Candle[] = [];
+  const startSec = Math.floor(Date.now() / 1000) - count * 3600;
+  let price = 2500;
+  for (let i = 0; i < count; i++) {
+    // Deterministic multi-wave price movement so trend, breakout, and mean-reversion strategies all fire signals
+    const wave =
+      Math.sin(i * 0.08) * 35 +
+      Math.cos(i * 0.23) * 18 +
+      Math.sin(i * 0.025) * 90;
+    const target = 2500 + wave + (i % 17 === 0 ? 22 : i % 19 === 0 ? -24 : 0);
+    const open = price;
+    const close = Math.max(100, target);
+    const high = Math.max(open, close) + 12 + (i % 7) * 3;
+    const low = Math.max(50, Math.min(open, close) - 12 - (i % 5) * 3);
+    const volume = 1200 + ((i * 197) % 1800) + (i % 11 === 0 ? 2600 : 0);
+    out.push({
+      time: startSec + i * 3600,
+      open,
+      high,
+      low,
+      close,
+      volume,
+    });
+    price = close;
+  }
+  return out;
+}
+
+const VALIDATION_SETTINGS: BacktestSettings = {
+  initialCapital: 10000,
+  commissionPct: 0.05,
+  positionSizePct: 100,
+  allowShort: true,
+  stopLossEnabled: false,
+  stopLossPct: 0,
+  takeProfitEnabled: false,
+  takeProfitPct: 0,
+};
+
+export function validatePineScript(
+  script: string,
+  candles?: Candle[]
+): PineValidationReport {
+  const testCandles = candles && candles.length >= 60 ? candles : generateSyntheticTestCandles(420);
+  const prepared = preparePineScript(script);
+  const kind = detectPineKind(script);
+
+  if (prepared.missingImports.length > 0) {
+    return {
+      ok: false,
+      version: prepared.version,
+      kind,
+      title: null,
+      imports: prepared.imports,
+      missingImports: prepared.missingImports,
+      plotCount: 0,
+      totalTrades: 0,
+      winRate: 0,
+      netProfitPct: 0,
+      summary: `کتابخانه ناموجود: ${prepared.missingImports.join(', ')}`,
+      error: `کتابخانه پاین‌اسکریپت "${prepared.missingImports[0]}" پیدا نشد. آن را در تب «کتابخانه‌ها» اضافه و فعال کنید.`,
+    };
+  }
+
+  if (kind === 'strategy') {
+    const res = runPineBacktest(script, testCandles, VALIDATION_SETTINGS, {
+      includePlots: true,
+      includeMarkers: false,
+    });
+    if (res.error) {
+      return {
+        ok: false,
+        version: prepared.version,
+        kind,
+        title: res.strategyName || null,
+        imports: prepared.imports,
+        missingImports: [],
+        plotCount: 0,
+        totalTrades: 0,
+        winRate: 0,
+        netProfitPct: 0,
+        summary: 'دارای خطا در اجرا',
+        error: res.error,
+      };
+    }
+    const summary = `تأیید شد (v${prepared.version}) • ${res.metrics.totalTrades} معامله تستی • ${res.plots.length} خط چارت`;
+    return {
+      ok: true,
+      version: prepared.version,
+      kind,
+      title: res.strategyName || null,
+      imports: prepared.imports,
+      missingImports: [],
+      plotCount: res.plots.length,
+      totalTrades: res.metrics.totalTrades,
+      winRate: res.metrics.winRate,
+      netProfitPct: res.metrics.netProfitPct,
+      summary,
+      error: null,
+    };
+  }
+
+  const indRes = evaluatePineIndicatorScript(script, testCandles);
+  if (indRes.error) {
+    return {
+      ok: false,
+      version: prepared.version,
+      kind,
+      title: indRes.title,
+      imports: prepared.imports,
+      missingImports: [],
+      plotCount: 0,
+      totalTrades: 0,
+      winRate: 0,
+      netProfitPct: 0,
+      summary: 'دارای خطا در اجرا',
+      error: indRes.error,
+    };
+  }
+
+  return {
+    ok: true,
+    version: prepared.version,
+    kind,
+    title: indRes.title,
+    imports: prepared.imports,
+    missingImports: [],
+    plotCount: indRes.series.length,
+    totalTrades: 0,
+    winRate: 0,
+    netProfitPct: 0,
+    summary: `تأیید شد (v${prepared.version}) • ${indRes.series.length} سری رسم روی چارت`,
+    error: null,
+  };
+}
+

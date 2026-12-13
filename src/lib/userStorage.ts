@@ -139,7 +139,28 @@ export function sanitizeSettings(raw: Partial<BacktestSettings> | null | undefin
     commissionPct: clamp(raw?.commissionPct, fallback.commissionPct, 0, 10),
     stopLossPct,
     takeProfitPct,
-    allowShort: typeof raw?.allowShort === 'boolean' ? raw.allowShort : fallback.allowShort,
+    allowShort:
+      raw?.tradeDirection === 'long_only'
+        ? false
+        : raw?.tradeDirection === 'short_only' || raw?.tradeDirection === 'both'
+          ? true
+          : typeof raw?.allowShort === 'boolean'
+            ? raw.allowShort
+            : fallback.allowShort,
+    tradeDirection:
+      raw?.tradeDirection === 'long_only' ||
+      raw?.tradeDirection === 'short_only' ||
+      raw?.tradeDirection === 'both'
+        ? raw.tradeDirection
+        : typeof raw?.allowShort === 'boolean'
+          ? raw.allowShort
+            ? 'both'
+            : 'long_only'
+          : (fallback.tradeDirection ?? (fallback.allowShort ? 'both' : 'long_only')),
+    reverseSignals:
+      typeof raw?.reverseSignals === 'boolean'
+        ? raw.reverseSignals
+        : (fallback.reverseSignals ?? false),
     stopLossEnabled:
       typeof raw?.stopLossEnabled === 'boolean'
         ? raw.stopLossEnabled
@@ -164,7 +185,7 @@ export function sanitizeSettings(raw: Partial<BacktestSettings> | null | undefin
     showRiskLevelsOnChart:
       typeof raw?.showRiskLevelsOnChart === 'boolean'
         ? raw.showRiskLevelsOnChart
-        : (fallback.showRiskLevelsOnChart ?? true),
+        : (fallback.showRiskLevelsOnChart ?? false),
   };
 }
 

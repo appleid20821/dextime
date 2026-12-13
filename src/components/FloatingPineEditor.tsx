@@ -18,6 +18,7 @@ import type { SavedPineScript } from '../lib/userStorage';
 import type { LivePineIndicatorSession } from './StrategyPanel';
 import { STRATEGY_PRESETS } from '../lib/presets';
 import { VipBadge } from './VipBadge';
+import type { PineCatalogScript } from '../types/access';
 
 const OPACITY_STORAGE_KEY = 'ethlab_floating_pine_opacity_v1';
 
@@ -52,6 +53,10 @@ interface FloatingPineEditorProps {
   onResetIndicatorPineCode: () => void;
   onExitIndicatorPineEdit: () => void;
   onOpenStrategySettings?: () => void;
+  // Published Free & VIP Site Scripts Catalog
+  catalogScripts?: PineCatalogScript[];
+  activeCatalogScriptId?: string | null;
+  onSelectCatalogScript?: (script: PineCatalogScript) => void;
 }
 
 function readSavedOpacity(): number {
@@ -95,6 +100,9 @@ export function FloatingPineEditor({
   onResetIndicatorPineCode,
   onExitIndicatorPineEdit,
   onOpenStrategySettings,
+  catalogScripts = [],
+  activeCatalogScriptId = null,
+  onSelectCatalogScript,
 }: FloatingPineEditorProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const lineGutterRef = useRef<HTMLDivElement | null>(null);
@@ -262,6 +270,8 @@ export function FloatingPineEditor({
 
   const selectValue = activeSavedScriptId
     ? `saved:${activeSavedScriptId}`
+    : activeCatalogScriptId
+    ? `catalog:${activeCatalogScriptId}`
     : `preset:${activePresetId}`;
 
   return (
@@ -397,6 +407,10 @@ export function FloatingPineEditor({
                         const id = val.slice(6);
                         const found = savedScripts.find((s) => s.id === id);
                         if (found) onSelectSavedScript(found);
+                      } else if (val.startsWith('catalog:')) {
+                        const id = val.slice(8);
+                        const found = catalogScripts.find((s) => s.id === id);
+                        if (found && onSelectCatalogScript) onSelectCatalogScript(found);
                       } else if (val.startsWith('preset:')) {
                         const id = val.slice(7);
                         const found = STRATEGY_PRESETS.find((p) => p.id === id);
@@ -413,6 +427,15 @@ export function FloatingPineEditor({
                         </option>
                       ))}
                     </optgroup>
+                    {catalogScripts.length > 0 && (
+                      <optgroup label="اسکریپت‌های منتشرشده سایت">
+                        {catalogScripts.map((sc) => (
+                          <option key={sc.id} value={`catalog:${sc.id}`}>
+                            {`[v${sc.pineVersion}] ${sc.name}${sc.accessTier === 'vip' ? ' (VIP)' : ' (رایگان)'}`}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                     {savedScripts.length > 0 && (
                       <optgroup label="استراتژی‌های ذخیره‌شده من">
                         {savedScripts.map((s) => (

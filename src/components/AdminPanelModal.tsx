@@ -23,6 +23,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Send,
   Server,
   Settings2,
   Shield,
@@ -54,14 +55,22 @@ import {
   apiGetAdminOverview,
   apiAdminGetBackups,
   apiAdminCreateBackup,
+  apiAdminCreateFullBackup,
   apiAdminRestoreBackup,
+  apiAdminRestoreFullBackupById,
+  apiAdminRestoreFullBackupUpload,
+  apiAdminDownloadBackupBlob,
   apiAdminUpdateBackupSettings,
+  apiAdminTestTelegramBackup,
+  apiAdminSendBackupToTelegram,
   apiAdminDeleteServerBackup,
 } from '../lib/accessApi';
 import {
   listDriveBackups,
   uploadBackupToDrive,
+  uploadFullArchiveToDrive,
   downloadBackupFromDrive,
+  downloadDriveBackupBlob,
   deleteDriveBackup,
   type DriveFileItem,
 } from '../lib/driveBackup';
@@ -83,17 +92,24 @@ import type {
   SiteFeatureId,
   BackupArchiveMeta,
   BackupScheduleConfig,
+  SiteSeoSettings,
 } from '../types/access';
-import { Download, Upload, HardDrive, Calendar } from 'lucide-react';
+import { Archive, Bug, Download, Upload, HardDrive, Calendar, Globe, Layers, Rocket } from 'lucide-react';
+import { AdminSiteSeoTab } from './AdminSiteSeoTab';
+import { AdminSshDeployTab } from './AdminSshDeployTab';
+import { AdminDebugConsoleTab } from './AdminDebugConsoleTab';
+import { AdminPineCatalogTab } from './AdminPineCatalogTab';
 
 interface AdminPanelModalProps {
   isOpen: boolean;
   onClose: () => void;
   onAccessUpdated: () => void;
+  onSiteSettingsUpdated?: (settings: SiteSeoSettings) => void;
+  onCatalogUpdated?: () => void;
   onLoadScript?: (code: string, name: string) => void;
 }
 
-type AdminTab = 'users' | 'features' | 'scripts' | 'apis' | 'wallets' | 'tokengate' | 'admins' | 'backup';
+type AdminTab = 'users' | 'features' | 'catalog' | 'seo' | 'ssh' | 'debug' | 'scripts' | 'apis' | 'wallets' | 'tokengate' | 'admins' | 'backup';
 
 const FEATURE_TIMED_PRESETS: { id: string; label: string; minutes: number }[] = [
   { id: '60', label: '۱ ساعت', minutes: 60 },
@@ -178,6 +194,8 @@ export function AdminPanelModal({
   isOpen,
   onClose,
   onAccessUpdated,
+  onSiteSettingsUpdated,
+  onCatalogUpdated,
   onLoadScript,
 }: AdminPanelModalProps) {
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
@@ -214,6 +232,10 @@ export function AdminPanelModal({
   const [serverBackups, setServerBackups] = useState<BackupArchiveMeta[]>([]);
   const [backupSettings, setBackupSettings] = useState<BackupScheduleConfig>({ frequency: 'disabled', lastBackupAtMs: null, autoDriveSync: false });
   const [backupBusy, setBackupBusy] = useState(false);
+  const [tgBackupBotToken, setTgBackupBotToken] = useState('');
+  const [tgBackupChatId, setTgBackupChatId] = useState('');
+  const [tgAutoSync, setTgAutoSync] = useState(false);
+  const [tgBackupBusy, setTgBackupBusy] = useState(false);
   const [driveAccessToken, setDriveAccessToken] = useState<string | null>(null);
   const [driveBackups, setDriveBackups] = useState<DriveFileItem[]>([]);
   const [isDriveLoading, setIsDriveLoading] = useState(false);
@@ -230,6 +252,8 @@ export function AdminPanelModal({
       const res = await apiAdminGetBackups();
       setServerBackups(res.backups);
       setBackupSettings(res.settings);
+      setTgBackupChatId(res.settings?.telegramChatId || '');
+      setTgAutoSync(Boolean(res.settings?.autoTelegramSync));
     } catch (err: any) {
       setError(err instanceof Error ? err.message : 'خطا در بارگذاری اطلاعات پشتیبان');
     }
@@ -241,18 +265,98 @@ export function AdminPanelModal({
     }
   }, [activeTab, loadBackupsData]);
 
-  const handleUpdateBackupFrequency = async (freq: string) => {
+  const formatByteSize = (bytes: number | string | undefined): string => {
+    const n = typeof bytes === 'string' ? Number(bytes) : bytes;
+    if (!n || !Number.isFinite(n)) return '—';
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(n / 1024).toFixed(1)} KB`;
+  };
+
+  const handleUpdateBackupSettings = async (freq: string, mode?: 'data' | 'full') => {
     setBackupBusy(true);
     setError(null);
     try {
-      const res = await apiAdminUpdateBackupSettings(freq);
+      const res = await apiAdminUpdateBackupSettings(freq, backupSettings.autoDriveSync, mode ?? backupSettings.backupMode ?? 'data');
       setServerBackups(res.backups);
       setBackupSettings(res.settings);
-      setNotice('بازه زمانی پشتیبان‌گیری خودکار به‌روز شد.');
+      setNotice('تنظیمات پشتیبان‌گیری خودکار با موفقیت به‌روز شد.');
     } catch (err: any) {
       setError(err instanceof Error ? err.message : 'خطا در تنظیم زمان‌بندی بکاپ');
     } finally {
       setBackupBusy(false);
+    }
+  };
+
+  const handleSaveTelegramBackupSettings = async (clearToken = false) => {
+    setTgBackupBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiAdminUpdateBackupSettings(
+        backupSettings.frequency,
+        backupSettings.autoDriveSync,
+        backupSettings.backupMode ?? 'data',
+        {
+          autoTelegramSync: tgAutoSync,
+          telegramChatId: tgBackupChatId.trim(),
+          ...(clearToken
+            ? { clearTelegramBotToken: true }
+            : tgBackupBotToken.trim()
+              ? { telegramBotToken: tgBackupBotToken.trim() }
+              : {}),
+        }
+      );
+      setServerBackups(res.backups);
+      setBackupSettings(res.settings);
+      setTgBackupChatId(res.settings?.telegramChatId || '');
+      setTgAutoSync(Boolean(res.settings?.autoTelegramSync));
+      setTgBackupBotToken('');
+      setNotice(
+        clearToken
+          ? 'توکن ربات بکاپ تلگرام با موفقیت حذف شد.'
+          : 'تنظیمات ربات بکاپ تلگرام با موفقیت روی سرور ذخیره شد.'
+      );
+    } catch (err: any) {
+      setError(err instanceof Error ? err.message : 'خطا در ذخیره تنظیمات ربات بکاپ تلگرام');
+    } finally {
+      setTgBackupBusy(false);
+    }
+  };
+
+  const handleTestTelegramBackup = async () => {
+    setTgBackupBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiAdminTestTelegramBackup({
+        botToken: tgBackupBotToken.trim() || undefined,
+        chatId: tgBackupChatId.trim() || undefined,
+      });
+      setNotice(res.message);
+    } catch (err: any) {
+      setError(err instanceof Error ? err.message : 'تست اتصال ربات بکاپ تلگرام ناموفق بود.');
+    } finally {
+      setTgBackupBusy(false);
+    }
+  };
+
+  const handleSendBackupToTelegram = async (payload: { backupId?: string; mode?: 'data' | 'full' }) => {
+    setTgBackupBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiAdminSendBackupToTelegram(payload);
+      setServerBackups(res.backups);
+      setBackupSettings(res.settings);
+      const sizeStr = res.sizeBytes ? ` (${formatByteSize(res.sizeBytes)})` : '';
+      setNotice(
+        `فایل بکاپ «${res.filename || ''}»${sizeStr} با موفقیت به ربات تلگرام ارسال شد.`
+      );
+    } catch (err: any) {
+      setError(err instanceof Error ? err.message : 'خطا در ارسال فایل بکاپ به ربات تلگرام.');
+      void loadBackupsData();
+    } finally {
+      setTgBackupBusy(false);
     }
   };
 
@@ -263,7 +367,7 @@ export function AdminPanelModal({
       const res = await apiAdminCreateBackup();
       setServerBackups(res.backups);
       setBackupSettings(res.settings);
-      setNotice('بکاپ جدید سرور با موفقیت ایجاد شد.');
+      setNotice('بکاپ جدید دیتای سرور (JSON) با موفقیت ایجاد شد.');
     } catch (err: any) {
       setError(err instanceof Error ? err.message : 'خطا در ایجاد بکاپ سرور');
     } finally {
@@ -271,19 +375,66 @@ export function AdminPanelModal({
     }
   };
 
-  const handleRestoreServerBackupId = (backupId: string, label: string) => {
+  const handleTriggerFullSiteBackupNow = async () => {
+    setBackupBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiAdminCreateFullBackup();
+      setServerBackups(res.backups);
+      setBackupSettings(res.settings);
+      const countText = res.backup?.fileCount ? ` (${res.backup.fileCount} فایل)` : '';
+      setNotice(`بکاپ کامل کل سایت شامل تمام فایل‌ها و دیتای سرور${countText} با موفقیت ایجاد شد.`);
+    } catch (err: any) {
+      setError(err instanceof Error ? err.message : 'خطا در ایجاد بکاپ کامل کل سایت');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleDownloadServerBackup = async (b: BackupArchiveMeta) => {
+    setBackupBusy(true);
+    setError(null);
+    try {
+      const { blob, filename } = await apiAdminDownloadBackupBlob(b.id, b.filename);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setNotice(`دانلود فایل «${filename}» آغاز شد.`);
+    } catch (err: any) {
+      setError(err instanceof Error ? err.message : 'خطا در دانلود فایل بکاپ از سرور');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreServerBackupId = (b: BackupArchiveMeta) => {
+    const isFull = b.type === 'full';
     setConfirmModal({
-      title: 'بازنشانی نسخه پشتیبان سرور',
-      message: `آیا از بازنشانی نسخه «${label}» روی سایت اطمینان دارید؟ اطلاعات فعلی جایگزین خواهد شد.`,
-      confirmText: 'بازنشانی سایت',
+      title: isFull ? 'بازنشانی بکاپ کامل کل سایت (فایل‌ها + دیتا)' : 'بازنشانی نسخه پشتیبان دیتای سرور',
+      message: isFull
+        ? `آیا از بازنشانی بکاپ کامل «${b.label}» اطمینان دارید؟ تمام فایل‌های سایت و دیتای سرور با این نسخه جایگزین خواهند شد.`
+        : `آیا از بازنشانی نسخه «${b.label}» روی سایت اطمینان دارید؟ اطلاعات فعلی جایگزین خواهد شد.`,
+      confirmText: isFull ? 'بازنشانی کامل کل سایت' : 'بازنشانی سایت',
       onConfirm: async () => {
         setConfirmModal(null);
         setBackupBusy(true);
         setError(null);
         try {
-          await apiAdminRestoreBackup(backupId);
-          setNotice('سایت با موفقیت از روی نسخه پشتیبان بازنشانی شد.');
-          setTimeout(() => window.location.reload(), 1200);
+          if (isFull) {
+            const res = await apiAdminRestoreFullBackupById(b.id);
+            setNotice(res.message);
+          } else {
+            await apiAdminRestoreBackup(b.id);
+            setNotice('سایت با موفقیت از روی نسخه پشتیبان بازنشانی شد.');
+          }
+          onAccessUpdated();
+          setTimeout(() => window.location.reload(), 1300);
         } catch (err: any) {
           setError(err instanceof Error ? err.message : 'خطا در بازنشانی بکاپ');
         } finally {
@@ -317,19 +468,37 @@ export function AdminPanelModal({
   };
 
   const handleUploadAndRestoreFile = async (file: File) => {
-    setBackupBusy(true);
-    setError(null);
-    try {
-      const text = await file.text();
-      const json = JSON.parse(text);
-      await apiAdminRestoreBackup(undefined, json);
-      setNotice('بکاپ فایل انتخابی با موفقیت روی سایت بارگذاری و بازنشانی شد.');
-      setTimeout(() => window.location.reload(), 1200);
-    } catch (err: any) {
-      setError(err instanceof Error ? err.message : 'فرمت فایل بکاپ نامعتبر است یا خطا رخ داد.');
-    } finally {
-      setBackupBusy(false);
-    }
+    const lowerName = file.name.toLowerCase();
+    const isFullArchive = lowerName.endsWith('.tar.gz') || lowerName.endsWith('.tgz') || lowerName.endsWith('.gz');
+    setConfirmModal({
+      title: isFullArchive ? 'بازنشانی فایل بکاپ کامل (.tar.gz)' : 'بازنشانی فایل بکاپ دیتا (.json)',
+      message: isFullArchive
+        ? `آیا از بارگذاری و بازنشانی فایل بکاپ کامل «${file.name}» اطمینان دارید؟ فایل‌ها و دیتای فعلی سایت جایگزین می‌شوند.`
+        : `آیا از بارگذاری و بازنشانی فایل بکاپ دیتای «${file.name}» روی سایت اطمینان دارید؟`,
+      confirmText: 'بارگذاری و بازنشانی',
+      onConfirm: async () => {
+        setConfirmModal(null);
+        setBackupBusy(true);
+        setError(null);
+        try {
+          if (isFullArchive) {
+            const res = await apiAdminRestoreFullBackupUpload(file);
+            setNotice(res.message);
+          } else {
+            const text = await file.text();
+            const json = JSON.parse(text);
+            await apiAdminRestoreBackup(undefined, json);
+            setNotice('بکاپ فایل انتخابی با موفقیت روی سایت بارگذاری و بازنشانی شد.');
+          }
+          onAccessUpdated();
+          setTimeout(() => window.location.reload(), 1300);
+        } catch (err: any) {
+          setError(err instanceof Error ? err.message : 'فرمت فایل بکاپ نامعتبر است یا خطا رخ داد.');
+        } finally {
+          setBackupBusy(false);
+        }
+      },
+    });
   };
 
   const handleConnectDrive = async () => {
@@ -374,10 +543,13 @@ export function AdminPanelModal({
     setIsDriveLoading(true);
     setError(null);
     try {
-      const created = await apiAdminCreateBackup('Cloud Drive Upload Snapshot');
+      const created = await apiAdminCreateBackup('Cloud Drive Data Snapshot');
+      setServerBackups(created.backups);
+      setBackupSettings(created.settings);
       const payload = created.backup.payload;
-      await uploadBackupToDrive(driveAccessToken, payload, created.backup.label);
-      setNotice('نسخه پشتیبان فعلی سایت با موفقیت به گوگل درایو ارسال شد.');
+      const label = created.backup.label || payload?.label || 'Cloud Drive Data Snapshot';
+      await uploadBackupToDrive(driveAccessToken, payload, label);
+      setNotice('نسخه پشتیبان دیتای فعلی سایت (JSON) با موفقیت به گوگل درایو ارسال شد.');
       await handleRefreshDriveFiles();
     } catch (err: any) {
       setError(err instanceof Error ? err.message : 'خطا در ارسال بکاپ به گوگل درایو');
@@ -386,21 +558,50 @@ export function AdminPanelModal({
     }
   };
 
-  const handleRestoreFromDriveFile = (fileId: string, fileName: string) => {
+  const handleUploadFullSiteToDrive = async () => {
     if (!driveAccessToken) return;
+    setIsDriveLoading(true);
+    setError(null);
+    try {
+      const created = await apiAdminCreateFullBackup('Cloud Drive Full Site Snapshot');
+      setServerBackups(created.backups);
+      setBackupSettings(created.settings);
+      const { blob } = await apiAdminDownloadBackupBlob(created.backup.id, created.backup.filename);
+      await uploadFullArchiveToDrive(driveAccessToken, blob, created.backup.label);
+      setNotice('بکاپ کامل کل سایت (فایل‌ها + کل دیتا .tar.gz) با موفقیت به گوگل درایو ارسال شد.');
+      await handleRefreshDriveFiles();
+    } catch (err: any) {
+      setError(err instanceof Error ? err.message : 'خطا در ارسال بکاپ کامل کل سایت به گوگل درایو');
+    } finally {
+      setIsDriveLoading(false);
+    }
+  };
+
+  const handleRestoreFromDriveFile = (df: DriveFileItem) => {
+    if (!driveAccessToken) return;
+    const isFull = Boolean(df.isFullSite);
     setConfirmModal({
-      title: 'بازنشانی از گوگل درایو',
-      message: `آیا از به‌روزرسانی و بازنشانی سایت با فایل ابری «${fileName}» از گوگل درایو اطمینان دارید؟`,
-      confirmText: 'آپدیت و بازنشانی',
+      title: isFull ? 'بازنشانی بکاپ کامل کل سایت از گوگل درایو' : 'بازنشانی دیتای سایت از گوگل درایو',
+      message: isFull
+        ? `آیا از دانلود و بازنشانی کامل کل سایت (فایل‌ها + کل دیتا) با فایل «${df.name}» از گوگل درایو اطمینان دارید؟`
+        : `آیا از به‌روزرسانی و بازنشانی دیتای سایت با فایل ابری «${df.name}» از گوگل درایو اطمینان دارید؟`,
+      confirmText: isFull ? 'آپدیت و بازنشانی کامل' : 'آپدیت و بازنشانی',
       onConfirm: async () => {
         setConfirmModal(null);
         setIsDriveLoading(true);
         setError(null);
         try {
-          const payload = await downloadBackupFromDrive(driveAccessToken, fileId);
-          await apiAdminRestoreBackup(undefined, payload);
-          setNotice('سایت با موفقیت از روی نسخه گوگل درایو به‌روزرسانی و بازنشانی شد.');
-          setTimeout(() => window.location.reload(), 1200);
+          if (isFull) {
+            const blob = await downloadDriveBackupBlob(driveAccessToken, df.id);
+            const res = await apiAdminRestoreFullBackupUpload(blob);
+            setNotice(res.message);
+          } else {
+            const payload = await downloadBackupFromDrive(driveAccessToken, df.id);
+            await apiAdminRestoreBackup(undefined, payload);
+            setNotice('سایت با موفقیت از روی نسخه گوگل درایو به‌روزرسانی و بازنشانی شد.');
+          }
+          onAccessUpdated();
+          setTimeout(() => window.location.reload(), 1300);
         } catch (err: any) {
           setError(err instanceof Error ? err.message : 'خطا در دانلود یا بازنشانی از گوگل درایو');
         } finally {
@@ -1142,15 +1343,27 @@ export function AdminPanelModal({
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('scripts')}
+            onClick={() => setActiveTab('catalog')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-              activeTab === 'scripts'
+              activeTab === 'catalog'
                 ? 'bg-cyan-600 text-white'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#172033]'
             }`}
           >
+            <Layers className="w-3.5 h-3.5" />
+            اسکریپت‌ها و کتابخانه‌ها (v2–v6)
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('scripts')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'scripts'
+                ? 'bg-teal-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#172033]'
+            }`}
+          >
             <FileCode2 className="w-3.5 h-3.5" />
-            اسکریپت‌های ذخیره‌شده ({scriptsList.length})
+            اسکریپت‌های کاربران ({scriptsList.length})
           </button>
           <button
             type="button"
@@ -1202,6 +1415,30 @@ export function AdminPanelModal({
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('seo')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'seo'
+                ? 'bg-sky-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#172033]'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            نام سایت و سئو گوگل
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('ssh')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'ssh'
+                ? 'bg-violet-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#172033]'
+            }`}
+          >
+            <Rocket className="w-3.5 h-3.5" />
+            نصب روی سرور (SSH)
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('backup')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
               activeTab === 'backup'
@@ -1211,6 +1448,18 @@ export function AdminPanelModal({
           >
             <Cloud className="w-3.5 h-3.5" />
             پشتیبان‌گیری ابری و آپدیت ({serverBackups.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('debug')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'debug'
+                ? 'bg-rose-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#172033]'
+            }`}
+          >
+            <Bug className="w-3.5 h-3.5" />
+            کنسول دیباگ زنده
           </button>
         </div>
 
@@ -2232,7 +2481,7 @@ export function AdminPanelModal({
                 </div>
               </div>
             </div>
-          ) : (
+          ) : activeTab === 'admins' ? (
             <div className="space-y-5">
               {/* Immutable Owner Admin Card */}
               <div className="p-4 rounded-xl border border-purple-500/30 bg-purple-500/8 flex flex-wrap items-center justify-between gap-3">
@@ -2424,7 +2673,7 @@ export function AdminPanelModal({
                 </div>
               </div>
             </div>
-          )}
+          ) : null}
 
           {/* TAB: SITE FEATURES VIP/FREE + CHAT MENU TOGGLE */}
           {activeTab === 'features' && data?.sitePolicy && (
@@ -2735,24 +2984,52 @@ export function AdminPanelModal({
           )}
           {activeTab === 'backup' && (
             <div className="space-y-6">
-              {/* Scheduled Backups & Frequency */}
-              <div className="p-4 rounded-xl border border-indigo-500/30 bg-indigo-500/5 space-y-4">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div className="space-y-0.5">
+              {/* Full Site Backup Banner + Scheduled Backups */}
+              <div className="p-4 rounded-xl border border-indigo-500/35 bg-indigo-500/6 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div className="space-y-1">
                     <h3 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                      <Cloud className="w-4 h-4 text-indigo-500" />
-                      سیستم پشتیبان‌گیری خودکار و دستی
+                      <Archive className="w-4 h-4 text-indigo-500" />
+                      پشتیبان‌گیری کامل کل سایت (فایل‌ها + دیتا) و بکاپ خودکار
                     </h3>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      تنظیم بازه زمانی برای گرفتن بکاپ اتوماتیک از کل دیتابیس، چت روم و اسکریپت‌ها روی سرور لینوکسی
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      می‌توانید از <strong>کل سایت شامل تمام فایل‌های سورس‌کد، تنظیمات، سئو، کاربران، اسکریپت‌ها، پروفایل‌های استراتژی و چارت، چت‌روم و هشدارها (.tar.gz)</strong> یا فقط از <strong>دیتابیس، پروفایل‌ها و تنظیمات (.json)</strong> نسخه پشتیبان بگیرید.
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleTriggerFullSiteBackupNow()}
+                      disabled={backupBusy}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-60 cursor-pointer"
+                    >
+                      {backupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+                      <span>بکاپ کامل کل سایت (فایل‌ها + دیتا)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleTriggerBackupNow()}
+                      disabled={backupBusy}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+                    >
+                      {backupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Database className="w-3.5 h-3.5" />}
+                      <span>بکاپ فوری دیتا (JSON)</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Scheduled Backup Controls */}
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-indigo-500/20">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1">
+                      <Calendar className="w-3.5 h-3.5 text-indigo-500" />
+                      زمان‌بندی خودکار:
+                    </span>
                     <select
                       value={backupSettings.frequency}
-                      onChange={(e) => void handleUpdateBackupFrequency(e.target.value)}
+                      onChange={(e) => void handleUpdateBackupSettings(e.target.value)}
                       disabled={backupBusy}
-                      className="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D121D]"
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D121D]"
                     >
                       <option value="disabled">غیرفعال (دستی)</option>
                       <option value="1h">هر ۱ ساعت</option>
@@ -2760,37 +3037,192 @@ export function AdminPanelModal({
                       <option value="24h">هر ۲۴ ساعت (روزانه)</option>
                       <option value="7d">هر ۷ روز (هفتگی)</option>
                     </select>
+                    <select
+                      value={backupSettings.backupMode || 'data'}
+                      onChange={(e) =>
+                        void handleUpdateBackupSettings(
+                          backupSettings.frequency,
+                          e.target.value === 'full' ? 'full' : 'data'
+                        )
+                      }
+                      disabled={backupBusy}
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D121D]"
+                    >
+                      <option value="data">نوع بکاپ خودکار: فقط دیتا (JSON)</option>
+                      <option value="full">نوع بکاپ خودکار: کل سایت (فایل + دیتا .tar.gz)</option>
+                    </select>
+                  </div>
+                  {backupSettings.lastBackupAtMs && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      آخرین بکاپ: <strong className="font-mono-num text-slate-700 dark:text-slate-200">{formatDateTime(backupSettings.lastBackupAtMs)}</strong>
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Telegram Backup Bot Section */}
+              <div className="p-4 rounded-xl border border-sky-500/35 bg-sky-500/5 space-y-3.5">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+                  <div className="space-y-0.5">
+                    <h4 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Send className="w-4 h-4 text-sky-500" />
+                      ارسال بکاپ به ربات تلگرام (Telegram Backup Bot)
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                          backupSettings.telegramBotTokenConfigured && backupSettings.telegramChatId
+                            ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-500/10 border-slate-400/30 text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        {backupSettings.telegramBotTokenConfigured && backupSettings.telegramChatId
+                          ? 'آماده ارسال'
+                          : 'تنظیم نشده'}
+                      </span>
+                    </h4>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      مستقیماً از سمت سرور (بدون نیاز به گوگل درایو یا احراز هویت دامنه) فایل‌های بکاپ دیتا (JSON) یا کل سایت (.tar.gz تا سقف ۵۰ مگابایت) را به‌صورت دستی یا خودکار به ربات/کانال تلگرام ارسال می‌کند.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                        توکن ربات تلگرام (Bot Token از @BotFather)
+                      </label>
+                      {backupSettings.telegramBotTokenConfigured && (
+                        <button
+                          type="button"
+                          disabled={tgBackupBusy}
+                          onClick={() => void handleSaveTelegramBackupSettings(true)}
+                          className="text-[10px] font-semibold text-rose-500 hover:text-rose-400 cursor-pointer disabled:opacity-50"
+                        >
+                          حذف توکن ذخیره‌شده
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      dir="ltr"
+                      autoComplete="new-password"
+                      value={tgBackupBotToken}
+                      onChange={(e) => setTgBackupBotToken(e.target.value)}
+                      placeholder={
+                        backupSettings.telegramBotTokenConfigured
+                          ? `ذخیره شده: ${backupSettings.telegramBotTokenMasked || '••••••••'} (برای تغییر وارد کنید)`
+                          : '123456789:AAEhBOweik6ad6Ps...'
+                      }
+                      className="w-full px-3 py-2 rounded-lg text-xs font-mono-num border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D121D] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 block">
+                      شناسه چت / گروه / کانال مقصد (Chat ID)
+                    </label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={tgBackupChatId}
+                      onChange={(e) => setTgBackupChatId(e.target.value)}
+                      placeholder="مثلاً 123456789 یا -1001234567890 یا @my_backup_channel"
+                      className="w-full px-3 py-2 rounded-lg text-xs font-mono-num border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D121D] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={tgAutoSync}
+                      onChange={(e) => setTgAutoSync(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                    />
+                    <span>ارسال خودکار بکاپ‌های زمان‌بندی‌شده به ربات تلگرام</span>
+                  </label>
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => void handleTriggerBackupNow()}
-                      disabled={backupBusy}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+                      disabled={tgBackupBusy || backupBusy}
+                      onClick={() => void handleSaveTelegramBackupSettings(false)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
                     >
-                      {backupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                      <span>ایجاد بکاپ فوری</span>
+                      {tgBackupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                      <span>ذخیره تنظیمات تلگرام</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={tgBackupBusy || backupBusy}
+                      onClick={() => void handleTestTelegramBackup()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/40 bg-white dark:bg-[#0D121D] hover:bg-sky-500/10 text-sky-700 dark:text-sky-300 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>تست اتصال ربات</span>
                     </button>
                   </div>
                 </div>
-                {backupSettings.lastBackupAtMs && (
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    آخرین بکاپ خودکار / دستی سرور: <strong className="font-mono-num text-slate-700 dark:text-slate-200">{formatDateTime(backupSettings.lastBackupAtMs)}</strong>
-                  </p>
-                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-sky-500/20">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={
+                        tgBackupBusy ||
+                        backupBusy ||
+                        !backupSettings.telegramBotTokenConfigured ||
+                        !backupSettings.telegramChatId
+                      }
+                      onClick={() => void handleSendBackupToTelegram({ mode: 'data' })}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      {tgBackupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                      <span>ایجاد و ارسال بکاپ دیتا (JSON) به تلگرام</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        tgBackupBusy ||
+                        backupBusy ||
+                        !backupSettings.telegramBotTokenConfigured ||
+                        !backupSettings.telegramChatId
+                      }
+                      onClick={() => void handleSendBackupToTelegram({ mode: 'full' })}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      {tgBackupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+                      <span>ایجاد و ارسال بکاپ کامل (.tar.gz) به تلگرام</span>
+                    </button>
+                  </div>
+                  <div className="text-[11px] space-y-0.5">
+                    {backupSettings.telegramLastSentAtMs && (
+                      <p className="text-emerald-600 dark:text-emerald-400">
+                        آخرین ارسال موفق: <strong className="font-mono-num">{formatDateTime(backupSettings.telegramLastSentAtMs)}</strong>
+                      </p>
+                    )}
+                    {backupSettings.telegramLastError && (
+                      <p className="text-rose-600 dark:text-rose-400">
+                        آخرین خطا: {backupSettings.telegramLastError}
+                      </p>
+                    )}
+                  </div>
+                </div>
               </div>
 
               {/* Server Backup Files List & Restore / Download */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h4 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                    <Database className="w-4 h-4 text-blue-500" />
+                    <HardDrive className="w-4 h-4 text-blue-500" />
                     فایل‌های پشتیبان ذخیره‌شده روی سرور ({serverBackups.length})
                   </h4>
                   <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D121D] hover:bg-slate-50 dark:hover:bg-[#131A29] text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer transition-colors">
                     <Upload className="w-3.5 h-3.5 text-blue-500" />
-                    <span>آپلود و بازنشانی فایل بکاپ (.json)</span>
+                    <span>آپلود و بازنشانی فایل بکاپ (.tar.gz یا .json)</span>
                     <input
                       type="file"
-                      accept=".json"
+                      accept=".json,.gz,.tgz,application/gzip,application/json"
                       className="hidden"
                       onChange={(e) => {
                         const file = e.target.files?.[0];
@@ -2803,69 +3235,117 @@ export function AdminPanelModal({
 
                 {serverBackups.length === 0 ? (
                   <div className="p-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-[#1E2636] rounded-xl">
-                    هنوز هیچ فایل بکاپ محلی روی سرور ایجاد نشده است. روی دکمه «ایجاد بکاپ فوری» کلیک کنید.
+                    هنوز هیچ فایل بکاپی روی سرور ایجاد نشده است. روی دکمه «بکاپ کامل کل سایت (فایل‌ها + دیتا)» یا «بکاپ فوری دیتا» کلیک کنید.
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {serverBackups.map((b) => (
-                      <div key={b.id} className="p-3 rounded-xl border border-slate-200 dark:border-[#1E2636] bg-slate-50/70 dark:bg-[#121826] flex items-center justify-between gap-3">
-                        <div className="space-y-0.5 min-w-0">
-                          <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{b.label}</p>
-                          <div className="flex items-center gap-3 text-[11px] text-slate-500">
-                            <span className="font-mono-num">{formatDateTime(b.timestamp)}</span>
-                            <span>•</span>
-                            <span className="font-mono-num">{(b.sizeBytes / 1024).toFixed(1)} KB</span>
-                            <span className="font-mono-num text-slate-400" dir="ltr">{b.filename}</span>
+                    {serverBackups.map((b) => {
+                      const isFull = b.type === 'full';
+                      return (
+                        <div
+                          key={b.id}
+                          className="p-3 rounded-xl border border-slate-200 dark:border-[#1E2636] bg-slate-50/70 dark:bg-[#121826] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                  isFull
+                                    ? 'bg-violet-500/15 border-violet-500/35 text-violet-700 dark:text-violet-300'
+                                    : 'bg-blue-500/12 border-blue-500/30 text-blue-700 dark:text-blue-300'
+                                }`}
+                              >
+                                {isFull ? <Archive className="w-3 h-3" /> : <Database className="w-3 h-3" />}
+                                {isFull ? 'کل سایت (فایل‌ها + دیتا)' : 'دیتا (JSON)'}
+                              </span>
+                              <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{b.label}</p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-slate-500">
+                              <span className="font-mono-num">{formatDateTime(b.timestamp)}</span>
+                              <span>•</span>
+                              <span className="font-mono-num font-semibold text-slate-700 dark:text-slate-300">
+                                {formatByteSize(b.sizeBytes)}
+                              </span>
+                              {typeof b.fileCount === 'number' && b.fileCount > 0 && (
+                                <>
+                                  <span>•</span>
+                                  <span>{b.fileCount} فایل</span>
+                                </>
+                              )}
+                              <span className="font-mono-num text-slate-400 truncate max-w-[260px]" dir="ltr">
+                                {b.filename}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={
+                                backupBusy ||
+                                tgBackupBusy ||
+                                !backupSettings.telegramBotTokenConfigured ||
+                                !backupSettings.telegramChatId
+                              }
+                              onClick={() => void handleSendBackupToTelegram({ backupId: b.id })}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-medium transition-colors disabled:opacity-45 cursor-pointer"
+                              title={
+                                backupSettings.telegramBotTokenConfigured && backupSettings.telegramChatId
+                                  ? 'ارسال این فایل بکاپ به ربات تلگرام'
+                                  : 'ابتدا توکن و Chat ID ربات تلگرام را ذخیره کنید'
+                              }
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span>تلگرام</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={backupBusy}
+                              onClick={() => void handleDownloadServerBackup(b)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D121D] hover:bg-slate-100 dark:hover:bg-[#172033] text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors disabled:opacity-60 cursor-pointer"
+                              title="دانلود فایل بکاپ"
+                            >
+                              <Download className="w-3.5 h-3.5 text-blue-500" />
+                              <span>دانلود</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={backupBusy}
+                              onClick={() => void handleRestoreServerBackupId(b)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>بازنشانی</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={backupBusy}
+                              onClick={() => void handleDeleteServerBackup(b.id, b.label)}
+                              className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer disabled:opacity-60"
+                              title="حذف فایل بکاپ سرور"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
                           </div>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <a
-                            href={`/api/admin/backups/${encodeURIComponent(b.id)}/download`}
-                            download
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D121D] hover:bg-slate-100 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors"
-                            title="دانلود فایل بکاپ"
-                          >
-                            <Download className="w-3.5 h-3.5 text-blue-500" />
-                            <span>دانلود</span>
-                          </a>
-                          <button
-                            type="button"
-                            disabled={backupBusy}
-                            onClick={() => void handleRestoreServerBackupId(b.id, b.label)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            <span>بازنشانی</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={backupBusy}
-                            onClick={() => void handleDeleteServerBackup(b.id, b.label)}
-                            className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10 transition-colors"
-                            title="حذف فایل بکاپ سرور"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
 
               {/* Google Drive & Cloud Updates */}
               <div className="p-4 rounded-xl border border-blue-500/35 bg-blue-500/5 space-y-4">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                   <div className="space-y-0.5">
                     <h4 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                       <Cloud className="w-4 h-4 text-blue-500" />
-                      همگام‌سازی و آپدیت از طریق گوگل درایو (Google Drive)
+                      همگام‌سازی و آپدیت ابری با گوگل درایو (Google Drive)
                     </h4>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      پشتیبان‌گیری ابری و قابلیت به‌روزرسانی آنلاین سایت اصلی از روی فایل‌های آپلود شده در گوگل درایو
+                      ارسال بکاپ کامل کل سایت (فایل‌ها + دیتا) یا بکاپ دیتا به گوگل درایو و بازنشانی مستقیم سایت از روی فایل‌های ابری
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     {!driveAccessToken ? (
                       <button
                         type="button"
@@ -2877,15 +3357,26 @@ export function AdminPanelModal({
                         <span>اتصال به گوگل درایو</span>
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleUploadCurrentToDrive()}
-                        disabled={isDriveLoading}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
-                      >
-                        {isDriveLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-                        <span>ارسال نسخه فعلی به درایو</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleUploadFullSiteToDrive()}
+                          disabled={isDriveLoading || backupBusy}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold transition-colors disabled:opacity-60 cursor-pointer"
+                        >
+                          {isDriveLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Archive className="w-4 h-4" />}
+                          <span>ارسال بکاپ کامل کل سایت به درایو</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleUploadCurrentToDrive()}
+                          disabled={isDriveLoading || backupBusy}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+                        >
+                          {isDriveLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                          <span>ارسال بکاپ دیتا (JSON) به درایو</span>
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -2900,7 +3391,7 @@ export function AdminPanelModal({
                         type="button"
                         onClick={() => void handleRefreshDriveFiles()}
                         disabled={isDriveLoading}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-500/10 text-blue-600 dark:text-blue-400 text-xs font-medium hover:bg-blue-500/20"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-500/10 text-blue-600 dark:text-blue-400 text-xs font-medium hover:bg-blue-500/20 cursor-pointer"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${isDriveLoading ? 'animate-spin' : ''}`} />
                         <span>بروزرسانی لیست</span>
@@ -2909,34 +3400,52 @@ export function AdminPanelModal({
 
                     {driveBackups.length === 0 ? (
                       <p className="text-xs text-slate-500 py-3 text-center">
-                        هیچ فایل بکاپ ابری (با پیشوند ETHLab_Backup) در گوگل درایو یافت نشد. روی «ارسال نسخه فعلی به درایو» کلیک کنید.
+                        هیچ فایل بکاپ ابری (با پیشوند ETHLab_Backup یا ETHLab_FullBackup) در گوگل درایو یافت نشد.
                       </p>
                     ) : (
                       <div className="space-y-2">
                         {driveBackups.map((df) => (
-                          <div key={df.id} className="p-3 rounded-xl border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#131A29] flex items-center justify-between gap-3">
-                            <div className="space-y-0.5 min-w-0">
-                              <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{df.name}</p>
-                              <p className="text-[11px] text-slate-500 font-mono-num">
-                                تاریخ: {formatDateTime(new Date(df.createdTime).getTime())}
-                              </p>
+                          <div key={df.id} className="p-3 rounded-xl border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#131A29] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                    df.isFullSite
+                                      ? 'bg-violet-500/15 border-violet-500/35 text-violet-700 dark:text-violet-300'
+                                      : 'bg-blue-500/12 border-blue-500/30 text-blue-700 dark:text-blue-300'
+                                  }`}
+                                >
+                                  {df.isFullSite ? <Archive className="w-3 h-3" /> : <Database className="w-3 h-3" />}
+                                  {df.isFullSite ? 'کل سایت (فایل‌ها + دیتا)' : 'دیتا (JSON)'}
+                                </span>
+                                <p dir="ltr" className="text-xs font-bold text-slate-900 dark:text-white truncate">{df.name}</p>
+                              </div>
+                              <div className="flex items-center gap-2.5 text-[11px] text-slate-500 font-mono-num">
+                                <span>تاریخ: {formatDateTime(new Date(df.createdTime).getTime())}</span>
+                                {df.size && (
+                                  <>
+                                    <span>•</span>
+                                    <span>{formatByteSize(df.size)}</span>
+                                  </>
+                                )}
+                              </div>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
                               <button
                                 type="button"
                                 disabled={backupBusy || isDriveLoading}
-                                onClick={() => void handleRestoreFromDriveFile(df.id, df.name)}
+                                onClick={() => void handleRestoreFromDriveFile(df)}
                                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
                                 title="دانلود و آپدیت سایت از این نسخه درایو"
                               >
                                 <Cloud className="w-3.5 h-3.5" />
-                                <span>آپدیت و بازنشانی سایت</span>
+                                <span>{df.isFullSite ? 'آپدیت کامل کل سایت' : 'آپدیت و بازنشانی سایت'}</span>
                               </button>
                               <button
                                 type="button"
                                 disabled={isDriveLoading}
                                 onClick={() => void handleDeleteDriveFile(df.id)}
-                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10 transition-colors"
+                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer disabled:opacity-60"
                                 title="حذف از گوگل درایو"
                               >
                                 <Trash2 className="w-4 h-4" />
@@ -2950,6 +3459,37 @@ export function AdminPanelModal({
                 )}
               </div>
             </div>
+          )}
+
+          {/* TAB: SITE NAME & GOOGLE SEO META */}
+          {activeTab === 'seo' && (
+            <AdminSiteSeoTab
+              onSettingsSaved={(saved) => {
+                onSiteSettingsUpdated?.(saved);
+              }}
+              onError={setError}
+              onNotice={setNotice}
+            />
+          )}
+
+          {/* TAB: LINUX SSH AUTO-DEPLOY */}
+          {activeTab === 'ssh' && (
+            <AdminSshDeployTab onError={setError} onNotice={setNotice} />
+          )}
+
+          {/* TAB: LIVE DEBUG CONSOLE */}
+          {activeTab === 'debug' && (
+            <AdminDebugConsoleTab onError={setError} onNotice={setNotice} />
+          )}
+
+          {/* TAB: PINE SCRIPT CATALOG & LIBRARIES STUDIO */}
+          {activeTab === 'catalog' && (
+            <AdminPineCatalogTab
+              onError={setError}
+              onNotice={setNotice}
+              onLoadScript={onLoadScript}
+              onCatalogUpdated={onCatalogUpdated}
+            />
           )}
         </div>
 

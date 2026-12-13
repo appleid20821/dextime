@@ -44,6 +44,7 @@ interface UserDataBundle {
   scripts: ServerPineScript[];
   workspace: Record<string, unknown> | null;
   drawings: Record<string, unknown[]>;
+  profiles?: unknown[];
 }
 
 export interface PublicAccountUser {
@@ -344,6 +345,7 @@ export function deleteServerScriptByAdmin(cacheDir: string, ownerId: string, scr
       scripts: nextScripts,
       workspace: parsed.workspace && typeof parsed.workspace === 'object' ? parsed.workspace : null,
       drawings: parsed.drawings && typeof parsed.drawings === 'object' ? parsed.drawings : {},
+      profiles: Array.isArray(parsed.profiles) ? parsed.profiles : [],
     };
     writeJsonAtomic(filePath, bundle);
     return true;
@@ -403,7 +405,7 @@ export function registerAccountRoutes(app: Express, cacheDir: string): void {
   const loadUserData = (userId: string): UserDataBundle => {
     const filePath = getUserDataPath(userId);
     if (!filePath || !fs.existsSync(filePath)) {
-      return { scripts: [], workspace: null, drawings: {} };
+      return { scripts: [], workspace: null, drawings: {}, profiles: [] };
     }
     try {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<UserDataBundle>;
@@ -411,9 +413,10 @@ export function registerAccountRoutes(app: Express, cacheDir: string): void {
         scripts: Array.isArray(parsed.scripts) ? parsed.scripts : [],
         workspace: parsed.workspace && typeof parsed.workspace === 'object' ? parsed.workspace : null,
         drawings: parsed.drawings && typeof parsed.drawings === 'object' ? parsed.drawings : {},
+        profiles: Array.isArray(parsed.profiles) ? parsed.profiles : [],
       };
     } catch {
-      return { scripts: [], workspace: null, drawings: {} };
+      return { scripts: [], workspace: null, drawings: {}, profiles: [] };
     }
   };
 
@@ -779,5 +782,26 @@ export function registerAccountRoutes(app: Express, cacheDir: string): void {
     bundle.drawings[pairKey] = body.drawings.slice(-200);
     saveUserData(authUser.id, bundle);
     res.json({ ok: true });
+  });
+
+  // PUT /api/user/profiles (backup per-account strategy & chart profiles inside user's data bundle)
+  app.put('/api/user/profiles', requireAuth, (req: Request, res: Response) => {
+    const authUser = (req as Request & { authUser?: StoredUser }).authUser!;
+    const body = req.body as { profiles?: unknown };
+    if (!Array.isArray(body.profiles)) {
+      res.status(400).json({ error: 'فرمت لیست پروفایل‌ها نامعتبر است.' });
+      return;
+    }
+
+    const sanitized = body.profiles.filter((item): item is Record<string, unknown> => {
+      if (!item || typeof item !== 'object') return false;
+      const obj = item as Record<string, unknown>;
+      return typeof obj.id === 'string' && SAFE_ID_RE.test(obj.id) && typeof obj.name === 'string';
+    });
+
+    const bundle = loadUserData(authUser.id);
+    bundle.profiles = sanitized;
+    saveUserData(authUser.id, bundle);
+    res.json({ ok: true, count: sanitized.length });
   });
 }

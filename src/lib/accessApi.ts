@@ -4,11 +4,23 @@ import type {
   AdminApiItem,
   AdminDashboardPayload,
   AdminSavedScriptRecord,
+  DebugConsoleState,
+  OptimizerJobStatus,
+  OptimizerObjective,
+  OptimizerParamInput,
+  PineCatalogAdminPayload,
+  PineCatalogScript,
+  PineLibraryRecord,
   SiteFeatureAccessMode,
   SiteFeatureId,
   SiteFeaturePolicyPayload,
+  SiteSeoSettings,
+  SshDeployConfigInput,
+  SshDeployJobStatus,
+  SshTestResult,
   UserAccessStatus,
 } from '../types/access';
+import type { BacktestSettings } from '../types/market';
 
 async function buildAuthHeaders(isMutation: boolean, walletAddress?: string | null): Promise<Record<string, string>> {
   const headers: Record<string, string> = {};
@@ -445,6 +457,21 @@ export async function apiAdminCreateBackup(label?: string): Promise<{ settings: 
   return { settings: data.settings, backups: data.backups || [], backup: data.backup };
 }
 
+export async function apiAdminCreateFullBackup(label?: string): Promise<{ settings: any; backups: any[]; backup: any }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/backups/create-full', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ label }),
+  });
+  const data = await parseJsonSafe<any>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در ایجاد بکاپ کامل کل سایت.');
+  }
+  return { settings: data.settings, backups: data.backups || [], backup: data.backup };
+}
+
 export async function apiAdminRestoreBackup(backupId?: string, payload?: any): Promise<void> {
   const headers = await buildAuthHeaders(true);
   const res = await fetch('/api/admin/backups/restore', {
@@ -459,19 +486,128 @@ export async function apiAdminRestoreBackup(backupId?: string, payload?: any): P
   }
 }
 
-export async function apiAdminUpdateBackupSettings(frequency: string, autoDriveSync?: boolean): Promise<{ settings: any; backups: any[] }> {
+export async function apiAdminRestoreFullBackupById(backupId: string): Promise<{ restoredFiles: number; message: string }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/backups/restore-full', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ backupId }),
+  });
+  const data = await parseJsonSafe<any>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در بازنشانی بکاپ کامل کل سایت.');
+  }
+  return { restoredFiles: data.restoredFiles ?? 0, message: data.message || 'بکاپ کامل بازنشانی شد.' };
+}
+
+export async function apiAdminRestoreFullBackupUpload(archiveBlob: Blob): Promise<{ restoredFiles: number; message: string }> {
+  const headers = await buildAuthHeaders(false);
+  headers['Content-Type'] = 'application/gzip';
+  headers['X-Requested-With'] = 'ETHLab';
+  const res = await fetch('/api/admin/backups/restore-full-upload', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: archiveBlob,
+  });
+  const data = await parseJsonSafe<any>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در بازنشانی فایل بکاپ کامل (.tar.gz).');
+  }
+  return { restoredFiles: data.restoredFiles ?? 0, message: data.message || 'بکاپ کامل بازنشانی شد.' };
+}
+
+export async function apiAdminDownloadBackupBlob(
+  backupId: string,
+  fallbackFilename: string
+): Promise<{ blob: Blob; filename: string }> {
+  const headers = await buildAuthHeaders(false);
+  const res = await fetch(`/api/admin/backups/${encodeURIComponent(backupId)}/download`, {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  if (!res.ok) {
+    const data = await parseJsonSafe<any>(res);
+    throw new Error(data.error || 'خطا در دانلود فایل بکاپ از سرور.');
+  }
+  const cd = res.headers.get('Content-Disposition') || '';
+  const match = /filename="([^"]+)"/.exec(cd);
+  const filename = match?.[1] || fallbackFilename;
+  const blob = await res.blob();
+  return { blob, filename };
+}
+
+export async function apiAdminUpdateBackupSettings(
+  frequency?: string,
+  autoDriveSync?: boolean,
+  backupMode?: 'data' | 'full',
+  telegram?: {
+    autoTelegramSync?: boolean;
+    telegramChatId?: string;
+    telegramBotToken?: string;
+    clearTelegramBotToken?: boolean;
+  }
+): Promise<{ settings: any; backups: any[] }> {
   const headers = await buildAuthHeaders(true);
   const res = await fetch('/api/admin/backups/settings', {
     method: 'PUT',
     credentials: 'include',
     headers,
-    body: JSON.stringify({ frequency, autoDriveSync }),
+    body: JSON.stringify({
+      ...(frequency !== undefined ? { frequency } : {}),
+      ...(autoDriveSync !== undefined ? { autoDriveSync } : {}),
+      ...(backupMode !== undefined ? { backupMode } : {}),
+      ...(telegram || {}),
+    }),
   });
   const data = await parseJsonSafe<any>(res);
   if (!res.ok) {
     throw new Error(data.error || 'خطا در به‌روزرسانی تنظیمات پشتیبان‌گیری.');
   }
   return { settings: data.settings, backups: data.backups || [] };
+}
+
+export async function apiAdminTestTelegramBackup(payload?: {
+  botToken?: string;
+  chatId?: string;
+}): Promise<{ message: string }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/backups/telegram/test', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await parseJsonSafe<any>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'تست اتصال ربات بکاپ تلگرام ناموفق بود.');
+  }
+  return { message: data.message || 'پیام تست با موفقیت ارسال شد.' };
+}
+
+export async function apiAdminSendBackupToTelegram(payload: {
+  backupId?: string;
+  mode?: 'data' | 'full';
+}): Promise<{ filename?: string; sizeBytes?: number; settings: any; backups: any[] }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/backups/telegram/send', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe<any>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در ارسال فایل بکاپ به ربات تلگرام.');
+  }
+  return {
+    filename: data.filename,
+    sizeBytes: data.sizeBytes,
+    settings: data.settings,
+    backups: data.backups || [],
+  };
 }
 
 export async function apiAdminDeleteServerBackup(backupId: string): Promise<any[]> {
@@ -488,7 +624,616 @@ export async function apiAdminDeleteServerBackup(backupId: string): Promise<any[
   return data.backups || [];
 }
 
+export async function apiGetSiteSettings(): Promise<SiteSeoSettings> {
+  const res = await fetch('/api/site-settings', {
+    method: 'GET',
+    credentials: 'include',
+  });
+  const data = await parseJsonSafe<{ settings?: SiteSeoSettings }>(res);
+  if (!res.ok || !data.settings) {
+    throw new Error(data.error || 'خطا در دریافت تنظیمات سایت.');
+  }
+  return data.settings;
+}
+
+export async function apiAdminUpdateSiteSettings(
+  patch: Partial<SiteSeoSettings>
+): Promise<SiteSeoSettings> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/site-settings/seo', {
+    method: 'PUT',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(patch),
+  });
+  const data = await parseJsonSafe<{ settings?: SiteSeoSettings }>(res);
+  if (!res.ok || !data.settings) {
+    throw new Error(data.error || 'خطا در ذخیره تنظیمات سایت و سئو.');
+  }
+  return data.settings;
+}
+
+export async function apiAdminTestSshDeploy(
+  config: SshDeployConfigInput
+): Promise<SshTestResult> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/deploy/test-ssh', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(config),
+  });
+  const data = await parseJsonSafe<SshTestResult>(res);
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || 'تست اتصال SSH ناموفق بود.');
+  }
+  return data;
+}
+
+export async function apiAdminStartSshDeploy(
+  config: SshDeployConfigInput
+): Promise<SshDeployJobStatus> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/deploy/start', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(config),
+  });
+  const data = await parseJsonSafe<{ job?: SshDeployJobStatus }>(res);
+  if (!res.ok || !data.job) {
+    throw new Error(data.error || 'خطا در شروع نصب خودکار روی سرور.');
+  }
+  return data.job;
+}
+
+export async function apiAdminGetSshDeployStatus(
+  jobId: string
+): Promise<SshDeployJobStatus> {
+  const headers = await buildAuthHeaders(false);
+  const res = await fetch(`/api/admin/deploy/status/${encodeURIComponent(jobId)}`, {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ job?: SshDeployJobStatus }>(res);
+  if (!res.ok || !data.job) {
+    throw new Error(data.error || 'خطا در دریافت وضعیت نصب.');
+  }
+  return data.job;
+}
+
+export async function apiAdminListSshDeployJobs(): Promise<SshDeployJobStatus[]> {
+  const headers = await buildAuthHeaders(false);
+  const res = await fetch('/api/admin/deploy/jobs', {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ jobs?: SshDeployJobStatus[] }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در دریافت لیست عملیات‌های نصب.');
+  }
+  return Array.isArray(data.jobs) ? data.jobs : [];
+}
+
+export async function apiAdminCancelSshDeploy(
+  jobId: string
+): Promise<SshDeployJobStatus> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch(`/api/admin/deploy/cancel/${encodeURIComponent(jobId)}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ job?: SshDeployJobStatus }>(res);
+  if (!res.ok || !data.job) {
+    throw new Error(data.error || 'خطا در لغو عملیات نصب.');
+  }
+  return data.job;
+}
+
+export async function apiAdminGetDebugState(): Promise<DebugConsoleState> {
+  const headers = await buildAuthHeaders(false);
+  const res = await fetch('/api/admin/debug/state', {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<DebugConsoleState>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در دریافت وضعیت کنسول دیباگ.');
+  }
+  return {
+    enabled: Boolean(data.enabled),
+    entries: Array.isArray(data.entries) ? data.entries : [],
+  };
+}
+
+export async function apiAdminToggleDebugConsole(enabled: boolean): Promise<DebugConsoleState> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/debug/toggle', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ enabled }),
+  });
+  const data = await parseJsonSafe<DebugConsoleState>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در تغییر وضعیت کنسول دیباگ.');
+  }
+  return {
+    enabled: Boolean(data.enabled),
+    entries: Array.isArray(data.entries) ? data.entries : [],
+  };
+}
+
+export async function apiAdminClearDebugLogs(): Promise<void> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/debug/clear', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ ok?: boolean }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در پاکسازی لاگ‌ها.');
+  }
+}
+
+export async function apiAdminSendDebugTest(): Promise<void> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/debug/test', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ ok?: boolean }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در ثبت لاگ تستی.');
+  }
+}
+
 export async function buildPremiumFetchHeaders(walletAddress?: string | null): Promise<Record<string, string>> {
   return buildAuthHeaders(true, walletAddress);
 }
 
+// ---------------- Pine Script Catalog & Libraries APIs ----------------
+
+export async function apiGetActivePineLibraries(): Promise<PineLibraryRecord[]> {
+  const res = await fetch('/api/pine-catalog/libraries', {
+    method: 'GET',
+    credentials: 'include',
+  });
+  const data = await parseJsonSafe<{ libraries?: PineLibraryRecord[] }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در دریافت کتابخانه‌های پاین‌اسکریپت.');
+  }
+  return Array.isArray(data.libraries) ? data.libraries : [];
+}
+
+export async function apiGetPublishedPineCatalog(
+  walletAddress?: string | null
+): Promise<{ canAccessVip: boolean; scripts: PineCatalogScript[] }> {
+  const headers = await buildAuthHeaders(false, walletAddress);
+  const res = await fetch('/api/pine-catalog/published', {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ canAccessVip?: boolean; scripts?: PineCatalogScript[] }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در دریافت لیست اسکریپت‌های منتشرشده.');
+  }
+  return {
+    canAccessVip: Boolean(data.canAccessVip),
+    scripts: Array.isArray(data.scripts) ? data.scripts : [],
+  };
+}
+
+export async function apiAdminGetPineCatalog(): Promise<PineCatalogAdminPayload> {
+  const headers = await buildAuthHeaders(false);
+  const res = await fetch('/api/admin/pine-catalog', {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<PineCatalogAdminPayload>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در دریافت کاتالوگ اسکریپت‌ها و کتابخانه‌ها.');
+  }
+  return {
+    scripts: Array.isArray(data.scripts) ? data.scripts : [],
+    libraries: Array.isArray(data.libraries) ? data.libraries : [],
+  };
+}
+
+export async function apiAdminCreatePineScript(
+  payload: Partial<PineCatalogScript> & { code: string }
+): Promise<{ script: PineCatalogScript; scripts: PineCatalogScript[] }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/pine-catalog/scripts', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe<{ script?: PineCatalogScript; scripts?: PineCatalogScript[] }>(res);
+  if (!res.ok || !data.script) {
+    throw new Error(data.error || 'خطا در ایجاد اسکریپت جدید.');
+  }
+  return {
+    script: data.script,
+    scripts: Array.isArray(data.scripts) ? data.scripts : [],
+  };
+}
+
+export async function apiAdminUpdatePineScript(
+  id: string,
+  patch: Partial<PineCatalogScript>
+): Promise<{ script: PineCatalogScript; scripts: PineCatalogScript[] }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch(`/api/admin/pine-catalog/scripts/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(patch),
+  });
+  const data = await parseJsonSafe<{ script?: PineCatalogScript; scripts?: PineCatalogScript[] }>(res);
+  if (!res.ok || !data.script) {
+    throw new Error(data.error || 'خطا در ذخیره تغییرات اسکریپت.');
+  }
+  return {
+    script: data.script,
+    scripts: Array.isArray(data.scripts) ? data.scripts : [],
+  };
+}
+
+export async function apiAdminDeletePineScript(id: string): Promise<PineCatalogScript[]> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch(`/api/admin/pine-catalog/scripts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ scripts?: PineCatalogScript[] }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در حذف اسکریپت.');
+  }
+  return Array.isArray(data.scripts) ? data.scripts : [];
+}
+
+export async function apiAdminTestAllPineScripts(
+  ids?: string[]
+): Promise<{ passed: number; failed: number; scripts: PineCatalogScript[] }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/pine-catalog/scripts/test-all', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ ids }),
+  });
+  const data = await parseJsonSafe<{ passed?: number; failed?: number; scripts?: PineCatalogScript[] }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در اجرای تست دسته‌ای اسکریپت‌ها.');
+  }
+  return {
+    passed: data.passed ?? 0,
+    failed: data.failed ?? 0,
+    scripts: Array.isArray(data.scripts) ? data.scripts : [],
+  };
+}
+
+export async function apiAdminBulkImportPineFiles(
+  items: { name: string; code: string; category?: string; author?: string }[]
+): Promise<{
+  importedScripts: number;
+  importedLibraries: number;
+  scripts: PineCatalogScript[];
+  libraries: PineLibraryRecord[];
+}> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/pine-catalog/scripts/bulk-import', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ items }),
+  });
+  const data = await parseJsonSafe<{
+    importedScripts?: number;
+    importedLibraries?: number;
+    scripts?: PineCatalogScript[];
+    libraries?: PineLibraryRecord[];
+  }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در وارد کردن دسته‌ای فایل‌ها.');
+  }
+  return {
+    importedScripts: data.importedScripts ?? 0,
+    importedLibraries: data.importedLibraries ?? 0,
+    scripts: Array.isArray(data.scripts) ? data.scripts : [],
+    libraries: Array.isArray(data.libraries) ? data.libraries : [],
+  };
+}
+
+export async function apiAdminImportPineFromGitHub(
+  url: string,
+  target: 'auto' | 'script' | 'library' = 'auto'
+): Promise<{
+  importedScriptsCount: number;
+  importedLibrariesCount: number;
+  skipped: number;
+  scripts: PineCatalogScript[];
+  libraries: PineLibraryRecord[];
+}> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/pine-catalog/import-github', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ url, target }),
+  });
+  const data = await parseJsonSafe<{
+    importedScriptsCount?: number;
+    importedLibrariesCount?: number;
+    skipped?: number;
+    scripts?: PineCatalogScript[];
+    libraries?: PineLibraryRecord[];
+  }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در دریافت از گیت‌هاب.');
+  }
+  return {
+    importedScriptsCount: data.importedScriptsCount ?? 0,
+    importedLibrariesCount: data.importedLibrariesCount ?? 0,
+    skipped: data.skipped ?? 0,
+    scripts: Array.isArray(data.scripts) ? data.scripts : [],
+    libraries: Array.isArray(data.libraries) ? data.libraries : [],
+  };
+}
+
+export async function apiAdminRestorePineStarters(): Promise<{
+  addedScripts: number;
+  addedLibraries: number;
+  scripts: PineCatalogScript[];
+  libraries: PineLibraryRecord[];
+}> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/pine-catalog/restore-starters', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{
+    addedScripts?: number;
+    addedLibraries?: number;
+    scripts?: PineCatalogScript[];
+    libraries?: PineLibraryRecord[];
+  }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در بازیابی بسته اولیه اسکریپت‌ها.');
+  }
+  return {
+    addedScripts: data.addedScripts ?? 0,
+    addedLibraries: data.addedLibraries ?? 0,
+    scripts: Array.isArray(data.scripts) ? data.scripts : [],
+    libraries: Array.isArray(data.libraries) ? data.libraries : [],
+  };
+}
+
+export async function apiAdminCreatePineLibrary(
+  payload: Partial<PineLibraryRecord> & { importPath: string; code: string }
+): Promise<{ library: PineLibraryRecord; libraries: PineLibraryRecord[] }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/pine-catalog/libraries', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe<{ library?: PineLibraryRecord; libraries?: PineLibraryRecord[] }>(res);
+  if (!res.ok || !data.library) {
+    throw new Error(data.error || 'خطا در افزودن کتابخانه جدید.');
+  }
+  return {
+    library: data.library,
+    libraries: Array.isArray(data.libraries) ? data.libraries : [],
+  };
+}
+
+export async function apiAdminUpdatePineLibrary(
+  id: string,
+  patch: Partial<PineLibraryRecord>
+): Promise<{ library: PineLibraryRecord; libraries: PineLibraryRecord[] }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch(`/api/admin/pine-catalog/libraries/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(patch),
+  });
+  const data = await parseJsonSafe<{ library?: PineLibraryRecord; libraries?: PineLibraryRecord[] }>(res);
+  if (!res.ok || !data.library) {
+    throw new Error(data.error || 'خطا در ذخیره کتابخانه.');
+  }
+  return {
+    library: data.library,
+    libraries: Array.isArray(data.libraries) ? data.libraries : [],
+  };
+}
+
+export async function apiAdminDeletePineLibrary(id: string): Promise<PineLibraryRecord[]> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch(`/api/admin/pine-catalog/libraries/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ libraries?: PineLibraryRecord[] }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'خطا در حذف کتابخانه.');
+  }
+  return Array.isArray(data.libraries) ? data.libraries : [];
+}
+
+// ---------------- Server-Side Strategy Parameter Optimizer APIs ----------------
+
+export async function apiStartStrategyOptimizer(
+  payload: {
+    marketType: 'cex' | 'dex' | 'forex';
+    symbol?: string;
+    chainId?: string;
+    pairAddress?: string;
+    interval: string;
+    candleCount: number;
+    script: string;
+    strategyName?: string;
+    settings: BacktestSettings;
+    objective: OptimizerObjective;
+    trials: number;
+    unlimited?: boolean;
+    minTrades: number;
+    selectedParams: OptimizerParamInput[];
+    telegram?: {
+      enabled?: boolean;
+      botToken?: string;
+      chatId?: string;
+    };
+  },
+  walletAddress?: string | null
+): Promise<OptimizerJobStatus> {
+  const headers = await buildAuthHeaders(true, walletAddress);
+  const res = await fetch('/api/optimizer/start', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe<{ job?: OptimizerJobStatus; code?: string }>(res);
+  if (!res.ok || !data.job) {
+    const err = new Error(data.error || 'خطا در شروع بهینه‌ساز استراتژی روی سرور.') as Error & {
+      code?: string;
+    };
+    err.code = data.code;
+    throw err;
+  }
+  return data.job;
+}
+
+export async function apiGetLatestOptimizerJob(
+  walletAddress?: string | null
+): Promise<OptimizerJobStatus | null> {
+  const headers = await buildAuthHeaders(false, walletAddress);
+  const res = await fetch('/api/optimizer/latest', {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  if (res.status === 403 || res.status === 404) {
+    return null;
+  }
+  const data = await parseJsonSafe<{ job?: OptimizerJobStatus | null }>(res);
+  if (!res.ok) {
+    return null;
+  }
+  return data.job ?? null;
+}
+
+export async function apiGetOptimizerStatus(
+  jobId: string,
+  walletAddress?: string | null
+): Promise<OptimizerJobStatus> {
+  const headers = await buildAuthHeaders(false, walletAddress);
+  const res = await fetch(`/api/optimizer/status/${encodeURIComponent(jobId)}`, {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ job?: OptimizerJobStatus }>(res);
+  if (!res.ok || !data.job) {
+    throw new Error(data.error || 'خطا در دریافت وضعیت بهینه‌ساز.');
+  }
+  return data.job;
+}
+
+export async function apiCancelOptimizer(
+  jobId: string,
+  walletAddress?: string | null
+): Promise<OptimizerJobStatus> {
+  const headers = await buildAuthHeaders(true, walletAddress);
+  const res = await fetch(`/api/optimizer/cancel/${encodeURIComponent(jobId)}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ job?: OptimizerJobStatus }>(res);
+  if (!res.ok || !data.job) {
+    throw new Error(data.error || 'خطا در توقف بهینه‌ساز.');
+  }
+  return data.job;
+}
+
+export async function apiDownloadOptimizerExcel(
+  jobId: string,
+  walletAddress?: string | null
+): Promise<{ blob: Blob; filename: string }> {
+  const headers = await buildAuthHeaders(false, walletAddress);
+  const res = await fetch(`/api/optimizer/export/${encodeURIComponent(jobId)}`, {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  if (!res.ok) {
+    let msg = 'خطا در دانلود فایل اکسل.';
+    try {
+      const json = (await res.json()) as { error?: string };
+      if (json.error) msg = json.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const cd = res.headers.get('Content-Disposition') || '';
+  const match = /filename="([^"]+)"/.exec(cd);
+  const filename = match?.[1] || `ethlab-optimizer-${Date.now()}.xlsx`;
+  const blob = await res.blob();
+  return { blob, filename };
+}
+
+// ---------------- Account Profiles Backup Sync APIs ----------------
+
+export async function apiGetAccountProfilesBackup(
+  walletAddress?: string | null
+): Promise<unknown[]> {
+  try {
+    const headers = await buildAuthHeaders(false, walletAddress);
+    const res = await fetch('/api/profiles', {
+      method: 'GET',
+      credentials: 'include',
+      headers,
+    });
+    if (!res.ok) return [];
+    const data = await parseJsonSafe<{ profiles?: unknown[] }>(res);
+    return Array.isArray(data.profiles) ? data.profiles : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function apiSyncAccountProfilesBackup(
+  profiles: unknown[],
+  walletAddress?: string | null
+): Promise<boolean> {
+  try {
+    const headers = await buildAuthHeaders(true, walletAddress);
+    const res = await fetch('/api/profiles', {
+      method: 'PUT',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ profiles }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}

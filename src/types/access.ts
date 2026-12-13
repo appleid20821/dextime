@@ -27,6 +27,7 @@ export type SiteFeatureId =
   | 'pine_editor'
   | 'indicators'
   | 'strategy_settings'
+  | 'strategy_optimizer'
   | 'bar_replay'
   | 'price_alerts'
   | 'volume_alerts'
@@ -193,6 +194,13 @@ export interface BackupScheduleConfig {
   frequency: 'disabled' | '1h' | '6h' | '24h' | '7d';
   lastBackupAtMs: number | null;
   autoDriveSync: boolean;
+  backupMode?: 'data' | 'full';
+  autoTelegramSync?: boolean;
+  telegramChatId?: string;
+  telegramBotTokenConfigured?: boolean;
+  telegramBotTokenMasked?: string;
+  telegramLastSentAtMs?: number | null;
+  telegramLastError?: string | null;
 }
 
 export interface BackupArchiveMeta {
@@ -201,6 +209,228 @@ export interface BackupArchiveMeta {
   timestamp: number;
   label: string;
   sizeBytes: number;
+  type: 'data' | 'full';
+  fileCount?: number;
 }
 
+export interface SiteSeoSettings {
+  siteName: string;
+  siteTagline: string;
+  metaTitle: string;
+  metaDescription: string;
+  metaKeywords: string[];
+  canonicalUrl: string;
+  ogImageUrl: string;
+  googleSiteVerification: string;
+  robotsIndex: boolean;
+  htmlLang: 'fa' | 'en';
+  author: string;
+  updatedAtMs: number | null;
+}
 
+export interface SshDeployConfigInput {
+  domain: string;
+  includeWww?: boolean;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  appPort?: number;
+  installDir?: string;
+  enableSsl?: boolean;
+  sslEmail?: string;
+  includeCurrentData?: boolean;
+}
+
+export interface SshTestResult {
+  ok: boolean;
+  host: string;
+  port: number;
+  username: string;
+  osPrettyName: string;
+  ramMb: number | null;
+  diskFree: string;
+  nodeVersion: string | null;
+  nginxInstalled: boolean;
+  pm2Installed: boolean;
+  certbotInstalled: boolean;
+  isRootOrSudo: boolean;
+  dnsResolvedIps: string[];
+  dnsMatchesHost: boolean;
+  checkedAtMs: number;
+}
+
+export type SshDeployStepId =
+  | 'package'
+  | 'connect'
+  | 'prereqs'
+  | 'upload'
+  | 'build'
+  | 'pm2'
+  | 'nginx'
+  | 'ssl';
+
+export interface SshDeployStepState {
+  id: SshDeployStepId;
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'warning' | 'error' | 'skipped';
+  detail?: string;
+}
+
+export interface SshDeployJobStatus {
+  jobId: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  domain: string;
+  host: string;
+  port: number;
+  appPort: number;
+  installDir: string;
+  enableSsl: boolean;
+  startedAtMs: number;
+  finishedAtMs: number | null;
+  siteUrl: string | null;
+  sslActive: boolean;
+  error: string | null;
+  steps: SshDeployStepState[];
+  logs: string[];
+}
+
+export type DebugLogSource = 'server' | 'http' | 'client';
+export type DebugLogLevel = 'info' | 'warn' | 'error' | 'debug';
+
+export interface DebugLogEntry {
+  id: string;
+  ts: number;
+  source: DebugLogSource;
+  level: DebugLogLevel;
+  category?: string;
+  message: string;
+  detail?: string;
+}
+
+export interface DebugConsoleState {
+  enabled: boolean;
+  entries: DebugLogEntry[];
+}
+
+export type PineScriptVersion = 2 | 3 | 4 | 5 | 6;
+export type PineScriptKind = 'strategy' | 'indicator';
+export type PineCatalogStatus = 'draft' | 'published';
+export type PineAccessTier = 'free' | 'vip';
+
+export interface PineCatalogScript {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  kind: PineScriptKind;
+  pineVersion: PineScriptVersion;
+  status: PineCatalogStatus;
+  accessTier: PineAccessTier;
+  code: string;
+  author: string;
+  sourceLabel?: string;
+  sourceUrl?: string;
+  recommendedTimeframe?: string;
+  lastTestOk?: boolean | null;
+  lastTestError?: string | null;
+  lastTestSummary?: string | null;
+  lastTestedAtMs?: number | null;
+  locked?: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface PineLibraryRecord {
+  id: string;
+  importPath: string; // e.g. "TradingView/ta/8" or "ETHLab/SMC/1"
+  name: string;
+  description: string;
+  pineVersion: PineScriptVersion;
+  author: string;
+  code: string;
+  enabled: boolean;
+  builtIn?: boolean;
+  exportedFunctions?: string[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface PineCatalogAdminPayload {
+  scripts: PineCatalogScript[];
+  libraries: PineLibraryRecord[];
+}
+
+export type OptimizerObjective =
+  | 'netProfit'
+  | 'winRate'
+  | 'profitFactor'
+  | 'payoffRatio'
+  | 'recoveryFactor';
+
+export interface OptimizerParamInput {
+  id: string;
+  label: string;
+  varName: string;
+  kind: 'int' | 'float' | 'bool';
+  min: number;
+  max: number;
+  step: number;
+}
+
+export interface OptimizerTrialResult {
+  trialIndex: number;
+  params: Record<string, number | boolean>;
+  netProfit: number;
+  netProfitPct: number;
+  maxDrawdown: number;
+  maxDrawdownPct: number;
+  winRate: number;
+  profitFactor: number;
+  payoffRatio: number;
+  recoveryFactor: number;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  grossProfit: number;
+  grossLoss: number;
+  score: number;
+}
+
+export interface OptimizerJobStatus {
+  jobId: string;
+  status: 'fetching' | 'running' | 'completed' | 'cancelled' | 'failed';
+  symbol: string;
+  interval: string;
+  candleCount: number;
+  requestedCandles: number;
+  objective: OptimizerObjective;
+  minTrades: number;
+  unlimited: boolean;
+  totalPlannedTrials: number;
+  completedTrials: number;
+  remainingTrials: number;
+  uniqueSpaceSize: number;
+  trialsPerSec: number;
+  etaSec: number | null;
+  startedAtMs: number;
+  finishedAtMs: number | null;
+  durationMs: number;
+  error: string | null;
+  bestResult: OptimizerTrialResult | null;
+  bestCode?: string | null;
+  topResults: OptimizerTrialResult[];
+  selectedParamMeta: Array<{
+    id: string;
+    label: string;
+    varName: string;
+    kind: 'int' | 'float' | 'bool';
+  }>;
+  totalStoredResults: number;
+  telegramStatus?: {
+    enabled: boolean;
+    sent: boolean;
+    ok?: boolean;
+    error?: string;
+  };
+}

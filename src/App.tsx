@@ -11,6 +11,7 @@ import {
   Copy,
   Flame,
   KeyRound,
+  Layers,
   LineChart,
   Loader2,
   Lock,
@@ -46,6 +47,8 @@ import { IndicatorsModal } from './components/IndicatorsModal';
 import { IndicatorSettingsFloat } from './components/IndicatorSettingsFloat';
 import { FloatingPineEditor } from './components/FloatingPineEditor';
 import { FloatingPineStrategyModal } from './components/FloatingPineStrategyModal';
+import { FloatingScriptCatalogModal } from './components/FloatingScriptCatalogModal';
+import { WorkspaceProfilesModal } from './components/WorkspaceProfilesModal';
 import {
   FloatingPriceAlertModal,
   type CreateAlertInput,
@@ -98,13 +101,24 @@ import {
 } from './lib/evmWallet';
 import {
   apiGetAccessStatus,
+  apiGetAccountProfilesBackup,
+  apiGetActivePineLibraries,
+  apiGetPublishedPineCatalog,
+  apiGetSiteSettings,
   apiLogoutWalletAdmin,
   apiRegisterConnectedWallet,
   apiRequestWalletAdminChallenge,
+  apiSyncAccountProfilesBackup,
   apiVerifyWalletAdminSignature,
   buildPremiumFetchHeaders,
 } from './lib/accessApi';
-import type { SiteFeatureId, UserAccessStatus } from './types/access';
+import { setRuntimePineLibraries } from './lib/pineLibraryRegistry';
+import type {
+  PineCatalogScript,
+  SiteFeatureId,
+  SiteSeoSettings,
+  UserAccessStatus,
+} from './types/access';
 import {
   StrategyPanel,
   type BacktestMode,
@@ -119,9 +133,23 @@ import {
   apiDeleteServerScript,
   apiGetUserData,
   apiSaveServerDrawings,
+  apiSaveServerProfiles,
   apiSaveServerScript,
   apiSaveServerWorkspace,
 } from './lib/serverAccountApi';
+import {
+  buildProfilesBackupPayload,
+  generateProfileId,
+  mergeProfilesLists,
+  parseProfilesBackupPayload,
+  readLocalActiveProfileId,
+  readLocalProfiles,
+  sanitizeProfileName,
+  sanitizeWorkspaceProfilesList,
+  writeLocalActiveProfileId,
+  writeLocalProfiles,
+  type WorkspaceProfile,
+} from './lib/workspaceProfiles';
 import {
   createCloudPineScript,
   deleteCloudPineScript,
@@ -175,6 +203,8 @@ const DEFAULT_SETTINGS: BacktestSettings = {
   stopLossPct: 2.5,
   takeProfitPct: 5,
   allowShort: true,
+  reverseSignals: false,
+  showRiskLevelsOnChart: false,
 };
 
 const BLANK_PINE_TEMPLATE = `//@version=5
@@ -328,10 +358,10 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [streamConnected, setStreamConnected] = useState(false);
 
-  // Chart visibility controls
-  const [showVolume, setShowVolume] = useState(true);
+  // Chart visibility controls (by default clean chart: only active strategy lines & last user indicators)
+  const [showVolume, setShowVolume] = useState(false);
   const [showIndicators, setShowIndicators] = useState(true);
-  const [showMarkers, setShowMarkers] = useState(true);
+  const [showMarkers, setShowMarkers] = useState(false);
   const [fitSignal, setFitSignal] = useState(0);
   const [focusTime, setFocusTime] = useState<number | null>(null);
   const [focusNonce, setFocusNonce] = useState(0);
@@ -347,6 +377,15 @@ export default function App() {
   const [floatingSettingsId, setFloatingSettingsId] = useState<string | null>(null);
   const [isFloatingPineOpen, setIsFloatingPineOpen] = useState(false);
   const [isFloatingStrategySettingsOpen, setIsFloatingStrategySettingsOpen] = useState(false);
+  const [isFloatingScriptCatalogOpen, setIsFloatingScriptCatalogOpen] = useState(false);
+  const [isProfilesModalOpen, setIsProfilesModalOpen] = useState(false);
+  const [workspaceProfiles, setWorkspaceProfiles] = useState<WorkspaceProfile[]>(() =>
+    readLocalProfiles(scopeKey, STRATEGY_PRESETS[0].code, DEFAULT_SETTINGS)
+  );
+  const [activeProfileId, setActiveProfileId] = useState<string | null>(() =>
+    readLocalActiveProfileId(scopeKey)
+  );
+  const hydratedProfilesScopeRef = useRef<string | null>(scopeKey);
 
   // Price, Oscillator & Pine Script Alerts (24/7 Server + Browser + Telegram + Webhook)
   const alertOwnerKey = useMemo(() => getOrCreateAlertOwnerKey(scopeKey), [scopeKey]);
@@ -826,6 +865,104 @@ export default function App() {
     };
   }, [editingPineIndicatorId, activeIndicators, editingPineDraft, candles]);
 
+  // Dynamic Site Name & Google SEO Meta settings (admin-configurable)
+  const [siteSettings, setSiteSettings] = useState<SiteSeoSettings | null>(null);
+  const siteBrandName = siteSettings?.siteName?.trim() || 'ETHLab';
+
+  const applySiteSeoToDocument = useCallback((s: SiteSeoSettings) => {
+    if (typeof document === 'undefined') return;
+    document.title = s.metaTitle || s.siteName || 'ETHLab';
+    if (s.htmlLang) {
+      document.documentElement.lang = s.htmlLang;
+    }
+
+    const upsertMeta = (attr: 'name' | 'property', key: string, value: string) => {
+      let el = document.head.querySelector(`meta[${attr}="${key}"]`) as HTMLMetaElement | null;
+      if (!value) {
+        if (el) el.remove();
+        return;
+      }
+      if (!el) {
+        el = document.createElement('meta');
+        el.setAttribute(attr, key);
+        document.head.appendChild(el);
+      }
+      el.setAttribute('content', value);
+    };
+
+    const keywordsStr = Array.isArray(s.metaKeywords) ? s.metaKeywords.join(', ') : '';
+    const origin = s.canonicalUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+    const ogImg =
+      s.ogImageUrl && s.ogImageUrl.startsWith('/') && origin
+        ? `${origin}${s.ogImageUrl}`
+        : s.ogImageUrl || '';
+
+    upsertMeta('name', 'description', s.metaDescription || '');
+    upsertMeta('name', 'keywords', keywordsStr);
+    upsertMeta('name', 'robots', s.robotsIndex ? 'index, follow, max-image-preview:large' : 'noindex, nofollow');
+    upsertMeta('name', 'author', s.author || s.siteName || '');
+    upsertMeta('name', 'application-name', s.siteName || '');
+    upsertMeta('name', 'google-site-verification', s.googleSiteVerification || '');
+    upsertMeta('property', 'og:site_name', s.siteName || '');
+    upsertMeta('property', 'og:title', s.metaTitle || s.siteName || '');
+    upsertMeta('property', 'og:description', s.metaDescription || '');
+    upsertMeta('property', 'og:url', origin);
+    upsertMeta('property', 'og:image', ogImg);
+    upsertMeta('name', 'twitter:card', ogImg ? 'summary_large_image' : 'summary');
+    upsertMeta('name', 'twitter:title', s.metaTitle || s.siteName || '');
+    upsertMeta('name', 'twitter:description', s.metaDescription || '');
+    upsertMeta('name', 'twitter:image', ogImg);
+
+    let canonicalEl = document.head.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
+    if (origin) {
+      if (!canonicalEl) {
+        canonicalEl = document.createElement('link');
+        canonicalEl.setAttribute('rel', 'canonical');
+        document.head.appendChild(canonicalEl);
+      }
+      canonicalEl.setAttribute('href', origin);
+    } else if (canonicalEl) {
+      canonicalEl.remove();
+    }
+
+    let ldEl = document.getElementById('site-seo-jsonld') as HTMLScriptElement | null;
+    if (!ldEl) {
+      ldEl = document.createElement('script');
+      ldEl.id = 'site-seo-jsonld';
+      ldEl.type = 'application/ld+json';
+      document.head.appendChild(ldEl);
+    }
+    ldEl.textContent = JSON.stringify({
+      '@context': 'https://schema.org',
+      '@type': 'WebApplication',
+      name: s.siteName,
+      alternateName: s.metaTitle,
+      description: s.metaDescription,
+      applicationCategory: 'FinanceApplication',
+      operatingSystem: 'All',
+      inLanguage: s.htmlLang,
+      ...(keywordsStr ? { keywords: keywordsStr } : {}),
+      ...(origin ? { url: origin } : {}),
+      ...(ogImg ? { image: ogImg } : {}),
+    });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void apiGetSiteSettings()
+      .then((s) => {
+        if (!active) return;
+        setSiteSettings(s);
+        applySiteSeoToDocument(s);
+      })
+      .catch(() => {
+        // fallback to server-injected HTML meta
+      });
+    return () => {
+      active = false;
+    };
+  }, [applySiteSeoToDocument]);
+
   // Strategy & Backtest state (isolated per Gmail UID or guest)
   const [activeTab, setActiveTab] = useState<PanelTab>('editor');
   const [backtestMode, setBacktestMode] = useState<BacktestMode>('chart');
@@ -837,10 +974,33 @@ export default function App() {
     const candidate = initialGuestWorkspace?.activeScriptId || '';
     return candidate ? candidate : null;
   });
+  const [publishedCatalogScripts, setPublishedCatalogScripts] = useState<PineCatalogScript[]>([]);
+  const [activeCatalogScriptId, setActiveCatalogScriptId] = useState<string | null>(null);
   const [script, setScript] = useState<string>(
     () => initialGuestWorkspace?.draftScript || STRATEGY_PRESETS[0].code
   );
   const [appliedScript, setAppliedScript] = useState<string>(script);
+
+  const refreshPineCatalog = useCallback(async () => {
+    try {
+      const [libsRes, pubRes] = await Promise.all([
+        apiGetActivePineLibraries().catch(() => null),
+        apiGetPublishedPineCatalog(connectedWallet?.address ?? null).catch(() => null),
+      ]);
+      if (libsRes) {
+        setRuntimePineLibraries(libsRes);
+      }
+      if (pubRes?.scripts) {
+        setPublishedCatalogScripts(pubRes.scripts);
+      }
+    } catch {
+      // non-fatal background sync
+    }
+  }, [connectedWallet?.address]);
+
+  useEffect(() => {
+    void refreshPineCatalog();
+  }, [refreshPineCatalog, authMode, activeEmail, connectedWallet?.address, accessStatus?.effectiveTier]);
   const [isSavingScript, setIsSavingScript] = useState(false);
   const [justSavedFlash, setJustSavedFlash] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -997,37 +1157,87 @@ export default function App() {
   const chatMenuEnabled = accessStatus ? accessStatus.chatMenuEnabled !== false : true;
 
   const TIMEZONES = useMemo(() => [
-    { id: 'local', label: 'منطقه محلی (مرورگر)' },
-    { id: 'UTC', label: 'UTC (گرینویچ)' },
-    { id: 'Asia/Tehran', label: 'تهران (ایران)' },
-    { id: 'Europe/London', label: 'لندن (بریتانیا)' },
-    { id: 'America/New_York', label: 'نیویورک (ایالات متحده)' },
-    { id: 'Asia/Tokyo', label: 'توکیو (ژاپن)' },
-    { id: 'Asia/Dubai', label: 'دبی (امارات)' },
-    { id: 'Europe/Paris', label: 'پاریس (فرانسه)' },
-    { id: 'Europe/Berlin', label: 'برلین (آلمان)' },
-    { id: 'Europe/Moscow', label: 'مسکو (روسیه)' },
-    { id: 'Asia/Shanghai', label: 'پکن / شانگهای (چین)' },
-    { id: 'Asia/Singapore', label: 'سنگاپور' },
-    { id: 'Asia/Hong_Kong', label: 'هنگ‌کنگ' },
-    { id: 'America/Toronto', label: 'تورنتو (کانادا)' },
-    { id: 'Europe/Zurich', label: 'زوریخ (سوئیس)' },
-    { id: 'Europe/Frankfurt', label: 'فرانکفورت (آلمان)' },
-    { id: 'Asia/Seoul', label: 'سئول (کره جنوبی)' },
-    { id: 'Asia/Kolkata', label: 'دهلی / بمبئی (هند)' },
-    { id: 'America/Argentina/Buenos_Aires', label: 'بوئنوس آیرس (آرژانتین)' },
-    { id: 'Africa/Cairo', label: 'قاهره (مصر)' },
-    { id: 'Asia/Riyadh', label: 'ریاض (عربستان)' },
-    { id: 'Australia/Sydney', label: 'سیدنی (استرالیا)' },
-    { id: 'Pacific/Auckland', label: 'ولینگتون (زلاندنو)' },
-    { id: 'America/Sao_Paulo', label: 'سائوپائولو (برزیل)' },
-    { id: 'America/Mexico_City', label: 'مکزیکوسیتی' },
-    { id: 'America/Los_Angeles', label: 'لس‌آنجلس (پاسیفیک)' },
-    { id: 'America/Chicago', label: 'شیکاگو (مرکزی آمریکا)' },
+    { id: 'local', label: 'Local (Browser)' },
+    { id: 'UTC', label: 'UTC (GMT+0)' },
+    { id: 'Asia/Tehran', label: 'Tehran (Iran)' },
+    { id: 'Europe/London', label: 'London (UK)' },
+    { id: 'America/New_York', label: 'New York (USA)' },
+    { id: 'Asia/Tokyo', label: 'Tokyo (Japan)' },
+    { id: 'Asia/Dubai', label: 'Dubai (UAE)' },
+    { id: 'Europe/Paris', label: 'Paris (France)' },
+    { id: 'Europe/Berlin', label: 'Berlin (Germany)' },
+    { id: 'Europe/Moscow', label: 'Moscow (Russia)' },
+    { id: 'Asia/Shanghai', label: 'Beijing / Shanghai (China)' },
+    { id: 'Asia/Singapore', label: 'Singapore' },
+    { id: 'Asia/Hong_Kong', label: 'Hong Kong' },
+    { id: 'America/Toronto', label: 'Ottawa / Toronto (Canada)' },
+    { id: 'Europe/Zurich', label: 'Bern / Zurich (Switzerland)' },
+    { id: 'Europe/Frankfurt', label: 'Frankfurt (Germany)' },
+    { id: 'Asia/Seoul', label: 'Seoul (South Korea)' },
+    { id: 'Asia/Kolkata', label: 'New Delhi / Mumbai (India)' },
+    { id: 'America/Argentina/Buenos_Aires', label: 'Buenos Aires (Argentina)' },
+    { id: 'Africa/Cairo', label: 'Cairo (Egypt)' },
+    { id: 'Asia/Riyadh', label: 'Riyadh (Saudi Arabia)' },
+    { id: 'Australia/Sydney', label: 'Canberra / Sydney (Australia)' },
+    { id: 'Pacific/Auckland', label: 'Wellington (New Zealand)' },
+    { id: 'America/Sao_Paulo', label: 'Brasilia / Sao Paulo (Brazil)' },
+    { id: 'America/Mexico_City', label: 'Mexico City (Mexico)' },
+    { id: 'America/Los_Angeles', label: 'Los Angeles (US Pacific)' },
+    { id: 'America/Chicago', label: 'Chicago (US Central)' },
+    { id: 'Europe/Istanbul', label: 'Ankara / Istanbul (Turkey)' },
+    { id: 'Europe/Madrid', label: 'Madrid (Spain)' },
+    { id: 'Europe/Rome', label: 'Rome (Italy)' },
+    { id: 'Europe/Amsterdam', label: 'Amsterdam (Netherlands)' },
+    { id: 'Europe/Brussels', label: 'Brussels (Belgium)' },
+    { id: 'Europe/Vienna', label: 'Vienna (Austria)' },
+    { id: 'Europe/Stockholm', label: 'Stockholm (Sweden)' },
+    { id: 'Europe/Warsaw', label: 'Warsaw (Poland)' },
+    { id: 'Europe/Athens', label: 'Athens (Greece)' },
+    { id: 'Europe/Lisbon', label: 'Lisbon (Portugal)' },
+    { id: 'Europe/Dublin', label: 'Dublin (Ireland)' },
+    { id: 'Europe/Oslo', label: 'Oslo (Norway)' },
+    { id: 'Europe/Copenhagen', label: 'Copenhagen (Denmark)' },
+    { id: 'Europe/Helsinki', label: 'Helsinki (Finland)' },
+    { id: 'Europe/Prague', label: 'Prague (Czechia)' },
+    { id: 'Europe/Budapest', label: 'Budapest (Hungary)' },
+    { id: 'Europe/Kyiv', label: 'Kyiv (Ukraine)' },
+    { id: 'Asia/Bangkok', label: 'Bangkok (Thailand)' },
+    { id: 'Asia/Jakarta', label: 'Jakarta (Indonesia)' },
+    { id: 'Asia/Kuala_Lumpur', label: 'Kuala Lumpur (Malaysia)' },
+    { id: 'Asia/Manila', label: 'Manila (Philippines)' },
+    { id: 'Asia/Taipei', label: 'Taipei (Taiwan)' },
+    { id: 'Asia/Karachi', label: 'Islamabad / Karachi (Pakistan)' },
+    { id: 'Asia/Baghdad', label: 'Baghdad (Iraq)' },
+    { id: 'Asia/Kabul', label: 'Kabul (Afghanistan)' },
+    { id: 'Asia/Baku', label: 'Baku (Azerbaijan)' },
+    { id: 'Asia/Yerevan', label: 'Yerevan (Armenia)' },
+    { id: 'Asia/Tbilisi', label: 'Tbilisi (Georgia)' },
+    { id: 'Asia/Qatar', label: 'Doha (Qatar)' },
+    { id: 'Asia/Kuwait', label: 'Kuwait City (Kuwait)' },
+    { id: 'Asia/Muscat', label: 'Muscat (Oman)' },
+    { id: 'Africa/Johannesburg', label: 'Pretoria (South Africa)' },
+    { id: 'Africa/Nairobi', label: 'Nairobi (Kenya)' },
+    { id: 'Africa/Lagos', label: 'Abuja / Lagos (Nigeria)' },
+    { id: 'America/Bogota', label: 'Bogota (Colombia)' },
+    { id: 'America/Lima', label: 'Lima (Peru)' },
+    { id: 'America/Santiago', label: 'Santiago (Chile)' },
   ], []);
 
-  const [selectedTimezone, setSelectedTimezone] = useState<string>('local');
-  const [showForexSessions, setShowForexSessions] = useState<boolean>(true);
+  const [selectedTimezone, setSelectedTimezone] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('ethlab_selected_timezone_v1') || 'local';
+    } catch {
+      return 'local';
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('ethlab_selected_timezone_v1', selectedTimezone);
+    } catch {
+      // ignore storage errors
+    }
+  }, [selectedTimezone]);
+  const [showForexSessions, setShowForexSessions] = useState<boolean>(false);
 
   const isFeatureVip = useCallback(
     (featureId: SiteFeatureId): boolean => {
@@ -1039,7 +1249,8 @@ export default function App() {
         featureId === 'deep_history_3m' ||
         featureId === 'range_backtest' ||
         featureId === 'dex_trending' ||
-        featureId === 'unlimited_scripts'
+        featureId === 'unlimited_scripts' ||
+        featureId === 'strategy_optimizer'
       );
     },
     [accessStatus?.featureGates]
@@ -1141,6 +1352,20 @@ export default function App() {
         setSavedScripts(bundle.scripts);
         writeLocalScripts(expectedScope, bundle.scripts);
         setServerDrawingsByPair(bundle.drawings);
+        if (Array.isArray(bundle.profiles) && bundle.profiles.length > 0) {
+          const restored = sanitizeWorkspaceProfilesList(
+            bundle.profiles,
+            STRATEGY_PRESETS[0].code,
+            DEFAULT_SETTINGS
+          );
+          if (restored.length > 0) {
+            setWorkspaceProfiles((prev) => {
+              const merged = mergeProfilesLists(prev, restored);
+              writeLocalProfiles(expectedScope, merged);
+              return merged;
+            });
+          }
+        }
 
         if (bundle.workspace) {
           const validTf = (
@@ -2247,6 +2472,7 @@ export default function App() {
   const handleSelectPreset = useCallback((preset: StrategyPreset) => {
     setEditingPineIndicatorId(null);
     setActiveSavedScriptId(null);
+    setActiveCatalogScriptId(null);
     setActivePresetId(preset.id);
     setScript(preset.code);
     setAppliedScript(preset.code);
@@ -2255,15 +2481,30 @@ export default function App() {
 
   const handleSelectSavedScript = useCallback((saved: SavedPineScript) => {
     setEditingPineIndicatorId(null);
+    setActiveCatalogScriptId(null);
     setActiveSavedScriptId(saved.id);
     setScript(saved.code);
     setAppliedScript(saved.code);
     setSaveError(null);
   }, []);
 
+  const handleSelectCatalogScript = useCallback((sc: PineCatalogScript) => {
+    if (sc.locked || (sc.accessTier === 'vip' && !sc.code.trim())) {
+      setUpgradePromptFeature(`اسکریپت VIP: ${sc.name}`);
+      return;
+    }
+    setEditingPineIndicatorId(null);
+    setActiveSavedScriptId(null);
+    setActiveCatalogScriptId(sc.id);
+    setScript(sc.code);
+    setAppliedScript(sc.code);
+    setSaveError(null);
+  }, []);
+
   const handleNewBlankScript = useCallback(() => {
     setEditingPineIndicatorId(null);
     setActiveSavedScriptId(null);
+    setActiveCatalogScriptId(null);
     setScript(BLANK_PINE_TEMPLATE);
     setAppliedScript(BLANK_PINE_TEMPLATE);
     setSaveError(null);
@@ -2546,6 +2787,217 @@ export default function App() {
     return 'unsaved';
   }, [isSavingScript, justSavedFlash, activeSavedScript, script, activePresetId]);
 
+  // Hydrate per-account local profiles on account switch + restore any server-backed profiles
+  useEffect(() => {
+    let cancelled = false;
+    hydratedProfilesScopeRef.current = null;
+    const localList = readLocalProfiles(scopeKey, STRATEGY_PRESETS[0].code, DEFAULT_SETTINGS);
+    setWorkspaceProfiles(localList);
+    setActiveProfileId(readLocalActiveProfileId(scopeKey));
+    hydratedProfilesScopeRef.current = scopeKey;
+
+    if (scopeKey !== 'guest') {
+      void apiGetAccountProfilesBackup(connectedWallet?.address ?? null).then((remoteRaw) => {
+        if (cancelled || !Array.isArray(remoteRaw) || remoteRaw.length === 0) return;
+        const cleanRemote = sanitizeWorkspaceProfilesList(
+          remoteRaw,
+          STRATEGY_PRESETS[0].code,
+          DEFAULT_SETTINGS
+        );
+        if (cleanRemote.length === 0) return;
+        setWorkspaceProfiles((prev) => {
+          const merged = mergeProfilesLists(prev, cleanRemote);
+          writeLocalProfiles(scopeKey, merged);
+          return merged;
+        });
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [scopeKey, connectedWallet?.address]);
+
+  // Persist per-account profiles locally immediately + mirror to server backup store when signed in
+  useEffect(() => {
+    if (hydratedProfilesScopeRef.current !== scopeKey) return;
+    writeLocalProfiles(scopeKey, workspaceProfiles);
+
+    if (scopeKey === 'guest') return;
+    const timer = window.setTimeout(() => {
+      void apiSyncAccountProfilesBackup(workspaceProfiles, connectedWallet?.address ?? null);
+      if (authMode === 'server' && serverUser?.id) {
+        void apiSaveServerProfiles(workspaceProfiles).catch(() => {
+          // best-effort backup mirror
+        });
+      }
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [scopeKey, workspaceProfiles, authMode, serverUser?.id, connectedWallet?.address]);
+
+  useEffect(() => {
+    if (hydratedProfilesScopeRef.current !== scopeKey) return;
+    writeLocalActiveProfileId(scopeKey, activeProfileId);
+  }, [scopeKey, activeProfileId]);
+
+  const currentStrategyDisplayName = useMemo(
+    () =>
+      activeSavedScript?.name ||
+      publishedCatalogScripts.find((s) => s.id === activeCatalogScriptId)?.name ||
+      STRATEGY_PRESETS.find((p) => p.id === activePresetId)?.name ||
+      extractStrategyNameFromPine(script),
+    [activeSavedScript?.name, publishedCatalogScripts, activeCatalogScriptId, activePresetId, script]
+  );
+
+  const activeWorkspaceProfile = useMemo(
+    () => (activeProfileId ? workspaceProfiles.find((p) => p.id === activeProfileId) ?? null : null),
+    [workspaceProfiles, activeProfileId]
+  );
+
+  const buildCurrentProfileSnapshot = useCallback(
+    () => ({
+      strategy: {
+        script: sanitizeScriptCode(script),
+        activeScriptId: activeSavedScriptId || '',
+        strategyName: currentStrategyDisplayName,
+        settings: sanitizeSettings(settings, DEFAULT_SETTINGS),
+      },
+      chart: {
+        activePair: sanitizeActivePair(activePair),
+        timeframe,
+        historyLimit,
+        showVolume,
+        showIndicators,
+        showMarkers,
+        showForexSessions,
+        selectedTimezone,
+        activeIndicators,
+      },
+    }),
+    [
+      script,
+      activeSavedScriptId,
+      currentStrategyDisplayName,
+      settings,
+      activePair,
+      timeframe,
+      historyLimit,
+      showVolume,
+      showIndicators,
+      showMarkers,
+      showForexSessions,
+      selectedTimezone,
+      activeIndicators,
+    ]
+  );
+
+  const handleCreateWorkspaceProfile = useCallback(
+    (name: string) => {
+      const now = Date.now();
+      const snapshot = buildCurrentProfileSnapshot();
+      const created: WorkspaceProfile = {
+        id: generateProfileId(),
+        name: sanitizeProfileName(name),
+        createdAtMs: now,
+        updatedAtMs: now,
+        ...snapshot,
+      };
+      setWorkspaceProfiles((prev) => [created, ...prev]);
+      setActiveProfileId(created.id);
+    },
+    [buildCurrentProfileSnapshot]
+  );
+
+  const handleLoadWorkspaceProfile = useCallback(
+    (profile: WorkspaceProfile) => {
+      const cleanPair = sanitizeActivePair(profile.chart.activePair);
+      const cleanSettings = sanitizeSettings(profile.strategy.settings, DEFAULT_SETTINGS);
+      const cleanCode = sanitizeScriptCode(profile.strategy.script);
+      const nextHistory =
+        !hasPremiumAccess && profile.chart.historyLimit > 5000
+          ? 5000
+          : profile.chart.historyLimit;
+
+      setActivePair(cleanPair);
+      setTimeframe(profile.chart.timeframe);
+      setHistoryLimit(nextHistory);
+      setShowVolume(profile.chart.showVolume);
+      setShowIndicators(profile.chart.showIndicators);
+      setShowMarkers(profile.chart.showMarkers);
+      setShowForexSessions(profile.chart.showForexSessions);
+      setSelectedTimezone(profile.chart.selectedTimezone || 'local');
+      setActiveIndicators(profile.chart.activeIndicators);
+
+      setSettings(cleanSettings);
+      setScript(cleanCode);
+      setAppliedScript(cleanCode);
+      setActiveSavedScriptId(profile.strategy.activeScriptId || null);
+      setActiveProfileId(profile.id);
+    },
+    [hasPremiumAccess]
+  );
+
+  const handleUpdateWorkspaceProfile = useCallback(
+    (profileId: string) => {
+      const now = Date.now();
+      const snapshot = buildCurrentProfileSnapshot();
+      setWorkspaceProfiles((prev) =>
+        prev
+          .map((p) =>
+            p.id === profileId
+              ? {
+                  ...p,
+                  updatedAtMs: now,
+                  ...snapshot,
+                }
+              : p
+          )
+          .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+      );
+      setActiveProfileId(profileId);
+    },
+    [buildCurrentProfileSnapshot]
+  );
+
+  const handleRenameWorkspaceProfile = useCallback((profileId: string, newName: string) => {
+    const cleanName = sanitizeProfileName(newName);
+    const now = Date.now();
+    setWorkspaceProfiles((prev) =>
+      prev.map((p) => (p.id === profileId ? { ...p, name: cleanName, updatedAtMs: now } : p))
+    );
+  }, []);
+
+  const handleDeleteWorkspaceProfile = useCallback((profileId: string) => {
+    setWorkspaceProfiles((prev) => prev.filter((p) => p.id !== profileId));
+    setActiveProfileId((cur) => (cur === profileId ? null : cur));
+  }, []);
+
+  const handleExportProfilesBackup = useCallback(() => {
+    const payload = buildProfilesBackupPayload(scopeKey, workspaceProfiles);
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ethlab-profiles-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }, [scopeKey, workspaceProfiles]);
+
+  const handleImportProfilesBackup = useCallback(
+    async (file: File): Promise<{ importedCount: number }> => {
+      const text = await file.text();
+      const parsed = parseProfilesBackupPayload(text, STRATEGY_PRESETS[0].code, DEFAULT_SETTINGS);
+      if (parsed.length === 0) {
+        throw new Error('هیچ پروفایل معتبری داخل این فایل یافت نشد.');
+      }
+      setWorkspaceProfiles((prev) => mergeProfilesLists(prev, parsed));
+      return { importedCount: parsed.length };
+    },
+    []
+  );
+
   const handleNavJump = (tab: PanelTab) => {
     setActiveTab(tab);
     panelSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -2777,11 +3229,11 @@ export default function App() {
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
       void requestBrowserNotificationPermission().then((perm) => {
         if (perm === 'granted') {
-          triggerBrowserNotification(`ETHLab — ${activePair.displayPair}`, msg);
+          triggerBrowserNotification(`${siteBrandName} — ${activePair.displayPair}`, msg);
         }
       });
     } else {
-      triggerBrowserNotification(`ETHLab — ${activePair.displayPair}`, msg);
+      triggerBrowserNotification(`${siteBrandName} — ${activePair.displayPair}`, msg);
     }
     const toastId = `toast_test_${Date.now()}`;
     setTriggeredAlertToasts((prev) => [
@@ -3126,7 +3578,7 @@ export default function App() {
           className="text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
           style={{ fontFamily: 'var(--font-display)' }}
         >
-          ETHLab
+          {siteBrandName}
         </a>
 
         <nav className="hidden xl:flex items-center gap-4 text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -3276,7 +3728,7 @@ export default function App() {
             <AccessCountdownTimer
               accessStatus={accessStatus}
               onClick={() => {
-                if (!hasPremiumAccess) setUpgradePromptFeature('امکانات پرمیوم ETHLab');
+                if (!hasPremiumAccess) setUpgradePromptFeature(`امکانات پرمیوم ${siteBrandName}`);
               }}
               onExpired={() => void refreshAccessStatus()}
             />
@@ -3679,6 +4131,27 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={() => setIsProfilesModalOpen(true)}
+                title="ذخیره و بارگذاری نامحدود پروفایل‌های تنظیمات استراتژی و چارت برای این اکانت"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isProfilesModalOpen || activeWorkspaceProfile
+                    ? 'border-blue-500/60 bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
+                    : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-blue-500/45 hover:text-blue-600 dark:hover:text-blue-400'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span className="max-w-[120px] truncate">
+                  {activeWorkspaceProfile ? activeWorkspaceProfile.name : 'پروفایل‌ها'}
+                </span>
+                {workspaceProfiles.length > 0 && (
+                  <span className="font-mono-num text-[11px] font-semibold">
+                    ({workspaceProfiles.length})
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
                 onClick={handleToggleBarReplay}
                 title="پخش کندل‌به‌کندل چارت و بکتست زنده (Bar Replay)"
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
@@ -3759,9 +4232,10 @@ export default function App() {
               )}
 
               <select
+                dir="ltr"
                 value={selectedTimezone}
                 onChange={(e) => setSelectedTimezone(e.target.value)}
-                title="انتخاب منطقه زمانی (Timezone) برای نمایش ساعت‌ها روی چارت"
+                title="Timezone"
                 className="px-2 py-1.5 text-xs rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200 font-medium"
               >
                 {TIMEZONES.map((tz) => (
@@ -3857,7 +4331,7 @@ export default function App() {
           latestTick={replayActive ? null : latestTick}
           plots={liveStrategyPreviewPlots ?? chartBacktestResult?.plots ?? []}
           markers={chartBacktestResult?.markers ?? []}
-          liveRiskLevels={chartBacktestResult?.liveRiskLevels ?? null}
+          liveRiskLevels={settings.showRiskLevelsOnChart === true ? (chartBacktestResult?.liveRiskLevels ?? null) : null}
           replayControl={replayControl}
           showVolume={showVolume}
           showIndicators={showIndicators}
@@ -3959,6 +4433,10 @@ export default function App() {
               if (!requireFeatureAccess('strategy_settings', 'تنظیمات استراتژی و پارامترها')) return;
               setIsFloatingStrategySettingsOpen(true);
             }}
+            onOpenScriptCatalog={() => setIsFloatingScriptCatalogOpen((v) => !v)}
+            catalogScripts={publishedCatalogScripts}
+            activeCatalogScriptId={activeCatalogScriptId}
+            onSelectCatalogScript={handleSelectCatalogScript}
           />
         </div>
       </main>
@@ -4005,9 +4483,15 @@ export default function App() {
           isOpen={isAdminModalOpen}
           onClose={() => setIsAdminModalOpen(false)}
           onAccessUpdated={() => void refreshAccessStatus()}
+          onSiteSettingsUpdated={(saved) => {
+            setSiteSettings(saved);
+            applySiteSeoToDocument(saved);
+          }}
+          onCatalogUpdated={() => void refreshPineCatalog()}
           onLoadScript={(code) => {
             setEditingPineIndicatorId(null);
             setActiveSavedScriptId(null);
+            setActiveCatalogScriptId(null);
             setScript(code);
             setAppliedScript(code);
             setSaveError(null);
@@ -4079,6 +4563,31 @@ export default function App() {
           if (!requireFeatureAccess('strategy_settings', 'تنظیمات استراتژی و پارامترها')) return;
           setIsFloatingStrategySettingsOpen(true);
         }}
+        catalogScripts={publishedCatalogScripts}
+        activeCatalogScriptId={activeCatalogScriptId}
+        onSelectCatalogScript={handleSelectCatalogScript}
+      />
+
+      {/* Draggable Non-Closing Floating Strategy & Indicator Catalog Window (Free, VIP, Indicators & Personal) */}
+      <FloatingScriptCatalogModal
+        open={isFloatingScriptCatalogOpen}
+        onClose={() => setIsFloatingScriptCatalogOpen(false)}
+        isDark={isDark}
+        isGuestLocked={isGuest}
+        activePresetId={activePresetId}
+        onSelectPreset={handleSelectPreset}
+        catalogScripts={publishedCatalogScripts}
+        activeCatalogScriptId={activeCatalogScriptId}
+        onSelectCatalogScript={handleSelectCatalogScript}
+        savedScripts={savedScripts}
+        activeSavedScriptId={activeSavedScriptId}
+        onSelectSavedScript={handleSelectSavedScript}
+        onRenameSavedScript={handleRenameSavedScript}
+        onDeleteSavedScript={handleDeleteSavedScript}
+        onNewBlankScript={handleNewBlankScript}
+        activeIndicators={activeIndicators}
+        onToggleIndicator={handleToggleIndicator}
+        result={activeResult}
       />
 
       {/* Draggable Floating Pine Strategy Settings (Auto-Detected Intervals + Live Backtest + Alerts/Exchange) */}
@@ -4094,6 +4603,7 @@ export default function App() {
         onScriptChange={setScript}
         strategyName={
           activeSavedScript?.name ||
+          publishedCatalogScripts.find((s) => s.id === activeCatalogScriptId)?.name ||
           STRATEGY_PRESETS.find((p) => p.id === activePresetId)?.name ||
           extractStrategyNameFromPine(script)
         }
@@ -4102,6 +4612,9 @@ export default function App() {
         savedScripts={savedScripts}
         activeSavedScriptId={activeSavedScriptId}
         onSelectSavedScript={handleSelectSavedScript}
+        catalogScripts={publishedCatalogScripts}
+        activeCatalogScriptId={activeCatalogScriptId}
+        onSelectCatalogScript={handleSelectCatalogScript}
         onSavePermanent={async () => {
           await handleSaveScript({
             name: activeSavedScript?.name || extractStrategyNameFromPine(script),
@@ -4134,6 +4647,46 @@ export default function App() {
           setAlertDraftNonce((n) => n + 1);
           setIsPriceAlertModalOpen(true);
         }}
+        walletAddress={connectedWallet?.address ?? null}
+        hasPremium={hasPremiumAccess}
+        isOptimizerVipLocked={isFeatureVip('strategy_optimizer') && !hasPremiumAccess}
+        onRequireOptimizerAccess={() =>
+          requireFeatureAccess('strategy_optimizer', 'بهینه‌ساز خودکار پارامترهای استراتژی (سرور)')
+        }
+        onRequireVipForCandles={() =>
+          setUpgradePromptFeature('تست بهینه‌ساز بیش از ۵٬۰۰۰ کندل (تا ۳٬۰۰۰٬۰۰۰ کندل VIP)')
+        }
+        onOpenProfiles={() => setIsProfilesModalOpen(true)}
+        profilesCount={workspaceProfiles.length}
+      />
+
+      {/* Unlimited Per-Account Strategy & Chart Profiles Modal */}
+      <WorkspaceProfilesModal
+        open={isProfilesModalOpen}
+        isDark={isDark}
+        accountLabel={
+          serverUser?.email ||
+          user?.email ||
+          (connectedWallet?.address ? truncateAddress(connectedWallet.address) : 'مهمان (لوکال)')
+        }
+        profiles={workspaceProfiles}
+        activeProfileId={activeProfileId}
+        currentSummary={{
+          pairLabel: activePair.displayPair,
+          timeframe,
+          strategyName: currentStrategyDisplayName,
+          indicatorsCount: activeIndicators.length,
+          settings,
+          activePair,
+        }}
+        onClose={() => setIsProfilesModalOpen(false)}
+        onCreateProfile={handleCreateWorkspaceProfile}
+        onLoadProfile={handleLoadWorkspaceProfile}
+        onUpdateProfileFromCurrent={handleUpdateWorkspaceProfile}
+        onRenameProfile={handleRenameWorkspaceProfile}
+        onDeleteProfile={handleDeleteWorkspaceProfile}
+        onExportBackup={handleExportProfilesBackup}
+        onImportBackupFile={handleImportProfilesBackup}
       />
 
       {/* Draggable Floating 24/7 Price, Oscillator & Pine Script Alert Window */}

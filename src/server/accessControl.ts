@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type { Express, NextFunction, Request, Response } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import {
@@ -21,16 +21,37 @@ import {
   updateManagedApi,
 } from './apiRegistry.ts';
 import {
+  createFullSiteBackup,
   createServerBackup,
   listServerBackups,
+  restoreFullSiteBackupById,
+  restoreFullSiteBackupFromBuffer,
   restoreServerBackup,
+  getBackupFileForDownload,
   getBackupPayloadById,
   deleteServerBackup,
+  getPublicBackupSettings,
   loadBackupSettings,
   saveBackupSettings,
+  updateTelegramBackupConfig,
+  testTelegramBackupBot,
+  sendBackupToTelegram,
   initScheduledBackups,
   type SiteBackupPayload,
 } from './backupStore.ts';
+import {
+  getSiteSettings,
+  initSiteSettingsStore,
+  reloadSiteSettingsFromDisk,
+  updateSiteSettings,
+} from './siteSettingsStore.ts';
+import {
+  cancelDeployJob,
+  getDeployJobStatus,
+  listRecentDeployJobs,
+  startSshDeployJob,
+  testSshConnection,
+} from './sshDeployer.ts';
 import type {
   AccessGrantReason,
   AdminDashboardPayload,
@@ -43,6 +64,8 @@ import type {
   SiteFeatureCategory,
   SiteFeatureGateItem,
   SiteFeatureId,
+  SiteSeoSettings,
+  SshDeployConfigInput,
   SiteFeaturePolicyPayload,
   TokenGateChainOption,
   UserAccessStatus,
@@ -192,6 +215,13 @@ const SITE_FEATURE_CATALOG: SiteFeatureDefinition[] = [
     description: 'پنجره تنظیمات سریع حد سود، حد ضرر و استاپ تریل روی چارت',
     category: 'chart',
     defaultAccess: 'free',
+  },
+  {
+    id: 'strategy_optimizer',
+    label: 'بهینه‌ساز خودکار پارامترهای استراتژی (سرور)',
+    description: 'تست خودکار تصادفی بدون تکرار پارامترها روی سرور برای یافتن بهترین سود، وین‌ریت یا ضریب سود به‌همراه خروجی اکسل',
+    category: 'backtest',
+    defaultAccess: 'vip',
   },
   {
     id: 'bar_replay',
@@ -613,6 +643,7 @@ export function registerAccessControlRoutes(
 ): AccessControlHandle {
   initApiRegistry(cacheDir);
   initScheduledBackups();
+  initSiteSettingsStore(cacheDir);
   const accessDir = path.resolve(cacheDir, 'access');
   const stateFile = path.resolve(accessDir, 'state.json');
   fs.mkdirSync(accessDir, { recursive: true });
@@ -1891,12 +1922,12 @@ export function registerAccessControlRoutes(
   }, (req: Request, res: Response) => {
     res.json({
       ok: true,
-      settings: loadBackupSettings(),
+      settings: getPublicBackupSettings(),
       backups: listServerBackups(),
     });
   });
 
-  // POST /api/admin/backups/create
+  // POST /api/admin/backups/create (Data-only JSON backup)
   app.post('/api/admin/backups/create', (req, res, next) => {
     void requireAdmin(req, res, next);
   }, (req: Request, res: Response) => {
@@ -1905,12 +1936,32 @@ export function registerAccessControlRoutes(
     res.json({
       ok: true,
       backup: created,
-      settings: loadBackupSettings(),
+      settings: getPublicBackupSettings(),
       backups: listServerBackups(),
     });
   });
 
-  // POST /api/admin/backups/restore
+  // POST /api/admin/backups/create-full (Full site backup: ALL files + ALL server data in .tar.gz)
+  app.post('/api/admin/backups/create-full', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { label?: string };
+      const created = await createFullSiteBackup(typeof body?.label === 'string' ? body.label : undefined);
+      res.json({
+        ok: true,
+        backup: created,
+        settings: getPublicBackupSettings(),
+        backups: listServerBackups(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'خطا در ایجاد بکاپ کامل کل سایت.',
+      });
+    }
+  });
+
+  // POST /api/admin/backups/restore (Restore JSON data backup from server ID or uploaded JSON payload)
   app.post('/api/admin/backups/restore', (req, res, next) => {
     void requireAdmin(req, res, next);
   }, (req: Request, res: Response) => {
@@ -1933,49 +1984,199 @@ export function registerAccessControlRoutes(
       return;
     }
 
-    res.json({ ok: true, message: 'بکاپ با موفقیت بازنشانی شد.' });
+    state = loadState();
+    reloadSiteSettingsFromDisk();
+    res.json({ ok: true, message: 'بکاپ دیتا با موفقیت بازنشانی شد.' });
   });
 
-  // GET /api/admin/backups/:id/download
+  // POST /api/admin/backups/restore-full (Restore full-site .tar.gz backup by server backup ID)
+  app.post('/api/admin/backups/restore-full', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { backupId?: string };
+      const backupId = typeof body?.backupId === 'string' ? body.backupId.trim() : '';
+      if (!backupId) {
+        res.status(400).json({ error: 'شناسه بکاپ کامل ارسال نشده است.' });
+        return;
+      }
+      const { restoredFiles } = await restoreFullSiteBackupById(backupId);
+      state = loadState();
+      reloadSiteSettingsFromDisk();
+      res.json({
+        ok: true,
+        restoredFiles,
+        message: `بکاپ کامل سایت (${restoredFiles} فایل + کل دیتا) با موفقیت بازنشانی شد.`,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'خطا در بازنشانی بکاپ کامل سایت.',
+      });
+    }
+  });
+
+  // POST /api/admin/backups/restore-full-upload (Restore uploaded .tar.gz full-site archive from browser or Drive)
+  app.post(
+    '/api/admin/backups/restore-full-upload',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    express.raw({
+      type: ['application/gzip', 'application/x-gzip', 'application/octet-stream'],
+      limit: '100mb',
+    }),
+    async (req: Request, res: Response) => {
+      try {
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          res.status(400).json({ error: 'فایل بکاپ کامل (.tar.gz) دریافت نشد.' });
+          return;
+        }
+        const { restoredFiles } = await restoreFullSiteBackupFromBuffer(req.body);
+        state = loadState();
+        reloadSiteSettingsFromDisk();
+        res.json({
+          ok: true,
+          restoredFiles,
+          message: `بکاپ کامل کل سایت (${restoredFiles} فایل + دیتا) با موفقیت بازنشانی شد.`,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'خطا در بازنشانی فایل بکاپ کامل.',
+        });
+      }
+    }
+  );
+
+  // GET /api/admin/backups/:id/download (Supports BOTH .json data backups and .tar.gz full site backups)
   app.get('/api/admin/backups/:id/download', (req, res, next) => {
     void requireAdmin(req, res, next);
   }, (req: Request, res: Response) => {
-    const backupId = req.params.id;
-    const payload = getBackupPayloadById(backupId);
-    if (!payload) {
+    const backupId = String(req.params.id || '');
+    const fileInfo = getBackupFileForDownload(backupId);
+    if (!fileInfo) {
       res.status(404).json({ error: 'فایل بکاپ پیدا نشد.' });
       return;
     }
-    res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Content-Disposition', `attachment; filename="${backupId}.json"`);
-    res.send(JSON.stringify(payload, null, 2));
+    res.setHeader('Content-Type', fileInfo.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${fileInfo.filename}"`);
+    res.sendFile(fileInfo.filePath);
   });
 
   // PUT /api/admin/backups/settings
   app.put('/api/admin/backups/settings', (req, res, next) => {
     void requireAdmin(req, res, next);
   }, (req: Request, res: Response) => {
-    const body = req.body as { frequency?: unknown; autoDriveSync?: unknown };
-    const current = loadBackupSettings();
-    if (['disabled', '1h', '6h', '24h', '7d'].includes(body.frequency as string)) {
-      current.frequency = body.frequency as any;
+    try {
+      const body = req.body as {
+        frequency?: unknown;
+        autoDriveSync?: unknown;
+        backupMode?: unknown;
+        autoTelegramSync?: unknown;
+        telegramChatId?: unknown;
+        telegramBotToken?: unknown;
+        clearTelegramBotToken?: unknown;
+      };
+      const current = loadBackupSettings();
+      if (['disabled', '1h', '6h', '24h', '7d'].includes(body.frequency as string)) {
+        current.frequency = body.frequency as any;
+      }
+      if (typeof body.autoDriveSync === 'boolean') {
+        current.autoDriveSync = body.autoDriveSync;
+      }
+      if (body.backupMode === 'full' || body.backupMode === 'data') {
+        current.backupMode = body.backupMode;
+      }
+      saveBackupSettings(current);
+
+      const updatedPublic = updateTelegramBackupConfig({
+        autoTelegramSync: typeof body.autoTelegramSync === 'boolean' ? body.autoTelegramSync : undefined,
+        telegramChatId: typeof body.telegramChatId === 'string' ? body.telegramChatId : undefined,
+        telegramBotToken: typeof body.telegramBotToken === 'string' ? body.telegramBotToken : undefined,
+        clearTelegramBotToken: body.clearTelegramBotToken === true,
+      });
+
+      res.json({
+        ok: true,
+        settings: updatedPublic,
+        backups: listServerBackups(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'تنظیمات پشتیبان‌گیری نامعتبر است.',
+      });
     }
-    if (typeof body.autoDriveSync === 'boolean') {
-      current.autoDriveSync = body.autoDriveSync;
+  });
+
+  // POST /api/admin/backups/telegram/test (Admin-only Telegram Backup Bot test message)
+  app.post('/api/admin/backups/telegram/test', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, async (req: Request, res: Response) => {
+    const body = (req.body || {}) as { botToken?: unknown; chatId?: unknown };
+    const result = await testTelegramBackupBot(
+      typeof body.botToken === 'string' ? body.botToken : undefined,
+      typeof body.chatId === 'string' ? body.chatId : undefined
+    );
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || 'تست اتصال ربات تلگرام ناموفق بود.' });
+      return;
     }
-    saveBackupSettings(current);
-    res.json({
-      ok: true,
-      settings: current,
-      backups: listServerBackups(),
-    });
+    res.json({ ok: true, message: 'پیام تست با موفقیت به ربات بکاپ تلگرام ارسال شد.' });
+  });
+
+  // POST /api/admin/backups/telegram/send (Admin-only send existing or fresh backup file to Telegram Bot)
+  app.post('/api/admin/backups/telegram/send', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { backupId?: unknown; mode?: unknown };
+      let targetBackupId =
+        typeof body.backupId === 'string' && body.backupId.trim() ? body.backupId.trim() : '';
+
+      if (!targetBackupId) {
+        if (body.mode === 'full') {
+          const created = await createFullSiteBackup(
+            `Telegram Full Backup - ${new Date().toLocaleString()}`
+          );
+          targetBackupId = created.id;
+        } else {
+          const created = createServerBackup(
+            `Telegram Data Backup - ${new Date().toLocaleString()}`
+          );
+          targetBackupId = created.id;
+        }
+      }
+
+      const sendRes = await sendBackupToTelegram(targetBackupId);
+      if (!sendRes.ok) {
+        res.status(400).json({
+          error: sendRes.error || 'ارسال بکاپ به ربات تلگرام ناموفق بود.',
+          settings: getPublicBackupSettings(),
+          backups: listServerBackups(),
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        filename: sendRes.filename,
+        sizeBytes: sendRes.sizeBytes,
+        settings: getPublicBackupSettings(),
+        backups: listServerBackups(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'خطا در ایجاد یا ارسال بکاپ به تلگرام.',
+        settings: getPublicBackupSettings(),
+        backups: listServerBackups(),
+      });
+    }
   });
 
   // DELETE /api/admin/backups/:id
   app.delete('/api/admin/backups/:id', (req, res, next) => {
     void requireAdmin(req, res, next);
   }, (req: Request, res: Response) => {
-    const backupId = req.params.id;
+    const backupId = String(req.params.id || '');
     const success = deleteServerBackup(backupId);
     if (!success) {
       res.status(404).json({ error: 'فایل بکاپ سرور پیدا نشد یا حذف ناموفق بود.' });
@@ -1983,6 +2184,115 @@ export function registerAccessControlRoutes(
     }
     res.json({ ok: true, backups: listServerBackups() });
   });
+
+  // GET /api/site-settings (Public Site Name & Google SEO Meta Settings)
+  app.get('/api/site-settings', (_req: Request, res: Response) => {
+    res.json({ ok: true, settings: getSiteSettings() });
+  });
+
+  // PUT /api/admin/site-settings/seo (Admin-only update Site Name & Google SEO Meta)
+  app.put(
+    '/api/admin/site-settings/seo',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    (req: Request, res: Response) => {
+      const body = req.body as Partial<SiteSeoSettings>;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ error: 'داده‌های تنظیمات سایت نامعتبر است.' });
+        return;
+      }
+      if (typeof body.siteName === 'string' && !body.siteName.trim()) {
+        res.status(400).json({ error: 'نام سایت نمی‌تواند خالی باشد.' });
+        return;
+      }
+      const updated = updateSiteSettings(body);
+      res.json({ ok: true, settings: updated });
+    }
+  );
+
+  // POST /api/admin/deploy/test-ssh (Admin-only test Linux SSH connectivity & DNS)
+  app.post(
+    '/api/admin/deploy/test-ssh',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    async (req: Request, res: Response) => {
+      try {
+        const result = await testSshConnection(req.body as SshDeployConfigInput);
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'خطا در تست اتصال SSH',
+        });
+      }
+    }
+  );
+
+  // POST /api/admin/deploy/start (Admin-only start automated Linux SSH deployment)
+  app.post(
+    '/api/admin/deploy/start',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    async (req: Request, res: Response) => {
+      try {
+        const job = await startSshDeployJob(req.body as SshDeployConfigInput);
+        res.json({ ok: true, job });
+      } catch (err) {
+        res.status(400).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'خطا در شروع نصب خودکار روی سرور',
+        });
+      }
+    }
+  );
+
+  // GET /api/admin/deploy/jobs (Admin-only list recent deployment jobs)
+  app.get(
+    '/api/admin/deploy/jobs',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    (_req: Request, res: Response) => {
+      res.json({ ok: true, jobs: listRecentDeployJobs() });
+    }
+  );
+
+  // GET /api/admin/deploy/status/:jobId (Admin-only get live deployment job status & logs)
+  app.get(
+    '/api/admin/deploy/status/:jobId',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    (req: Request, res: Response) => {
+      const jobId = String(req.params.jobId || '').trim();
+      const job = getDeployJobStatus(jobId);
+      if (!job) {
+        res.status(404).json({ error: 'شناسه عملیات نصب یافت نشد.' });
+        return;
+      }
+      res.json({ ok: true, job });
+    }
+  );
+
+  // POST /api/admin/deploy/cancel/:jobId (Admin-only cancel running deployment job)
+  app.post(
+    '/api/admin/deploy/cancel/:jobId',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    (req: Request, res: Response) => {
+      const jobId = String(req.params.jobId || '').trim();
+      const job = cancelDeployJob(jobId);
+      if (!job) {
+        res.status(404).json({ error: 'شناسه عملیات نصب یافت نشد.' });
+        return;
+      }
+      res.json({ ok: true, job });
+    }
+  );
 
   // POST /api/admin/wallets/recheck
   app.post('/api/admin/wallets/recheck', (req, res, next) => {

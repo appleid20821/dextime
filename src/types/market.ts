@@ -93,6 +93,7 @@ export interface Ticker24h {
 
 export type TrailingStopType = 'percent' | 'atr' | 'swing' | 'step' | 'parabolic';
 export type PositionSizeMode = 'percent' | 'fixed_usd';
+export type TradeDirection = 'both' | 'long_only' | 'short_only';
 
 export interface BacktestSettings {
   initialCapital: number;
@@ -104,6 +105,8 @@ export interface BacktestSettings {
   stopLossPct: number; // 0 = disabled
   takeProfitPct: number; // 0 = disabled
   allowShort: boolean;
+  tradeDirection?: TradeDirection; // 'both' | 'long_only' | 'short_only'
+  reverseSignals?: boolean; // invert Long <-> Short entries
   // Independent toggles & advanced Trailing Stop configuration
   stopLossEnabled?: boolean;
   takeProfitEnabled?: boolean;

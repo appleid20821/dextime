@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   Bell,
   BellRing,
   Check,
@@ -10,6 +11,8 @@ import {
   EyeOff,
   Globe,
   GripHorizontal,
+  Layers,
+  Lock,
   Minus,
   Play,
   Plus,
@@ -19,6 +22,7 @@ import {
   Server,
   Shield,
   SlidersHorizontal,
+  Sparkles,
   TrendingUp,
   Volume2,
   Webhook,
@@ -34,6 +38,7 @@ import type {
   TrailingStopType,
 } from '../types/market';
 import type { SavedPineScript } from '../lib/userStorage';
+import type { PineCatalogScript } from '../types/access';
 import { STRATEGY_PRESETS } from '../lib/presets';
 import {
   extractPineParameters,
@@ -59,11 +64,12 @@ import {
 import { getPineSignalLabelFa, type PineSignalFilter } from '../lib/alertEvaluators';
 import type { CreateAlertInput } from './FloatingPriceAlertModal';
 import { formatAssetPrice } from '../lib/format';
+import { StrategyOptimizerTab } from './StrategyOptimizerTab';
 
 const OPACITY_KEY = 'ethlab_floating_pine_settings_opacity_v1';
 const ALERT_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
 
-type StrategyFloatTab = 'params' | 'alerts';
+type StrategyFloatTab = 'params' | 'optimizer' | 'alerts';
 
 interface FloatingPineStrategyModalProps {
   open: boolean;
@@ -82,6 +88,9 @@ interface FloatingPineStrategyModalProps {
   savedScripts: SavedPineScript[];
   activeSavedScriptId: string | null;
   onSelectSavedScript: (saved: SavedPineScript) => void;
+  catalogScripts?: PineCatalogScript[];
+  activeCatalogScriptId?: string | null;
+  onSelectCatalogScript?: (script: PineCatalogScript) => void;
   onSavePermanent: () => Promise<void> | void;
   isSavingScript: boolean;
   saveStatus: 'saved' | 'unsaved' | 'saving' | 'just_saved';
@@ -102,6 +111,14 @@ interface FloatingPineStrategyModalProps {
   onAddAlert: (input: CreateAlertInput) => Promise<{ ok: boolean; error?: string }>;
   onTestBrowserAlert: () => void;
   onOpenFullAlertChannels: () => void;
+  // Server-side Strategy Optimizer access control
+  walletAddress?: string | null;
+  hasPremium?: boolean;
+  isOptimizerVipLocked?: boolean;
+  onRequireOptimizerAccess?: () => boolean;
+  onRequireVipForCandles?: () => void;
+  onOpenProfiles?: () => void;
+  profilesCount?: number;
 }
 
 function readOpacity(): number {
@@ -131,6 +148,9 @@ export function FloatingPineStrategyModal({
   savedScripts,
   activeSavedScriptId,
   onSelectSavedScript,
+  catalogScripts = [],
+  activeCatalogScriptId = null,
+  onSelectCatalogScript,
   onSavePermanent,
   isSavingScript,
   saveStatus,
@@ -149,6 +169,13 @@ export function FloatingPineStrategyModal({
   onAddAlert,
   onTestBrowserAlert,
   onOpenFullAlertChannels,
+  walletAddress = null,
+  hasPremium = false,
+  isOptimizerVipLocked = false,
+  onRequireOptimizerAccess,
+  onRequireVipForCandles,
+  onOpenProfiles,
+  profilesCount = 0,
 }: FloatingPineStrategyModalProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<StrategyFloatTab>('params');
@@ -677,6 +704,21 @@ export function FloatingPineStrategyModal({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {onOpenProfiles && (
+            <button
+              type="button"
+              onClick={onOpenProfiles}
+              title="مدیریت پروفایل‌های استراتژی و چارت"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[10.5px] font-bold transition-colors cursor-pointer ${
+                isDark
+                  ? 'border-blue-500/40 bg-blue-500/12 text-blue-300 hover:bg-blue-500/20'
+                  : 'border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100'
+              }`}
+            >
+              <Layers className="w-3 h-3" />
+              <span>پروفایل‌ها{profilesCount > 0 ? ` (${profilesCount})` : ''}</span>
+            </button>
+          )}
           <label
             title={`شفافیت پنجره: ${opacityPct}%`}
             className={`hidden sm:flex items-center gap-1 text-[10px] ${
@@ -792,14 +834,14 @@ export function FloatingPineStrategyModal({
 
       {/* Tabs */}
       <div
-        className={`grid grid-cols-2 border-b shrink-0 text-[11.5px] font-semibold ${
+        className={`grid grid-cols-3 border-b shrink-0 text-[11px] font-semibold ${
           isDark ? 'border-slate-800/90 bg-slate-950/35' : 'border-slate-200 bg-slate-50/80'
         }`}
       >
         <button
           type="button"
           onClick={() => setTab('params')}
-          className={`py-2 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+          className={`py-2 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
             tab === 'params'
               ? isDark
                 ? 'border-emerald-400 text-emerald-300 bg-emerald-500/5'
@@ -809,14 +851,32 @@ export function FloatingPineStrategyModal({
                 : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
-          <SlidersHorizontal className="w-3.5 h-3.5" />
-          تنظیمات و اینتروال‌ها ({detectedParams.length})
+          <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+          <span>تنظیمات ({detectedParams.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setTab('optimizer')}
+          className={`py-2 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+            tab === 'optimizer'
+              ? isDark
+                ? 'border-blue-400 text-blue-300 bg-blue-500/10'
+                : 'border-blue-600 text-blue-700 bg-blue-50/80'
+              : isDark
+                ? 'border-transparent text-slate-400 hover:text-slate-200'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+          <span>بهینه‌ساز خودکار</span>
+          {isOptimizerVipLocked && <Lock className="w-3 h-3 text-amber-500 shrink-0" />}
         </button>
 
         <button
           type="button"
           onClick={() => setTab('alerts')}
-          className={`py-2 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+          className={`py-2 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
             tab === 'alerts'
               ? isDark
                 ? 'border-amber-400 text-amber-300 bg-amber-500/5'
@@ -826,8 +886,8 @@ export function FloatingPineStrategyModal({
                 : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
-          <BellRing className="w-3.5 h-3.5" />
-          آلارم و صرافی (تست)
+          <BellRing className="w-3.5 h-3.5 shrink-0" />
+          <span>آلارم و صرافی</span>
         </button>
       </div>
 
@@ -838,7 +898,13 @@ export function FloatingPineStrategyModal({
             {/* Quick Strategy Selector + Open Code Editor */}
             <div className="flex items-center gap-2">
               <select
-                value={activeSavedScriptId ? `saved:${activeSavedScriptId}` : `preset:${activePresetId}`}
+                value={
+                  activeSavedScriptId
+                    ? `saved:${activeSavedScriptId}`
+                    : activeCatalogScriptId
+                      ? `catalog:${activeCatalogScriptId}`
+                      : `preset:${activePresetId}`
+                }
                 onChange={(e) => {
                   const val = e.target.value;
                   if (val.startsWith('saved:')) {
@@ -846,6 +912,14 @@ export function FloatingPineStrategyModal({
                     if (found) {
                       onSelectSavedScript(found);
                       setBaselineScript(found.code);
+                    }
+                  } else if (val.startsWith('catalog:')) {
+                    const found = catalogScripts.find((s) => `catalog:${s.id}` === val);
+                    if (found && onSelectCatalogScript) {
+                      onSelectCatalogScript(found);
+                      if (!found.locked && found.code.trim()) {
+                        setBaselineScript(found.code);
+                      }
                     }
                   } else if (val.startsWith('preset:')) {
                     const found = STRATEGY_PRESETS.find((p) => `preset:${p.id}` === val);
@@ -857,6 +931,28 @@ export function FloatingPineStrategyModal({
                 }}
                 className={`flex-1 px-2.5 py-1.5 rounded-lg border text-[11.5px] font-semibold outline-none ${inputBaseClass}`}
               >
+                {catalogScripts.some((s) => s.accessTier === 'free') && (
+                  <optgroup label="استراتژی‌ها و اسکریپت‌های منتشرشده (رایگان)">
+                    {catalogScripts
+                      .filter((s) => s.accessTier === 'free')
+                      .map((sc) => (
+                        <option key={sc.id} value={`catalog:${sc.id}`}>
+                          {`[v${sc.pineVersion}] ${sc.name} (رایگان)`}
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
+                {catalogScripts.some((s) => s.accessTier === 'vip') && (
+                  <optgroup label="استراتژی‌ها و اسکریپت‌های منتشرشده (VIP)">
+                    {catalogScripts
+                      .filter((s) => s.accessTier === 'vip')
+                      .map((sc) => (
+                        <option key={sc.id} value={`catalog:${sc.id}`}>
+                          {`[v${sc.pineVersion}] ${sc.locked ? '🔒 ' : '👑 '}${sc.name} (VIP)`}
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
                 {savedScripts.length > 0 && (
                   <optgroup label="استراتژی‌های ذخیره‌شده شما">
                     {savedScripts.map((s) => (
@@ -948,7 +1044,7 @@ export function FloatingPineStrategyModal({
                   : settings.takeProfitPct > 0;
               const trailOn = Boolean(settings.trailingStopEnabled);
               const trailType: TrailingStopType = settings.trailingStopType ?? 'percent';
-              const showRiskOnChart = settings.showRiskLevelsOnChart !== false;
+              const showRiskOnChart = settings.showRiskLevelsOnChart === true;
               const liveRisk = result?.liveRiskLevels ?? null;
 
               const trailTypeOptions: { id: TrailingStopType; label: string; hint: string }[] = [
@@ -1628,7 +1724,7 @@ export function FloatingPineStrategyModal({
               <div className={`text-[10.5px] font-bold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
                 تنظیمات سریع بکتست زنده
               </div>
-              <div className="grid grid-cols-3 gap-2 items-end">
+              <div className="grid grid-cols-2 gap-2 items-end">
                 <div className="space-y-0.5">
                   <label className={`block text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
                     سرمایه ($)
@@ -1669,16 +1765,99 @@ export function FloatingPineStrategyModal({
                     className={`w-full px-2 py-1 rounded border text-[11.5px] font-mono-num tabular-nums outline-none ${inputBaseClass}`}
                   />
                 </div>
+              </div>
 
-                <label className="flex items-center gap-1.5 pb-1 text-[11px] font-semibold cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={settings.allowShort}
-                    onChange={(e) => onSettingsChange({ ...settings, allowShort: e.target.checked })}
-                    className="accent-emerald-500"
-                  />
-                  <span>معاملات Short</span>
-                </label>
+              {/* Trade Direction Selector: Both / Long Only / Short Only */}
+              <div className="space-y-1 pt-1.5 border-t border-slate-200/70 dark:border-slate-800/80">
+                <div className={`text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                  جهت معاملات مجاز
+                </div>
+                {(() => {
+                  const activeDir =
+                    settings.tradeDirection ?? (settings.allowShort === false ? 'long_only' : 'both');
+                  const options: Array<{ id: 'both' | 'long_only' | 'short_only'; label: string }> = [
+                    { id: 'both', label: 'هر دو (Long & Short)' },
+                    { id: 'long_only', label: 'فقط لانگ (Long)' },
+                    { id: 'short_only', label: 'فقط شورت (Short)' },
+                  ];
+                  return (
+                    <div className="grid grid-cols-3 gap-1">
+                      {options.map((opt) => {
+                        const selected = activeDir === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              onSettingsChange({
+                                ...settings,
+                                tradeDirection: opt.id,
+                                allowShort: opt.id !== 'long_only',
+                              })
+                            }
+                            className={`py-1.5 px-1.5 rounded-md border text-[10.5px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                              selected
+                                ? opt.id === 'long_only'
+                                  ? isDark
+                                    ? 'border-emerald-400/80 bg-emerald-500/15 text-emerald-300'
+                                    : 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                                  : opt.id === 'short_only'
+                                    ? isDark
+                                      ? 'border-rose-400/80 bg-rose-500/15 text-rose-300'
+                                      : 'border-rose-500 bg-rose-50 text-rose-800'
+                                    : isDark
+                                      ? 'border-blue-400/80 bg-blue-500/15 text-blue-300'
+                                      : 'border-blue-500 bg-blue-50 text-blue-800'
+                                : isDark
+                                  ? 'border-slate-700/80 bg-slate-950/60 text-slate-300 hover:border-slate-600'
+                                  : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+
+              <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextReverse = !settings.reverseSignals;
+                    onSettingsChange({
+                      ...settings,
+                      reverseSignals: nextReverse,
+                    });
+                  }}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                    settings.reverseSignals
+                      ? isDark
+                        ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                        : 'border-amber-500 bg-amber-50 text-amber-700'
+                      : isDark
+                        ? 'border-slate-700/80 bg-slate-950/60 text-slate-300 hover:border-amber-500/40'
+                        : 'border-slate-300 bg-white text-slate-700 hover:border-amber-500/40'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />
+                    <span>برعکس کردن معاملات (Long ↔ Short)</span>
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      settings.reverseSignals
+                        ? 'bg-amber-500 text-slate-950'
+                        : isDark
+                          ? 'bg-slate-800 text-slate-400'
+                          : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {settings.reverseSignals ? 'فعال' : 'خاموش'}
+                  </span>
+                </button>
               </div>
             </div>
 
@@ -2185,6 +2364,36 @@ export function FloatingPineStrategyModal({
               )}
             </div>
           </div>
+        )}
+
+        {tab === 'optimizer' && (
+          <StrategyOptimizerTab
+            isDark={isDark}
+            activePair={activePair}
+            activeTimeframe={activeTimeframe}
+            strategyName={strategyName}
+            script={script}
+            detectedParams={detectedParams}
+            settings={settings}
+            onSettingsChange={onSettingsChange}
+            channels={channels}
+            serverTelegramConfigured={serverTelegramConfigured}
+            onOpenTelegramSettings={() => setTab('alerts')}
+            walletAddress={walletAddress}
+            hasPremium={hasPremium}
+            isVipLocked={isOptimizerVipLocked}
+            onRequireAccess={() =>
+              onRequireOptimizerAccess ? onRequireOptimizerAccess() : true
+            }
+            onRequireVipForCandles={() => {
+              if (onRequireVipForCandles) onRequireVipForCandles();
+            }}
+            onApplyOptimizedCode={(nextCode, summaryLabel) => {
+              onScriptChange(nextCode);
+              setTempSavedNotice(`پارامترهای بهینه اعمال شد: ${summaryLabel}`);
+              window.setTimeout(() => setTempSavedNotice(null), 4000);
+            }}
+          />
         )}
       </div>
 

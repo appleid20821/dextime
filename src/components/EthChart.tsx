@@ -6,6 +6,7 @@ import {
   HistogramSeries,
   LineSeries,
   LineStyle,
+  TickMarkType,
   createChart,
   createSeriesMarkers,
   type CandlestickData,
@@ -15,6 +16,7 @@ import {
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
   type LineData,
+  type Logical,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
@@ -141,25 +143,281 @@ function formatVol(v: number): string {
   return v.toFixed(2);
 }
 
+type SessionKey = 'sydney' | 'tokyo' | 'london' | 'newYork';
+
+interface MarketSessionDef {
+  key: SessionKey;
+  label: string;
+  startUtcHour: number;
+  endUtcHour: number;
+  /** Offset in seconds relative to UTC midnight of a calendar day */
+  startOffsetSec: number;
+  endOffsetSec: number;
+  rowIdx: number;
+}
+
+const MARKET_SESSIONS: MarketSessionDef[] = [
+  {
+    key: 'sydney',
+    label: 'سیدنی',
+    startUtcHour: 22,
+    endUtcHour: 7,
+    startOffsetSec: -2 * 3600,
+    endOffsetSec: 7 * 3600,
+    rowIdx: 0,
+  },
+  {
+    key: 'tokyo',
+    label: 'توکیو',
+    startUtcHour: 0,
+    endUtcHour: 9,
+    startOffsetSec: 0,
+    endOffsetSec: 9 * 3600,
+    rowIdx: 1,
+  },
+  {
+    key: 'london',
+    label: 'لندن',
+    startUtcHour: 8,
+    endUtcHour: 16.5,
+    startOffsetSec: 8 * 3600,
+    endOffsetSec: 16.5 * 3600,
+    rowIdx: 2,
+  },
+  {
+    key: 'newYork',
+    label: 'نیویورک',
+    startUtcHour: 13,
+    endUtcHour: 21,
+    startOffsetSec: 13 * 3600,
+    endOffsetSec: 21 * 3600,
+    rowIdx: 3,
+  },
+];
+
+const DEFAULT_SESSION_COLORS: Record<SessionKey, string> = {
+  sydney: '#10B981',
+  tokyo: '#3B82F6',
+  london: '#F59E0B',
+  newYork: '#8B5CF6',
+};
+
+const SESSION_PREFS_STORAGE_KEY = 'ethlab_market_sessions_prefs_v1';
+
+function loadSessionPrefs(): {
+  colors: Record<SessionKey, string>;
+  enabled: Record<SessionKey, boolean>;
+} {
+  const fallback = {
+    colors: { ...DEFAULT_SESSION_COLORS },
+    enabled: { sydney: true, tokyo: true, london: true, newYork: true },
+  };
+  try {
+    const raw = window.localStorage.getItem(SESSION_PREFS_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return {
+      colors: {
+        sydney: typeof parsed?.colors?.sydney === 'string' ? parsed.colors.sydney : fallback.colors.sydney,
+        tokyo: typeof parsed?.colors?.tokyo === 'string' ? parsed.colors.tokyo : fallback.colors.tokyo,
+        london: typeof parsed?.colors?.london === 'string' ? parsed.colors.london : fallback.colors.london,
+        newYork: typeof parsed?.colors?.newYork === 'string' ? parsed.colors.newYork : fallback.colors.newYork,
+      },
+      enabled: {
+        sydney: parsed?.enabled?.sydney !== false,
+        tokyo: parsed?.enabled?.tokyo !== false,
+        london: parsed?.enabled?.london !== false,
+        newYork: parsed?.enabled?.newYork !== false,
+      },
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function getEffectiveTimeZone(timezone: string): string | undefined {
+  if (!timezone || timezone === 'local') return undefined;
+  return timezone;
+}
+
 function formatChartTime(unixSec: number, timezone: string): string {
   const d = new Date(unixSec * 1000);
+  const tz = getEffectiveTimeZone(timezone);
   try {
-    const opts: Intl.DateTimeFormatOptions = {
+    return new Intl.DateTimeFormat('en-GB', {
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
+      hour12: false,
+      ...(tz ? { timeZone: tz } : {}),
+    }).format(d);
+  } catch {
+    return d.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function formatLiveClock(ms: number, timezone: string): string {
+  const d = new Date(ms);
+  const tz = getEffectiveTimeZone(timezone);
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
       second: '2-digit',
       hour12: false,
-    };
-    if (timezone && timezone !== 'local') {
-      opts.timeZone = timezone;
-    }
-    return new Intl.DateTimeFormat('fa-IR', opts).format(d);
+      ...(tz ? { timeZone: tz } : {}),
+    }).format(d);
   } catch {
-    return d.toISOString().slice(0, 19).replace('T', ' ');
+    return d.toISOString().slice(11, 19);
   }
+}
+
+function getLocalHourFraction(ms: number, timezone: string): number {
+  const d = new Date(ms);
+  const tz = getEffectiveTimeZone(timezone);
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      ...(tz ? { timeZone: tz } : {}),
+    }).formatToParts(d);
+    const h = Number(parts.find((p) => p.type === 'hour')?.value ?? '0') % 24;
+    const m = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+    return h + m / 60;
+  } catch {
+    return d.getUTCHours() + d.getUTCMinutes() / 60;
+  }
+}
+
+function formatUtcHourInTimezone(utcHour: number, timezone: string): string {
+  const norm = ((utcHour % 24) + 24) % 24;
+  const h = Math.floor(norm);
+  const m = Math.round((norm - h) * 60);
+  const now = new Date();
+  const ref = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), h, m, 0));
+  const tz = getEffectiveTimeZone(timezone);
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      ...(tz ? { timeZone: tz } : {}),
+    }).format(ref);
+  } catch {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  }
+}
+
+function createTimezoneFormatters(timezone: string) {
+  const tz = getEffectiveTimeZone(timezone);
+  const makeFmt = (options: Intl.DateTimeFormatOptions) => {
+    try {
+      return new Intl.DateTimeFormat('en-GB', { ...options, ...(tz ? { timeZone: tz } : {}) });
+    } catch {
+      return new Intl.DateTimeFormat('en-GB', options);
+    }
+  };
+  const fmtFull = makeFmt({
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  const fmtYear = makeFmt({ year: 'numeric' });
+  const fmtMonth = makeFmt({ month: 'short' });
+  const fmtDay = makeFmt({ day: '2-digit', month: 'short' });
+  const fmtTime = makeFmt({ hour: '2-digit', minute: '2-digit', hour12: false });
+  const fmtTimeSec = makeFmt({ hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+
+  const toDate = (time: Time): Date | null => {
+    if (typeof time === 'number') return new Date(time * 1000);
+    if (typeof time === 'string') return new Date(time);
+    if (time && typeof time === 'object' && 'year' in time) {
+      return new Date(Date.UTC(time.year, time.month - 1, time.day));
+    }
+    return null;
+  };
+
+  const timeFormatter = (time: Time): string => {
+    const d = toDate(time);
+    return d ? fmtFull.format(d) : '';
+  };
+
+  const tickMarkFormatter = (time: Time, tickMarkType: TickMarkType): string => {
+    const d = toDate(time);
+    if (!d) return '';
+    switch (tickMarkType) {
+      case TickMarkType.Year:
+        return fmtYear.format(d);
+      case TickMarkType.Month:
+        return fmtMonth.format(d);
+      case TickMarkType.DayOfMonth:
+        return fmtDay.format(d);
+      case TickMarkType.Time:
+        return fmtTime.format(d);
+      case TickMarkType.TimeWithSeconds:
+        return fmtTimeSec.format(d);
+      default:
+        return fmtTime.format(d);
+    }
+  };
+
+  return { timeFormatter, tickMarkFormatter };
+}
+
+function getBarStepSec(candles: Candle[]): number {
+  if (candles.length < 2) return 900;
+  const sampleCount = Math.min(25, candles.length - 1);
+  const diffs: number[] = [];
+  for (let i = candles.length - sampleCount; i < candles.length; i++) {
+    const d = candles[i].time - candles[i - 1].time;
+    if (d > 0) diffs.push(d);
+  }
+  if (diffs.length === 0) return 900;
+  diffs.sort((a, b) => a - b);
+  return diffs[Math.floor(diffs.length / 2)] || 900;
+}
+
+function timeToLogical(time: number, candles: Candle[], stepSec: number): number {
+  const n = candles.length;
+  if (n === 0) return 0;
+  if (time <= candles[0].time) {
+    return (time - candles[0].time) / stepSec;
+  }
+  if (time >= candles[n - 1].time) {
+    return n - 1 + (time - candles[n - 1].time) / stepSec;
+  }
+  let lo = 0;
+  let hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].time <= time) lo = mid;
+    else hi = mid;
+  }
+  const t0 = candles[lo].time;
+  const t1 = candles[hi].time;
+  const span = t1 - t0;
+  return span > 0 ? lo + (time - t0) / span : lo;
+}
+
+function logicalToTime(logical: number, candles: Candle[], stepSec: number): number {
+  const n = candles.length;
+  if (n === 0) return Math.floor(Date.now() / 1000);
+  if (logical <= 0) {
+    return candles[0].time + logical * stepSec;
+  }
+  if (logical >= n - 1) {
+    return candles[n - 1].time + (logical - (n - 1)) * stepSec;
+  }
+  const lo = Math.floor(logical);
+  const hi = Math.min(n - 1, lo + 1);
+  const frac = logical - lo;
+  return candles[lo].time + frac * (candles[hi].time - candles[lo].time);
 }
 
 function buildDrawingsStorageKey(scopeKey: string, pairId: string): string {
@@ -202,12 +460,17 @@ export function EthChart({
   onQuickCreateAlert,
   replayControl = null,
   selectedTimezone = 'local',
-  showForexSessions = true,
+  showForexSessions = false,
 }: EthChartProps) {
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const activeSessions = useMemo(() => {
-    const latestCandle = candles[candles.length - 1] || latestTick;
-    const now = latestCandle?.time ? Number(latestCandle.time) * 1000 : Date.now();
-    const date = new Date(now);
+    const date = new Date(liveNowMs);
     const utcHour = date.getUTCHours() + date.getUTCMinutes() / 60;
     return {
       sydney: utcHour >= 22 || utcHour < 7,
@@ -215,9 +478,33 @@ export function EthChart({
       london: utcHour >= 8 && utcHour < 16.5,
       newYork: utcHour >= 13 && utcHour < 21,
     };
-  }, [candles, latestTick]);
+  }, [liveNowMs]);
 
-  const isForexPair = pairLabel.includes('/') && (pairLabel.includes('USD') || pairLabel.includes('EUR') || pairLabel.includes('GBP') || pairLabel.includes('JPY') || pairLabel.includes('XAU') || pairLabel.includes('XAG'));
+  const sessionLocalRanges = useMemo(() => {
+    const map: Record<SessionKey, { open: string; close: string; startFrac: number; endFrac: number }> = {
+      sydney: { open: '', close: '', startFrac: 0, endFrac: 0 },
+      tokyo: { open: '', close: '', startFrac: 0, endFrac: 0 },
+      london: { open: '', close: '', startFrac: 0, endFrac: 0 },
+      newYork: { open: '', close: '', startFrac: 0, endFrac: 0 },
+    };
+    const now = new Date();
+    const y = now.getUTCFullYear();
+    const mo = now.getUTCMonth();
+    const da = now.getUTCDate();
+    for (const s of MARKET_SESSIONS) {
+      const open = formatUtcHourInTimezone(s.startUtcHour, selectedTimezone);
+      const close = formatUtcHourInTimezone(s.endUtcHour, selectedTimezone);
+      const sH = Math.floor(s.startUtcHour);
+      const sM = Math.round((s.startUtcHour - sH) * 60);
+      const eH = Math.floor(s.endUtcHour);
+      const eM = Math.round((s.endUtcHour - eH) * 60);
+      const startFrac = getLocalHourFraction(Date.UTC(y, mo, da, sH, sM, 0), selectedTimezone);
+      const endFrac = getLocalHourFraction(Date.UTC(y, mo, da, eH, eM, 0), selectedTimezone);
+      map[s.key] = { open, close, startFrac, endFrac };
+    }
+    return map;
+  }, [selectedTimezone]);
+
   const viewportWrapperRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -245,13 +532,21 @@ export function EthChart({
   });
   const focusBannerTimerRef = useRef<number | null>(null);
   const [focusedCandleBanner, setFocusedCandleBanner] = useState<{ time: number; price: number } | null>(null);
-  const [sessionColors, setSessionColors] = useState({
-    sydney: '#10B981',
-    tokyo: '#3B82F6',
-    london: '#F59E0B',
-    newYork: '#8B5CF6',
-  });
+  const initialSessionPrefs = useMemo(() => loadSessionPrefs(), []);
+  const [sessionColors, setSessionColors] = useState<Record<SessionKey, string>>(initialSessionPrefs.colors);
+  const [enabledSessions, setEnabledSessions] = useState<Record<SessionKey, boolean>>(initialSessionPrefs.enabled);
   const [showSessionSettings, setShowSessionSettings] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        SESSION_PREFS_STORAGE_KEY,
+        JSON.stringify({ colors: sessionColors, enabled: enabledSessions })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [sessionColors, enabledSessions]);
 
   const [chartInstance, setChartInstance] = useState<IChartApi | null>(null);
   const [candleSeriesInstance, setCandleSeriesInstance] = useState<ISeriesApi<'Candlestick', Time> | null>(null);
@@ -512,9 +807,14 @@ export function EthChart({
     const el = containerRef.current;
     if (!el) return;
 
+    const initialTzFormatters = createTimezoneFormatters(selectedTimezone);
     const chart = createChart(el, {
       width: el.clientWidth,
       height: el.clientHeight || 460,
+      localization: {
+        locale: 'en-GB',
+        timeFormatter: initialTzFormatters.timeFormatter,
+      },
       layout: {
         background: { type: ColorType.Solid, color: isDark ? '#0D121D' : '#FFFFFF' },
         textColor: isDark ? '#94A3B8' : '#475569',
@@ -550,6 +850,7 @@ export function EthChart({
         timeVisible: true,
         secondsVisible: false,
         rightOffset: 8,
+        tickMarkFormatter: initialTzFormatters.tickMarkFormatter,
       },
     });
 
@@ -677,6 +978,23 @@ export function EthChart({
       timeScale: { borderColor: isDark ? '#1E2636' : '#E2E8F0' },
     });
   }, [isDark]);
+
+  // Update chart X-axis clock & crosshair time formatter whenever user changes timezone
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const { timeFormatter, tickMarkFormatter } = createTimezoneFormatters(selectedTimezone);
+    chart.applyOptions({
+      localization: {
+        locale: 'en-GB',
+        timeFormatter,
+      },
+      timeScale: {
+        tickMarkFormatter,
+      },
+    });
+    scheduleViewportTick();
+  }, [selectedTimezone, scheduleViewportTick]);
 
   // Populate active window candles & volume (incremental updates preserve user zoom & keep live volume smooth)
   useEffect(() => {
@@ -1923,11 +2241,11 @@ export function EthChart({
           </div>
         )}
 
-        {/* Chart Canvas Container */}
+        {/* Chart Canvas Container (z-0 creates a stacking context so session & drawing overlays render cleanly above) */}
         <div
           ref={containerRef}
           dir="ltr"
-          className={`w-full h-full ${replayControl?.active && replayControl.mode === 'picking' ? 'cursor-crosshair' : ''}`}
+          className={`relative z-0 w-full h-full ${replayControl?.active && replayControl.mode === 'picking' ? 'cursor-crosshair' : ''}`}
         />
 
         {/* TradingView-style Quick Alert Button aligned on hovered horizontal crosshair price line */}
@@ -1959,60 +2277,286 @@ export function EthChart({
             </button>
           )}
 
-        {/* Market Sessions Background Shading Overlay on Chart */}
-        {showForexSessions && !isLoading && !error && chartInstance && visibleCandles.length > 0 && (() => {
-          const minT = visibleCandles[0].time;
-          const maxT = visibleCandles[visibleCandles.length - 1].time;
-          const daySecs = 86400;
-          const startDay = Math.floor(minT / daySecs) * daySecs;
-          const endDay = Math.ceil(maxT / daySecs) * daySecs;
+        {/* Market Sessions Shading Overlay directly on Chart Canvas */}
+        {showForexSessions && !isLoading && !error && chartInstance && visibleCandles.length > 1 && (() => {
+          // Reference viewportTick so React recalculates coordinates smoothly on every pan/zoom/resize
+          void viewportTick;
+          const containerEl = containerRef.current;
+          const totalW = containerEl?.clientWidth ?? 0;
+          const totalH = containerEl?.clientHeight ?? 0;
+          if (totalW <= 0 || totalH <= 0) return null;
 
-          const sessionRects: React.ReactNode[] = [];
+          let rightAxisW = 66;
+          let timeAxisH = 28;
+          try {
+            rightAxisW = chartInstance.priceScale('right').width() || 66;
+            timeAxisH = chartInstance.timeScale().height() || 28;
+          } catch {
+            // fallback defaults
+          }
+          const plotWidth = Math.max(0, totalW - rightAxisW);
+          const plotHeight = Math.max(0, totalH - timeAxisH);
+          if (plotWidth <= 0 || plotHeight <= 0) return null;
+
+          const stepSec = getBarStepSec(visibleCandles);
+          const isIntraday = stepSec < 86400;
+
+          if (!isIntraday) {
+            // Daily / Weekly chart: show a crisp 24-hour live session timeline strip across the top of the plot
+            const nowFrac = getLocalHourFraction(liveNowMs, selectedTimezone);
+            const stripTop = 36;
+            const stripW = Math.min(plotWidth - 24, 620);
+            const stripLeft = Math.max(12, Math.floor((plotWidth - stripW) / 2));
+            const rowH = 15;
+            const stripH = MARKET_SESSIONS.length * (rowH + 3) + 22;
+
+            return (
+              <svg
+                width={totalW}
+                height={totalH}
+                className="absolute inset-0 z-[5] pointer-events-none overflow-hidden"
+              >
+                <defs>
+                  <clipPath id="ethlab-sessions-clip-daily">
+                    <rect x={0} y={0} width={plotWidth} height={plotHeight} />
+                  </clipPath>
+                </defs>
+                <g clipPath="url(#ethlab-sessions-clip-daily)">
+                  <rect
+                    x={stripLeft - 8}
+                    y={stripTop - 6}
+                    width={stripW + 16}
+                    height={stripH}
+                    rx={10}
+                    fill={isDark ? 'rgba(13, 18, 29, 0.84)' : 'rgba(255, 255, 255, 0.90)'}
+                    stroke={isDark ? 'rgba(51, 65, 85, 0.7)' : 'rgba(203, 213, 225, 0.9)'}
+                    strokeWidth={1}
+                  />
+                  {[0, 4, 8, 12, 16, 20, 24].map((hr) => {
+                    const x = stripLeft + (hr / 24) * stripW;
+                    return (
+                      <g key={`hr_${hr}`}>
+                        <line
+                          x1={x}
+                          y1={stripTop + 12}
+                          x2={x}
+                          y2={stripTop + stripH - 10}
+                          stroke={isDark ? 'rgba(148,163,184,0.18)' : 'rgba(15,23,42,0.12)'}
+                          strokeWidth={1}
+                        />
+                        <text
+                          x={x}
+                          y={stripTop + 8}
+                          textAnchor="middle"
+                          fontSize={9}
+                          fill={isDark ? '#94A3B8' : '#475569'}
+                          fontFamily="'JetBrains Mono', monospace"
+                        >
+                          {`${String(hr).padStart(2, '0')}:00`}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {MARKET_SESSIONS.map((s, idx) => {
+                    if (!enabledSessions[s.key]) return null;
+                    const color = sessionColors[s.key];
+                    const range = sessionLocalRanges[s.key];
+                    const y = stripTop + 15 + idx * (rowH + 3);
+                    const wraps = range.endFrac <= range.startFrac;
+                    const segments = wraps
+                      ? [
+                          { from: range.startFrac, to: 24 },
+                          { from: 0, to: range.endFrac },
+                        ]
+                      : [{ from: range.startFrac, to: range.endFrac }];
+
+                    return (
+                      <g key={`tl_${s.key}`}>
+                        {segments.map((seg, si) => {
+                          const sx = stripLeft + (seg.from / 24) * stripW;
+                          const sw = Math.max(4, ((seg.to - seg.from) / 24) * stripW);
+                          return (
+                            <rect
+                              key={`tl_seg_${s.key}_${si}`}
+                              x={sx}
+                              y={y}
+                              width={sw}
+                              height={rowH}
+                              rx={4}
+                              fill={color}
+                              fillOpacity={activeSessions[s.key] ? 0.42 : 0.22}
+                              stroke={color}
+                              strokeWidth={activeSessions[s.key] ? 1.25 : 0.75}
+                              strokeOpacity={0.85}
+                            />
+                          );
+                        })}
+                        <text
+                          x={stripLeft + (segments[0].from / 24) * stripW + 6}
+                          y={y + 11}
+                          fontSize={9.5}
+                          fontWeight={700}
+                          fill={isDark ? '#F8FAFC' : '#0F172A'}
+                        >
+                          {`${s.label} (${range.open}–${range.close})`}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* Live current-time vertical needle */}
+                  <line
+                    x1={stripLeft + (nowFrac / 24) * stripW}
+                    y1={stripTop + 10}
+                    x2={stripLeft + (nowFrac / 24) * stripW}
+                    y2={stripTop + stripH - 8}
+                    stroke="#F43F5E"
+                    strokeWidth={1.75}
+                  />
+                  <circle
+                    cx={stripLeft + (nowFrac / 24) * stripW}
+                    cy={stripTop + 12}
+                    r={3}
+                    fill="#F43F5E"
+                  />
+                </g>
+              </svg>
+            );
+          }
+
+          // Intraday chart (1m, 5m, 15m, 30m, 1h, 4h): draw vertical shaded session bands aligned to candles
+          const visRange = chartInstance.timeScale().getVisibleLogicalRange();
+          const fromLogical = visRange ? Number(visRange.from) : Math.max(0, visibleCandles.length - 150);
+          const toLogical = visRange ? Number(visRange.to) : visibleCandles.length;
+          const visStartSec = logicalToTime(fromLogical, visibleCandles, stepSec);
+          const visEndSec = logicalToTime(toLogical, visibleCandles, stepSec);
+
+          const daySecs = 86400;
+          let startDay = Math.floor((visStartSec - daySecs) / daySecs) * daySecs;
+          const endDay = Math.ceil((visEndSec + daySecs) / daySecs) * daySecs;
+
+          // Cap rendered days when heavily zoomed out so frame rate remains 60fps
+          const maxDaysToRender = 60;
+          if ((endDay - startDay) / daySecs > maxDaysToRender) {
+            startDay = endDay - maxDaysToRender * daySecs;
+          }
+
+          const bands: React.ReactNode[] = [];
+          const projectTimeX = (sec: number): number | null => {
+            const logical = timeToLogical(sec, visibleCandles, stepSec);
+            const coord = chartInstance.timeScale().logicalToCoordinate(logical as Logical);
+            if (coord === null || !Number.isFinite(Number(coord))) return null;
+            return Number(coord);
+          };
 
           for (let day = startDay; day <= endDay; day += daySecs) {
-            const tokyoStart = day; // 00:00 UTC
-            const tokyoEnd = day + 9 * 3600; // 09:00 UTC
+            for (const s of MARKET_SESSIONS) {
+              if (!enabledSessions[s.key]) continue;
+              const startSec = day + s.startOffsetSec;
+              const endSec = day + s.endOffsetSec;
+              const x1 = projectTimeX(startSec);
+              const x2 = projectTimeX(endSec);
+              if (x1 === null || x2 === null) continue;
+              if (x2 < 0 || x1 > plotWidth) continue;
 
-            const londonStart = day + 8 * 3600; // 08:00 UTC
-            const londonEnd = day + 16.5 * 3600; // 16:30 UTC
+              const left = Math.max(0, x1);
+              const right = Math.min(plotWidth, x2);
+              const width = right - left;
+              if (width < 2) continue;
 
-            const nyStart = day + 13 * 3600; // 13:00 UTC
-            const nyEnd = day + 21 * 3600; // 21:00 UTC
+              const color = sessionColors[s.key];
+              const range = sessionLocalRanges[s.key];
+              const badgeY = 36 + s.rowIdx * 21;
+              const showFullLabel = width >= 112;
+              const showShortLabel = width >= 38;
+              const badgeText = showFullLabel ? `${s.label} ${range.open}–${range.close}` : s.label;
+              const badgeW = showFullLabel ? Math.min(width - 6, 122) : Math.min(width - 4, 48);
 
-            const sydneyStart = day - 2 * 3600; // 22:00 prev day
-            const sydneyEnd = day + 7 * 3600; // 07:00 UTC
-
-            const renderSessionRect = (startSec: number, endSec: number, color: string, keyPrefix: string) => {
-              const x1 = chartInstance.timeScale().timeToCoordinate(startSec as Time);
-              const x2 = chartInstance.timeScale().timeToCoordinate(endSec as Time);
-              if (x1 === null && x2 === null) return null;
-              const left = x1 !== null ? x1 : 0;
-              const right = x2 !== null ? x2 : chartInstance.timeScale().timeToCoordinate(maxT as Time) || 0;
-              const width = Math.max(4, right - left);
-              if (width <= 0) return null;
-
-              return (
-                <rect
-                  key={`${keyPrefix}_${day}`}
-                  x={left}
-                  y={0}
-                  width={width}
-                  height="100%"
-                  fill={color}
-                  fillOpacity={0.12}
-                />
+              bands.push(
+                <g key={`ses_${s.key}_${day}`}>
+                  <rect
+                    x={left}
+                    y={0}
+                    width={width}
+                    height={plotHeight}
+                    fill={color}
+                    fillOpacity={isDark ? 0.14 : 0.12}
+                  />
+                  <rect
+                    x={left}
+                    y={0}
+                    width={width}
+                    height={3}
+                    fill={color}
+                    fillOpacity={0.85}
+                  />
+                  {x1 >= 0 && x1 <= plotWidth && (
+                    <line
+                      x1={x1}
+                      y1={0}
+                      x2={x1}
+                      y2={plotHeight}
+                      stroke={color}
+                      strokeOpacity={0.55}
+                      strokeWidth={1}
+                      strokeDasharray="3 3"
+                    />
+                  )}
+                  {x2 >= 0 && x2 <= plotWidth && (
+                    <line
+                      x1={x2}
+                      y1={0}
+                      x2={x2}
+                      y2={plotHeight}
+                      stroke={color}
+                      strokeOpacity={0.35}
+                      strokeWidth={1}
+                      strokeDasharray="2 4"
+                    />
+                  )}
+                  {showShortLabel && (
+                    <g>
+                      <rect
+                        x={left + 3}
+                        y={badgeY}
+                        width={badgeW}
+                        height={17}
+                        rx={4}
+                        fill={isDark ? 'rgba(13, 18, 29, 0.85)' : 'rgba(255, 255, 255, 0.90)'}
+                        stroke={color}
+                        strokeWidth={0.9}
+                        strokeOpacity={0.85}
+                      />
+                      <text
+                        x={left + 3 + badgeW / 2}
+                        y={badgeY + 12}
+                        textAnchor="middle"
+                        fontSize={9.5}
+                        fontWeight={700}
+                        fill={color}
+                      >
+                        {badgeText}
+                      </text>
+                    </g>
+                  )}
+                </g>
               );
-            };
-
-            sessionRects.push(renderSessionRect(tokyoStart, tokyoEnd, sessionColors.tokyo, 'tokyo'));
-            sessionRects.push(renderSessionRect(londonStart, londonEnd, sessionColors.london, 'london'));
-            sessionRects.push(renderSessionRect(nyStart, nyEnd, sessionColors.newYork, 'ny'));
-            sessionRects.push(renderSessionRect(sydneyStart, sydneyEnd, sessionColors.sydney, 'sydney'));
+            }
           }
 
           return (
-            <svg className="absolute inset-0 z-0 pointer-events-none w-full h-full overflow-hidden">
-              {sessionRects}
+            <svg
+              width={totalW}
+              height={totalH}
+              className="absolute inset-0 z-[5] pointer-events-none overflow-hidden"
+            >
+              <defs>
+                <clipPath id="ethlab-sessions-clip">
+                  <rect x={0} y={0} width={plotWidth} height={plotHeight} />
+                </clipPath>
+              </defs>
+              <g clipPath="url(#ethlab-sessions-clip)">{bands}</g>
             </svg>
           );
         })()}
@@ -2043,79 +2587,90 @@ export function EthChart({
         )}
 
         {showForexSessions && !isLoading && !error && (
-          <div className="absolute bottom-3 left-3 z-10 pointer-events-auto bg-slate-900/90 dark:bg-[#0D121D]/95 border border-slate-700/70 backdrop-blur-md px-3 py-2 rounded-xl text-[11px] font-mono-num text-slate-200 flex flex-col gap-2 shadow-xl">
+          <div className="absolute bottom-9 left-3 z-10 pointer-events-auto bg-slate-900/92 dark:bg-[#0D121D]/95 border border-slate-700/75 backdrop-blur-md px-3 py-2 rounded-xl text-[11px] font-mono-num text-slate-200 flex flex-col gap-1.5 shadow-xl max-w-[calc(100%-24px)]">
             <div className="flex items-center justify-between gap-4">
-              <span className="font-bold text-amber-400 flex items-center gap-1.5">
-                <span>سیزن‌های بازار:</span>
-                <span className="text-[10px] text-slate-400 font-normal">({selectedTimezone === 'local' ? 'محلی' : selectedTimezone})</span>
+              <span className="font-bold text-amber-400 flex items-center gap-2 flex-wrap">
+                <span>سیزن‌های بازار</span>
+                <span dir="ltr" className="text-[10.5px] font-semibold text-cyan-300 bg-cyan-500/10 border border-cyan-500/25 px-1.5 py-0.5 rounded">
+                  {formatLiveClock(liveNowMs, selectedTimezone)}
+                </span>
+                <span dir="ltr" className="text-[10px] text-slate-400 font-normal">
+                  ({selectedTimezone === 'local' ? 'Local' : selectedTimezone})
+                </span>
               </span>
               <button
                 type="button"
                 onClick={() => setShowSessionSettings(!showSessionSettings)}
-                className="text-[10px] text-blue-400 hover:underline flex items-center gap-1 cursor-pointer"
+                className="text-[10.5px] text-blue-400 hover:text-blue-300 hover:underline flex items-center gap-1 cursor-pointer shrink-0"
               >
-                <Settings2 className="w-3 h-3" />
+                <Settings2 className="w-3.5 h-3.5" />
                 <span>رنگ‌بندی</span>
               </button>
             </div>
 
-            <div className="flex items-center gap-3 flex-wrap">
-              <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded ${activeSessions.sydney ? 'bg-emerald-500/20 text-emerald-300 font-bold border border-emerald-500/30' : 'text-slate-400'}`}>
-                <span className="w-2.5 h-2.5 rounded-full inline-block shrink-0" style={{ backgroundColor: sessionColors.sydney }} />
-                سیدنی {activeSessions.sydney ? '🟢' : '🔴'}
-              </span>
-              <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded ${activeSessions.tokyo ? 'bg-blue-500/20 text-blue-300 font-bold border border-blue-500/30' : 'text-slate-400'}`}>
-                <span className="w-2.5 h-2.5 rounded-full inline-block shrink-0" style={{ backgroundColor: sessionColors.tokyo }} />
-                توکیو {activeSessions.tokyo ? '🟢' : '🔴'}
-              </span>
-              <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded ${activeSessions.london ? 'bg-amber-500/20 text-amber-300 font-bold border border-amber-500/30' : 'text-slate-400'}`}>
-                <span className="w-2.5 h-2.5 rounded-full inline-block shrink-0" style={{ backgroundColor: sessionColors.london }} />
-                لندن {activeSessions.london ? '🟢' : '🔴'}
-              </span>
-              <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded ${activeSessions.newYork ? 'bg-purple-500/20 text-purple-300 font-bold border border-purple-500/30' : 'text-slate-400'}`}>
-                <span className="w-2.5 h-2.5 rounded-full inline-block shrink-0" style={{ backgroundColor: sessionColors.newYork }} />
-                نیویورک {activeSessions.newYork ? '🟢' : '🔴'}
-              </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              {MARKET_SESSIONS.map((s) => {
+                const isOpen = activeSessions[s.key];
+                const isEnabled = enabledSessions[s.key];
+                const color = sessionColors[s.key];
+                const range = sessionLocalRanges[s.key];
+                return (
+                  <button
+                    key={s.key}
+                    type="button"
+                    onClick={() =>
+                      setEnabledSessions((prev) => ({ ...prev, [s.key]: !prev[s.key] }))
+                    }
+                    title={`کلیک برای نمایش یا مخفی کردن سیزن ${s.label} (${range.open} تا ${range.close})`}
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[10.5px] transition-opacity cursor-pointer ${
+                      isEnabled ? 'opacity-100' : 'opacity-40 line-through'
+                    } ${
+                      isOpen
+                        ? 'bg-slate-800/90 text-white font-bold'
+                        : 'bg-slate-900/50 text-slate-400'
+                    }`}
+                    style={{
+                      borderColor: isOpen ? color : 'rgba(100,116,139,0.35)',
+                    }}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
+                      style={{ backgroundColor: color }}
+                    />
+                    <span>{s.label}</span>
+                    <span dir="ltr" className="text-[9.5px] text-slate-400 font-normal">
+                      {range.open}–{range.close}
+                    </span>
+                    <span className="text-[9px]">{isOpen ? '🟢' : '🔴'}</span>
+                  </button>
+                );
+              })}
             </div>
 
+            {visibleCandles.length > 1 && getBarStepSec(visibleCandles) >= 86400 && (
+              <p className="text-[10px] text-slate-400">
+                تایم‌فریم روزانه/هفتگی: خط‌زمان ۲۴ ساعته بالای چارت نمایش داده می‌شود (برای باندهای عمودی روی کندل‌ها، تایم‌فریم 4h یا پایین‌تر بزنید).
+              </p>
+            )}
+
             {showSessionSettings && (
-              <div className="pt-2 mt-1 border-t border-slate-700/60 grid grid-cols-2 gap-2 text-[10.5px]">
-                <label className="flex items-center justify-between gap-1 cursor-pointer">
-                  <span>رنگ سیدنی:</span>
-                  <input
-                    type="color"
-                    value={sessionColors.sydney}
-                    onChange={(e) => setSessionColors((c) => ({ ...c, sydney: e.target.value }))}
-                    className="w-6 h-5 rounded border border-slate-600 bg-transparent cursor-pointer"
-                  />
-                </label>
-                <label className="flex items-center justify-between gap-1 cursor-pointer">
-                  <span>رنگ توکیو:</span>
-                  <input
-                    type="color"
-                    value={sessionColors.tokyo}
-                    onChange={(e) => setSessionColors((c) => ({ ...c, tokyo: e.target.value }))}
-                    className="w-6 h-5 rounded border border-slate-600 bg-transparent cursor-pointer"
-                  />
-                </label>
-                <label className="flex items-center justify-between gap-1 cursor-pointer">
-                  <span>رنگ لندن:</span>
-                  <input
-                    type="color"
-                    value={sessionColors.london}
-                    onChange={(e) => setSessionColors((c) => ({ ...c, london: e.target.value }))}
-                    className="w-6 h-5 rounded border border-slate-600 bg-transparent cursor-pointer"
-                  />
-                </label>
-                <label className="flex items-center justify-between gap-1 cursor-pointer">
-                  <span>رنگ نیویورک:</span>
-                  <input
-                    type="color"
-                    value={sessionColors.newYork}
-                    onChange={(e) => setSessionColors((c) => ({ ...c, newYork: e.target.value }))}
-                    className="w-6 h-5 rounded border border-slate-600 bg-transparent cursor-pointer"
-                  />
-                </label>
+              <div className="pt-2 mt-0.5 border-t border-slate-700/60 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10.5px]">
+                {MARKET_SESSIONS.map((s) => (
+                  <label
+                    key={`clr_${s.key}`}
+                    className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-slate-800/70 border border-slate-700/60 cursor-pointer"
+                  >
+                    <span>{s.label}</span>
+                    <input
+                      type="color"
+                      value={sessionColors[s.key]}
+                      onChange={(e) =>
+                        setSessionColors((c) => ({ ...c, [s.key]: e.target.value }))
+                      }
+                      className="w-6 h-5 rounded border border-slate-600 bg-transparent cursor-pointer"
+                    />
+                  </label>
+                ))}
               </div>
             )}
           </div>

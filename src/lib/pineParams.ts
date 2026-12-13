@@ -518,3 +518,32 @@ export function updatePineParameterInCode(
   const replacement = formatParamLiteral(param.kind, nextValue);
   return code.slice(0, param.valueStart) + replacement + code.slice(param.valueEnd);
 }
+
+/**
+ * Atomically patches multiple detected parameters in a single reverse-offset pass
+ * so earlier character spans remain 100% accurate and unselected parameters remain untouched.
+ */
+export function applyPineParametersInCode(
+  code: string,
+  updates: Array<{ param: DetectedPineParam; value: number | boolean }>
+): string {
+  if (!updates.length) return code;
+  const sorted = [...updates]
+    .filter(
+      (u) =>
+        u.param.valueStart >= 0 &&
+        u.param.valueEnd <= code.length &&
+        u.param.valueStart <= u.param.valueEnd
+    )
+    .sort((a, b) => b.param.valueStart - a.param.valueStart);
+
+  let next = code;
+  let lastStart = Number.POSITIVE_INFINITY;
+  for (const item of sorted) {
+    if (item.param.valueEnd > lastStart) continue; // skip overlapping span defensively
+    const replacement = formatParamLiteral(item.param.kind, item.value);
+    next = next.slice(0, item.param.valueStart) + replacement + next.slice(item.param.valueEnd);
+    lastStart = item.param.valueStart;
+  }
+  return next;
+}

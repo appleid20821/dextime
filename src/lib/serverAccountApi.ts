@@ -14,6 +14,7 @@ export interface ServerUserDataResponse {
   scripts: SavedPineScript[];
   workspace: Partial<PersistedWorkspace> | null;
   drawings: Record<string, ChartDrawing[]>;
+  profiles: unknown[];
 }
 
 async function parseJsonSafe<T>(res: Response): Promise<T & { error?: string }> {
@@ -100,6 +101,7 @@ export async function apiGetUserData(): Promise<ServerUserDataResponse> {
     scripts?: Array<Omit<SavedPineScript, 'source'>>;
     workspace?: Partial<PersistedWorkspace> | null;
     drawings?: Record<string, ChartDrawing[]>;
+    profiles?: unknown[];
   }>(res);
   if (!res.ok) {
     throw new Error(data.error || 'خطا در دریافت اطلاعات حساب از سرور.');
@@ -119,6 +121,7 @@ export async function apiGetUserData(): Promise<ServerUserDataResponse> {
     scripts,
     workspace: data.workspace ?? null,
     drawings: data.drawings && typeof data.drawings === 'object' ? data.drawings : {},
+    profiles: Array.isArray(data.profiles) ? data.profiles : [],
   };
 }
 
@@ -227,5 +230,21 @@ export async function apiSaveServerDrawings(
   if (!res.ok) {
     const data = await parseJsonSafe<Record<string, unknown>>(res);
     throw new Error(data.error || 'خطا در ذخیره ترسیم‌های چارت روی سرور.');
+  }
+}
+
+export async function apiSaveServerProfiles(profiles: unknown[]): Promise<void> {
+  const res = await fetch('/api/user/profiles', {
+    method: 'PUT',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ETHLab',
+    },
+    body: JSON.stringify({ profiles }),
+  });
+  if (!res.ok) {
+    const data = await parseJsonSafe<Record<string, unknown>>(res);
+    throw new Error(data.error || 'خطا در ذخیره بکاپ پروفایل‌ها روی سرور.');
   }
 }
