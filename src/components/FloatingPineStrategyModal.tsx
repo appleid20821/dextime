@@ -454,6 +454,7 @@ export function FloatingPineStrategyModal({
       pineScript: script.trim(),
       pineName: strategyName,
       pineAllowShort: settings.allowShort,
+      pineBacktestSettings: { ...settings },
       confirmOnClose,
       frequency,
       message: finalMsg,

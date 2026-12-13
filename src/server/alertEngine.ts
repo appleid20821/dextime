@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { Express, Request } from 'express';
-import type { Candle, Timeframe } from '../types/market.ts';
+import type { BacktestSettings, Candle, Timeframe, TrailingStopType } from '../types/market.ts';
 import {
   evaluateOscillatorAlert,
   evaluatePineAlert,
@@ -30,7 +30,7 @@ import {
   type ExchangeWebhookPresetId,
 } from '../lib/exchangeWebhooks.ts';
 
-const POLL_INTERVAL_MS = 12_000;
+const POLL_INTERVAL_MS = 2_500;
 const MAX_ALERTS_PER_OWNER = 25;
 const MAX_GLOBAL_ALERTS = 300;
 const MAX_EVENTS_PER_OWNER = 40;
@@ -53,6 +53,7 @@ export interface AlertMarketDescriptor {
 export interface AlertEngineMarketBridge {
   fetchLivePrice: (market: AlertMarketDescriptor) => Promise<number | null>;
   fetchRecentCandles: (market: AlertMarketDescriptor, timeframe: Timeframe, limit: number) => Promise<Candle[]>;
+  fetchLatestCandles?: (market: AlertMarketDescriptor, timeframe: Timeframe) => Promise<Candle[]>;
 }
 
 interface StoredServerAlert {
@@ -80,6 +81,7 @@ interface StoredServerAlert {
   pineScript?: string;
   pineName?: string;
   pineAllowShort?: boolean;
+  pineBacktestSettings?: Partial<BacktestSettings>;
   // Volume / Volume MA
   volumeMaType?: VolumeMaType;
   volumeMaLength?: number;
@@ -115,6 +117,7 @@ interface StoredServerAlert {
   createdAt: number;
   lastTriggeredAt?: number;
   lastTriggeredBarTime?: number;
+  triggeredEventKeys?: string[];
   lastSignalSummary?: string;
   triggerCount: number;
 }
@@ -221,7 +224,89 @@ function writeJsonAtomic(targetPath: string, data: unknown): void {
   fs.renameSync(tmpPath, targetPath);
 }
 
-function getCandleCacheTtlMs(tf: Timeframe): number {
+const VALID_TRAILING_TYPES = new Set<TrailingStopType>([
+  'percent',
+  'atr',
+  'swing',
+  'step',
+  'parabolic',
+]);
+
+function clampNum(v: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizePineBacktestSettings(
+  raw: unknown,
+  fallbackAllowShort: boolean
+): Partial<BacktestSettings> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const src = raw as Record<string, unknown>;
+  const tradeDirection =
+    src.tradeDirection === 'long_only' || src.tradeDirection === 'short_only' || src.tradeDirection === 'both'
+      ? src.tradeDirection
+      : fallbackAllowShort
+        ? 'both'
+        : 'long_only';
+  const allowShort = tradeDirection !== 'long_only';
+  const trailingStopType: TrailingStopType =
+    typeof src.trailingStopType === 'string' && VALID_TRAILING_TYPES.has(src.trailingStopType as TrailingStopType)
+      ? (src.trailingStopType as TrailingStopType)
+      : 'percent';
+
+  return {
+    initialCapital: clampNum(src.initialCapital, 10, 100_000_000, 10_000),
+    positionSizePct: clampNum(src.positionSizePct, 1, 100, 100),
+    commissionPct: clampNum(src.commissionPct, 0, 5, 0.05),
+    stopLossPct: clampNum(src.stopLossPct, 0, 99, 0),
+    takeProfitPct: clampNum(src.takeProfitPct, 0, 1000, 0),
+    allowShort,
+    tradeDirection,
+    reverseSignals: Boolean(src.reverseSignals),
+    stopLossEnabled: typeof src.stopLossEnabled === 'boolean' ? src.stopLossEnabled : undefined,
+    takeProfitEnabled: typeof src.takeProfitEnabled === 'boolean' ? src.takeProfitEnabled : undefined,
+    trailingStopEnabled: Boolean(src.trailingStopEnabled),
+    trailingStopType,
+    trailingStopPct: clampNum(src.trailingStopPct, 0.05, 80, 2.0),
+    trailingActivationPct: clampNum(src.trailingActivationPct, 0, 500, 0),
+    trailingAtrPeriod: Math.round(clampNum(src.trailingAtrPeriod, 2, 200, 14)),
+    trailingAtrMult: clampNum(src.trailingAtrMult, 0.2, 20, 2.5),
+    trailingSwingLookback: Math.round(clampNum(src.trailingSwingLookback, 2, 200, 10)),
+    trailingStepPct: clampNum(src.trailingStepPct, 0.05, 50, 1.0),
+    trailingSarStep: clampNum(src.trailingSarStep, 0.002, 0.2, 0.02),
+    trailingSarMax: clampNum(src.trailingSarMax, 0.01, 0.5, 0.2),
+  };
+}
+
+function getTimeframeSeconds(tf: Timeframe): number {
+  switch (tf) {
+    case '1m':
+      return 60;
+    case '5m':
+      return 300;
+    case '15m':
+      return 900;
+    case '30m':
+      return 1800;
+    case '1h':
+      return 3600;
+    case '4h':
+      return 14_400;
+    case '1d':
+      return 86_400;
+    case '1w':
+      return 604_800;
+    default:
+      return 900;
+  }
+}
+
+function getCandleCacheTtlMs(tf: Timeframe, hasPineAlerts: boolean): number {
+  if (hasPineAlerts) {
+    return tf === '1m' ? 8_000 : 15_000;
+  }
   if (tf === '1m') return 14_000;
   if (tf === '5m' || tf === '15m') return 24_000;
   return 45_000;
@@ -295,11 +380,28 @@ export function registerAlertEngine(
     triggeredPrice: number,
     signalSummary: string,
     barTime?: number,
-    signalAction?: 'buy' | 'sell'
+    signalAction?: 'buy' | 'sell',
+    meta?: {
+      isExit?: boolean;
+      exitReason?: string;
+      closedDirection?: 'long' | 'short';
+      isIntrabarExit?: boolean;
+      eventKey?: string;
+      updateClosedBarTime?: boolean;
+    }
   ) => {
     const now = Date.now();
     alert.lastTriggeredAt = now;
-    if (barTime) alert.lastTriggeredBarTime = barTime;
+    if (barTime && meta?.updateClosedBarTime !== false) {
+      alert.lastTriggeredBarTime = Math.max(alert.lastTriggeredBarTime ?? 0, barTime);
+    }
+    if (meta?.eventKey) {
+      const keys = Array.isArray(alert.triggeredEventKeys) ? [...alert.triggeredEventKeys] : [];
+      if (!keys.includes(meta.eventKey)) {
+        keys.push(meta.eventKey);
+        alert.triggeredEventKeys = keys.slice(-30);
+      }
+    }
     alert.lastSignalSummary = signalSummary;
     alert.triggerCount += 1;
     if (alert.frequency === 'once') {
@@ -326,6 +428,10 @@ export function registerAlertEngine(
         targetPrice: alert.targetPrice,
         triggeredPrice,
         signalAction,
+        isExit: meta?.isExit,
+        exitReason: meta?.exitReason,
+        closedDirection: meta?.closedDirection,
+        isIntrabarExit: meta?.isIntrabarExit,
         strategyName: alert.pineName || (alert.oscillatorId ? alert.oscillatorId.toUpperCase() : 'ETHLab Alert'),
         signalSummary,
         message: alert.message,
@@ -478,10 +584,16 @@ export function registerAlertEngine(
 
       const now = Date.now();
       for (const [cacheKey, { market, timeframe, list }] of candleGroups.entries()) {
+        const hasPineAlerts = list.some((a) => a.kind === 'pine');
         let candles: Candle[] | null = null;
         const cached = candleCache.get(cacheKey);
-        const ttl = getCandleCacheTtlMs(timeframe);
-        if (cached && now - cached.fetchedAt < ttl) {
+        const ttl = getCandleCacheTtlMs(timeframe, hasPineAlerts);
+        const tfSec = getTimeframeSeconds(timeframe);
+        const cachedLastBar = cached?.candles?.[cached.candles.length - 1];
+        const barBoundaryCrossed =
+          cachedLastBar !== undefined && now >= (cachedLastBar.time + tfSec) * 1000 + 1_500;
+
+        if (cached && now - cached.fetchedAt < ttl && !barBoundaryCrossed) {
           candles = cached.candles;
         } else {
           try {
@@ -497,12 +609,62 @@ export function registerAlertEngine(
 
         if (!candles || candles.length < 40) continue;
 
+        // Merge fresh live exchange klines + real-time ticker price on EVERY 2.5s tick for Pine alerts
+        // so both newly-closed candles AND real-time intrabar TSL/SL/TP touches match the chart instantly!
+        let effectiveCandles = candles;
+        let currentLivePrice: number | null = null;
+        if (hasPineAlerts) {
+          const [livePrice, freshBars] = await Promise.all([
+            marketBridge.fetchLivePrice(market).catch(() => null),
+            marketBridge.fetchLatestCandles
+              ? marketBridge.fetchLatestCandles(market, timeframe).catch(() => [] as Candle[])
+              : Promise.resolve([] as Candle[]),
+          ]);
+          currentLivePrice =
+            livePrice !== null && Number.isFinite(livePrice) && livePrice > 0 ? livePrice : null;
+
+          if (freshBars.length > 0 || currentLivePrice !== null) {
+            const merged = [...candles];
+            for (const fb of freshBars) {
+              if (!Number.isFinite(fb.time) || fb.time <= 0) continue;
+              const last = merged[merged.length - 1];
+              if (!last || fb.time > last.time) {
+                merged.push(fb);
+              } else {
+                const idx = merged.findIndex((c) => c.time === fb.time);
+                if (idx >= 0) {
+                  merged[idx] = {
+                    ...fb,
+                    high: Math.max(merged[idx].high, fb.high),
+                    low: Math.min(merged[idx].low, fb.low),
+                  };
+                }
+              }
+            }
+            if (currentLivePrice !== null && merged.length > 0) {
+              const lastIdx = merged.length - 1;
+              const lastBar = merged[lastIdx];
+              merged[lastIdx] = {
+                ...lastBar,
+                close: currentLivePrice,
+                high: Math.max(lastBar.high, currentLivePrice),
+                low: Math.min(lastBar.low, currentLivePrice),
+              };
+            }
+            effectiveCandles = merged.length > 300 ? merged.slice(-300) : merged;
+            candleCache.set(cacheKey, {
+              fetchedAt: cached?.fetchedAt ?? now,
+              candles: effectiveCandles,
+            });
+          }
+        }
+
         for (const alert of list) {
           if (!alert.active) continue;
 
           if (alert.kind === 'oscillator' && alert.oscillatorId && alert.oscillatorCondition) {
             const ev = evaluateOscillatorAlert({
-              candles,
+              candles: effectiveCandles,
               oscillatorId: alert.oscillatorId,
               oscillatorParams: alert.oscillatorParams,
               condition: alert.oscillatorCondition,
@@ -527,27 +689,60 @@ export function registerAlertEngine(
             }
           } else if (alert.kind === 'pine' && alert.pineScript && alert.pineSignal) {
             const ev = evaluatePineAlert({
-              candles,
+              candles: effectiveCandles,
               pineScript: alert.pineScript,
               signalFilter: alert.pineSignal,
               allowShort: alert.pineAllowShort ?? true,
               confirmOnClose: alert.confirmOnClose,
+              backtestSettings: alert.pineBacktestSettings,
+              livePrice: currentLivePrice,
             });
             if (!ev || ev.error) continue;
 
+            const closedBarIdx = alert.confirmOnClose
+              ? effectiveCandles.length - 2
+              : effectiveCandles.length - 1;
+            const baselineClosedBarTime =
+              effectiveCandles[closedBarIdx]?.time ?? ev.barTime;
+
+            // Seed baseline on first run so historical/already-triggered signals never false-fire
             if (!alert.lastTriggeredBarTime) {
-              alert.lastTriggeredBarTime = ev.barTime;
+              alert.lastTriggeredBarTime = baselineClosedBarTime;
+              if (ev.events.length > 0) {
+                const seededKeys = new Set(alert.triggeredEventKeys ?? []);
+                for (const sig of ev.events) {
+                  seededKeys.add(sig.eventKey);
+                }
+                alert.triggeredEventKeys = Array.from(seededKeys).slice(-30);
+              }
               mutated = true;
               continue;
             }
 
-            if (ev.triggered && ev.barTime > alert.lastTriggeredBarTime) {
+            for (const sig of ev.events) {
+              if (!alert.active) break;
+              const alreadyFired = alert.triggeredEventKeys?.includes(sig.eventKey) ?? false;
+              if (alreadyFired) continue;
+
+              const isEligible = sig.isIntrabarExit
+                ? sig.barTime >= alert.lastTriggeredBarTime
+                : sig.barTime > alert.lastTriggeredBarTime;
+              if (!isEligible) continue;
+
               await fireServerAlert(
                 alert,
-                ev.barClose,
-                ev.signalSummary,
-                ev.barTime,
-                ev.signalType ?? undefined
+                sig.triggerPrice,
+                sig.signalSummary,
+                sig.barTime,
+                sig.signalType,
+                {
+                  isExit: sig.isExit,
+                  exitReason: sig.exitReason,
+                  closedDirection: sig.closedDirection,
+                  isIntrabarExit: sig.isIntrabarExit,
+                  eventKey: sig.eventKey,
+                  updateClosedBarTime: !sig.isIntrabarExit,
+                }
               );
             }
           } else if (alert.kind === 'volume' && alert.volumeCondition) {
@@ -739,6 +934,7 @@ export function registerAlertEngine(
     let pineScript: string | undefined;
     let pineName: string | undefined;
     let pineAllowShort = true;
+    let pineBacktestSettings: Partial<BacktestSettings> | undefined;
 
     let volumeMaType: VolumeMaType | undefined;
     let volumeMaLength: number | undefined;
@@ -789,6 +985,7 @@ export function registerAlertEngine(
       }
       pineName = String(rawAlert.pineName || 'استراتژی پاین').trim().slice(0, 80);
       pineAllowShort = rawAlert.pineAllowShort !== false;
+      pineBacktestSettings = sanitizePineBacktestSettings(rawAlert.pineBacktestSettings, pineAllowShort);
     } else if (kind === 'volume') {
       const rawVolCond = rawAlert.volumeCondition;
       if (!isValidVolumeAlertCondition(rawVolCond)) {
@@ -932,6 +1129,7 @@ export function registerAlertEngine(
       pineScript,
       pineName,
       pineAllowShort,
+      pineBacktestSettings,
       volumeMaType,
       volumeMaLength,
       volumeCondition,

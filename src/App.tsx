@@ -604,7 +604,7 @@ export default function App() {
       if (isPriceAlertModalOpen || priceAlertsRef.current.some((a) => a.serverEnabled && a.active)) {
         void pollServerAlerts();
       }
-    }, 12_000);
+    }, 3_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
@@ -3149,6 +3149,7 @@ export default function App() {
         pineScript: input.pineScript,
         pineName: input.pineName,
         pineAllowShort: input.pineAllowShort,
+        pineBacktestSettings: input.pineBacktestSettings,
         volumeMaType: input.volumeMaType,
         volumeMaLength: input.volumeMaLength,
         volumeCondition: input.volumeCondition,
@@ -4714,6 +4715,7 @@ export default function App() {
           extractStrategyNameFromPine(script)
         }
         activePineAllowShort={settings.allowShort}
+        activePineBacktestSettings={settings}
         savedScripts={savedScripts}
         onAddAlert={handleAddPriceAlert}
         onToggleAlert={handleTogglePriceAlert}

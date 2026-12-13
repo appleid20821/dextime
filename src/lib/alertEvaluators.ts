@@ -256,11 +256,32 @@ export function evaluateOscillatorAlert(params: {
   };
 }
 
+export interface PineAlertSignalEvent {
+  eventKey: string;
+  signalType: 'buy' | 'sell';
+  barTime: number;
+  barClose: number;
+  triggerPrice: number;
+  isExit: boolean;
+  isIntrabarExit: boolean;
+  exitReason?: 'سیگنال' | 'حد سود' | 'حد ضرر' | 'استاپ تریل' | 'بسته در پایان';
+  closedDirection?: 'long' | 'short';
+  markerLabel: string;
+  signalSummary: string;
+}
+
 export interface PineEvalResult {
   triggered: boolean;
   signalType: 'buy' | 'sell' | null;
   barTime: number;
   barClose: number;
+  triggerPrice: number;
+  isExit?: boolean;
+  isIntrabarExit?: boolean;
+  exitReason?: 'سیگنال' | 'حد سود' | 'حد ضرر' | 'استاپ تریل' | 'بسته در پایان';
+  closedDirection?: 'long' | 'short';
+  eventKey?: string;
+  events: PineAlertSignalEvent[];
   strategyName: string;
   signalSummary: string;
   error?: string;
@@ -275,8 +296,24 @@ const DEFAULT_ALERT_BACKTEST_SETTINGS: BacktestSettings = {
   allowShort: true,
 };
 
+function isIntrabarRiskExitReason(
+  reason: string | undefined
+): reason is 'استاپ تریل' | 'حد ضرر' | 'حد سود' {
+  return reason === 'استاپ تریل' || reason === 'حد ضرر' || reason === 'حد سود';
+}
+
+function getExitShortTag(reason: 'سیگنال' | 'حد سود' | 'حد ضرر' | 'استاپ تریل' | 'بسته در پایان'): string {
+  if (reason === 'استاپ تریل') return 'TSL';
+  if (reason === 'حد ضرر') return 'SL';
+  if (reason === 'حد سود') return 'TP';
+  return 'Exit';
+}
+
 /**
  * Pure TypeScript sandboxed Pine Script v5 signal evaluator (zero eval/Function).
+ * - Entry signals & signal-based exits strictly obey `confirmOnClose` (bar close when true).
+ * - Intrabar risk exits (Trailing Stop / Stop Loss / Take Profit) are detected in REAL TIME
+ *   on the live forming bar using the exact execution price (`tr.exitPrice`), without waiting for candle close.
  */
 export function evaluatePineAlert(params: {
   candles: Candle[];
@@ -284,82 +321,267 @@ export function evaluatePineAlert(params: {
   signalFilter: PineSignalFilter;
   allowShort?: boolean;
   confirmOnClose?: boolean;
+  backtestSettings?: Partial<BacktestSettings>;
+  livePrice?: number | null;
 }): PineEvalResult | null {
-  const { candles, pineScript, signalFilter, allowShort = true, confirmOnClose = true } = params;
+  const {
+    candles,
+    pineScript,
+    signalFilter,
+    allowShort = true,
+    confirmOnClose = true,
+    backtestSettings,
+    livePrice,
+  } = params;
   if (!candles || candles.length < 40) return null;
   const code = String(pineScript || '').trim();
   if (!code || code.length > 32_768) return null;
 
-  const targetIdx = confirmOnClose ? candles.length - 2 : candles.length - 1;
-  if (targetIdx < 1 || targetIdx >= candles.length) return null;
-  const targetBar = candles[targetIdx];
+  const closedIdx = confirmOnClose ? candles.length - 2 : candles.length - 1;
+  const liveIdx = candles.length - 1;
+  if (closedIdx < 1 || closedIdx >= candles.length) return null;
+  const closedBar = candles[closedIdx];
+  const liveBar = candles[liveIdx];
 
-  const bt = runPineBacktest(code, candles, {
+  const mergedSettings: BacktestSettings = {
     ...DEFAULT_ALERT_BACKTEST_SETTINGS,
-    allowShort,
-  });
+    ...(backtestSettings || {}),
+    allowShort: backtestSettings?.tradeDirection
+      ? backtestSettings.tradeDirection !== 'long_only'
+      : (backtestSettings?.allowShort ?? allowShort),
+  };
+
+  const bt = runPineBacktest(code, candles, mergedSettings);
+  const strategyName = bt.strategyName || 'پاین اسکریپت';
 
   if (bt.error) {
     return {
       triggered: false,
       signalType: null,
-      barTime: targetBar.time,
-      barClose: targetBar.close,
-      strategyName: bt.strategyName || 'پاین اسکریپت',
+      barTime: closedBar.time,
+      barClose: closedBar.close,
+      triggerPrice: closedBar.close,
+      events: [],
+      strategyName,
       signalSummary: bt.error,
       error: bt.error,
     };
   }
 
-  let detected: 'buy' | 'sell' | null = null;
-  let markerLabel = '';
+  const matchesFilter = (sig: 'buy' | 'sell'): boolean =>
+    signalFilter === 'buy_or_sell' ||
+    (signalFilter === 'buy' && sig === 'buy') ||
+    (signalFilter === 'sell' && sig === 'sell');
 
-  // Check exact markers on the target bar
+  // Note: runPineBacktest returns bt.trades in NEWEST-FIRST order (index 0 = most recent trade).
+  const findExactEntryPrice = (barTime: number, dir: 'long' | 'short'): number | null => {
+    for (let i = 0; i < bt.trades.length; i++) {
+      const tr = bt.trades[i];
+      if (tr.entryTime === barTime && tr.direction === dir && Number.isFinite(tr.entryPrice) && tr.entryPrice > 0) {
+        return tr.entryPrice;
+      }
+    }
+    if (
+      bt.liveRiskLevels &&
+      bt.liveRiskLevels.entryTime === barTime &&
+      bt.liveRiskLevels.direction === dir &&
+      Number.isFinite(bt.liveRiskLevels.entryPrice) &&
+      bt.liveRiskLevels.entryPrice > 0
+    ) {
+      return bt.liveRiskLevels.entryPrice;
+    }
+    return null;
+  };
+
+  const events: PineAlertSignalEvent[] = [];
+  const seenKeys = new Set<string>();
+  const pushEvent = (ev: PineAlertSignalEvent) => {
+    if (seenKeys.has(ev.eventKey)) return;
+    seenKeys.add(ev.eventKey);
+    events.push(ev);
+  };
+
+  // Helper: inspect intrabar risk exits (TSL / SL / TP) already closed in bt.trades on a specific bar
+  // bt.trades is sorted newest-first (index 0 = latest trade).
+  const collectRiskExitsOnBar = (bar: Candle) => {
+    for (let i = 0; i < bt.trades.length; i++) {
+      const tr = bt.trades[i];
+      if (tr.exitTime === bar.time && isIntrabarRiskExitReason(tr.exitReason)) {
+        const sigType: 'buy' | 'sell' = tr.direction === 'long' ? 'sell' : 'buy';
+        if (!matchesFilter(sigType)) continue;
+        const exactPrice =
+          Number.isFinite(tr.exitPrice) && tr.exitPrice > 0 ? tr.exitPrice : bar.close;
+        const shortTag = getExitShortTag(tr.exitReason);
+        const posLabel = tr.direction === 'long' ? 'Long' : 'Short';
+        // Key tied to the trade's entryTime so a real-time liveRiskLevels trigger on bar N
+        // and the formal trade close on bar N+1 share the exact same dedup key (never duplicates!)
+        pushEvent({
+          eventKey: `pos:${tr.entryTime}:exit:${sigType}`,
+          signalType: sigType,
+          barTime: bar.time,
+          barClose: bar.close,
+          triggerPrice: exactPrice,
+          isExit: true,
+          isIntrabarExit: true,
+          exitReason: tr.exitReason,
+          closedDirection: tr.direction,
+          markerLabel: shortTag,
+          signalSummary: `خروج ${posLabel} با ${tr.exitReason} (${shortTag} · ${sigType === 'sell' ? 'SELL ▼' : 'BUY ▲'}) — ${strategyName}`,
+        });
+        break;
+      }
+    }
+  };
+
+  // 1. Closed-bar (or confirmed-bar) signals:
+  //    a) Safety-net check for any TSL/SL/TP exit that may have occurred right at bar close
+  collectRiskExitsOnBar(closedBar);
+
+  //    b) Entry signals (arrowUp / arrowDown) on closedBar (entries stay strictly on candle close when confirmOnClose=true)
+  //       Note: bt.markers is sorted oldest-first (last index = newest marker).
+  let detectedEntry: 'buy' | 'sell' | null = null;
+  let markerLabel = '';
   for (let i = bt.markers.length - 1; i >= 0; i--) {
     const m = bt.markers[i];
-    if (m.time < targetBar.time) break;
-    if (m.time === targetBar.time) {
+    if (m.time < closedBar.time) break;
+    if (m.time === closedBar.time) {
       if (m.shape === 'arrowUp') {
-        detected = 'buy';
+        detectedEntry = 'buy';
         markerLabel = m.text || 'Long';
         break;
       }
       if (m.shape === 'arrowDown') {
-        detected = 'sell';
+        detectedEntry = 'sell';
         markerLabel = m.text || 'Short';
         break;
       }
     }
   }
 
-  // Also detect long-only strategy.close("Long") exit signals as Sell when allowShort=false or script only closes long
-  if (!detected) {
-    for (let i = bt.trades.length - 1; i >= 0; i--) {
+  if (detectedEntry && matchesFilter(detectedEntry)) {
+    const dir: 'long' | 'short' = detectedEntry === 'buy' ? 'long' : 'short';
+    const exactEntryPrice = findExactEntryPrice(closedBar.time, dir) ?? closedBar.close;
+    pushEvent({
+      eventKey: `${closedBar.time}:entry:${detectedEntry}`,
+      signalType: detectedEntry,
+      barTime: closedBar.time,
+      barClose: closedBar.close,
+      triggerPrice: exactEntryPrice,
+      isExit: false,
+      isIntrabarExit: false,
+      markerLabel,
+      signalSummary: `سیگنال ${detectedEntry === 'buy' ? 'خرید (BUY ▲)' : 'فروش (SELL ▼)'} — ${strategyName} (${markerLabel})`,
+    });
+  } else if (!detectedEntry) {
+    // c) Signal-based close (e.g. strategy.close("Long")) on closedBar
+    for (let i = 0; i < bt.trades.length; i++) {
       const tr = bt.trades[i];
-      if (tr.exitTime < targetBar.time) break;
-      if (tr.exitTime === targetBar.time && tr.exitReason === 'سیگنال') {
-        detected = tr.direction === 'long' ? 'sell' : 'buy';
-        markerLabel = tr.direction === 'long' ? 'Exit Long (Sell)' : 'Exit Short (Buy)';
+      if (tr.exitTime === closedBar.time && tr.exitReason === 'سیگنال') {
+        const sigType: 'buy' | 'sell' = tr.direction === 'long' ? 'sell' : 'buy';
+        if (matchesFilter(sigType)) {
+          const exactExitPrice =
+            Number.isFinite(tr.exitPrice) && tr.exitPrice > 0 ? tr.exitPrice : closedBar.close;
+          const exitLabel = tr.direction === 'long' ? 'Exit Long (Sell)' : 'Exit Short (Buy)';
+          pushEvent({
+            eventKey: `${closedBar.time}:exit:سیگنال:${sigType}`,
+            signalType: sigType,
+            barTime: closedBar.time,
+            barClose: closedBar.close,
+            triggerPrice: exactExitPrice,
+            isExit: true,
+            isIntrabarExit: false,
+            exitReason: 'سیگنال',
+            closedDirection: tr.direction,
+            markerLabel: exitLabel,
+            signalSummary: `سیگنال ${sigType === 'buy' ? 'خرید (BUY ▲)' : 'فروش (SELL ▼)'} — ${strategyName} (${exitLabel})`,
+          });
+        }
         break;
       }
     }
   }
 
-  const matchesFilter =
-    detected !== null &&
-    (signalFilter === 'buy_or_sell' ||
-      (signalFilter === 'buy' && detected === 'buy') ||
-      (signalFilter === 'sell' && detected === 'sell'));
+  // 2. REAL-TIME intrabar risk exits (TSL / SL / TP) on the LIVE forming bar (never wait for candle close!)
+  if (liveBar.time !== closedBar.time) {
+    collectRiskExitsOnBar(liveBar);
+  }
+
+  // 3. REAL-TIME same-bar live price touch against active liveRiskLevels (e.g. Trail line just raised on this live bar
+  //    and live price immediately pulled back to touch/cross it before the next bar opens!)
+  const livePos = bt.liveRiskLevels;
+  const currentPx =
+    typeof livePrice === 'number' && Number.isFinite(livePrice) && livePrice > 0
+      ? livePrice
+      : liveBar.close;
+
+  if (livePos && Number.isFinite(currentPx) && currentPx > 0) {
+    const dir = livePos.direction;
+    const sigType: 'buy' | 'sell' = dir === 'long' ? 'sell' : 'buy';
+    if (matchesFilter(sigType)) {
+      const fSl = livePos.fixedStopPrice;
+      const tSl = livePos.trailingStopPrice;
+      const effStop = livePos.effectiveStopPrice;
+      const tp = livePos.takeProfitPrice;
+
+      let hitReason: 'استاپ تریل' | 'حد ضرر' | 'حد سود' | null = null;
+      let hitPrice: number | null = null;
+
+      if (dir === 'long') {
+        if (effStop !== null && Number.isFinite(effStop) && currentPx <= effStop) {
+          hitPrice = effStop;
+          hitReason =
+            tSl !== null && (fSl === null || tSl >= fSl) ? 'استاپ تریل' : 'حد ضرر';
+        } else if (tp !== null && Number.isFinite(tp) && currentPx >= tp) {
+          hitPrice = tp;
+          hitReason = 'حد سود';
+        }
+      } else {
+        if (effStop !== null && Number.isFinite(effStop) && currentPx >= effStop) {
+          hitPrice = effStop;
+          hitReason =
+            tSl !== null && (fSl === null || tSl <= fSl) ? 'استاپ تریل' : 'حد ضرر';
+        } else if (tp !== null && Number.isFinite(tp) && currentPx <= tp) {
+          hitPrice = tp;
+          hitReason = 'حد سود';
+        }
+      }
+
+      if (hitReason && hitPrice !== null && hitPrice > 0) {
+        const shortTag = getExitShortTag(hitReason);
+        const posLabel = dir === 'long' ? 'Long' : 'Short';
+        pushEvent({
+          eventKey: `pos:${livePos.entryTime}:exit:${sigType}`,
+          signalType: sigType,
+          barTime: liveBar.time,
+          barClose: currentPx,
+          triggerPrice: hitPrice,
+          isExit: true,
+          isIntrabarExit: true,
+          exitReason: hitReason,
+          closedDirection: dir,
+          markerLabel: shortTag,
+          signalSummary: `خروج ${posLabel} با ${hitReason} (${shortTag} · ${sigType === 'sell' ? 'SELL ▼' : 'BUY ▲'}) — ${strategyName}`,
+        });
+      }
+    }
+  }
+
+  const primary = events.length > 0 ? events[events.length - 1] : null;
 
   return {
-    triggered: matchesFilter,
-    signalType: matchesFilter ? detected : null,
-    barTime: targetBar.time,
-    barClose: targetBar.close,
-    strategyName: bt.strategyName || 'پاین اسکریپت',
-    signalSummary: matchesFilter
-      ? `سیگنال ${detected === 'buy' ? 'خرید (BUY ▲)' : 'فروش (SELL ▼)'} — ${bt.strategyName || 'پاین اسکریپت'} (${markerLabel})`
-      : '',
+    triggered: primary !== null,
+    signalType: primary ? primary.signalType : null,
+    barTime: primary ? primary.barTime : closedBar.time,
+    barClose: primary ? primary.barClose : closedBar.close,
+    triggerPrice: primary ? primary.triggerPrice : closedBar.close,
+    isExit: primary?.isExit,
+    isIntrabarExit: primary?.isIntrabarExit,
+    exitReason: primary?.exitReason,
+    closedDirection: primary?.closedDirection,
+    eventKey: primary?.eventKey,
+    events,
+    strategyName,
+    signalSummary: primary ? primary.signalSummary : '',
   };
 }
 

@@ -1,4 +1,4 @@
-import type { Timeframe } from '../types/market';
+import type { BacktestSettings, Timeframe } from '../types/market';
 import type {
   OscillatorAlertCondition,
   PineSignalFilter,
@@ -53,6 +53,7 @@ export interface PriceAlert {
   pineScript?: string;
   pineName?: string;
   pineAllowShort?: boolean;
+  pineBacktestSettings?: Partial<BacktestSettings>;
   // Volume / Volume MA alert fields
   volumeMaType?: VolumeMaType;
   volumeMaLength?: number;

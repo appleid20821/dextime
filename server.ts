@@ -6804,6 +6804,41 @@ app.get('/api/stream', (req, res) => {
 });
 
 // 24/7 Server-Side Background Alert Engine (stays active when browsers are closed)
+const fetchAlertLatestCandles = async (
+  market: { marketType: 'cex' | 'dex' | 'forex'; symbol: string; chainId?: string; pairAddress?: string },
+  timeframe: string
+): Promise<Candle[]> => {
+  const safeInterval = timeframe in INTERVAL_CONFIG ? timeframe : '15m';
+  const cfg = INTERVAL_CONFIG[safeInterval] ?? INTERVAL_CONFIG['15m'];
+  try {
+    if (market.marketType === 'forex') {
+      const { candles } = await fetchForexLiveUpdate(market.symbol, safeInterval);
+      return Array.isArray(candles) ? candles : [];
+    }
+    if (market.marketType === 'cex') {
+      const venues = await resolveCexVenues(market.symbol);
+      const primaryUrl = venues.hasMexc
+        ? `${MEXC_BASE}/api/v3/klines?symbol=${encodeURIComponent(market.symbol)}&interval=${cfg.mexc}&limit=3`
+        : `${BINANCE_VISION_API}/api/v3/klines?symbol=${encodeURIComponent(market.symbol)}&interval=${cfg.binance}&limit=3`;
+      const rawKlines = await fetchJsonWithRetry<unknown[][]>(primaryUrl, 4500, 0).catch(() =>
+        venues.hasBinance
+          ? fetchJsonWithRetry<unknown[][]>(
+              `${BINANCE_VISION_API}/api/v3/klines?symbol=${encodeURIComponent(market.symbol)}&interval=${cfg.binance}&limit=3`,
+              4500,
+              0
+            )
+          : ([] as unknown[][])
+      );
+      if (Array.isArray(rawKlines) && rawKlines.length > 0) {
+        return rawKlines.map(parseKlineRow).sort((a, b) => a.time - b.time);
+      }
+    }
+  } catch {
+    // ignore transient live kline errors; ticker livePrice patch still applies
+  }
+  return [];
+};
+
 registerAlertEngine(app, CACHE_DIR, {
   fetchLivePrice: async (market) => {
     try {
@@ -6813,10 +6848,14 @@ registerAlertEngine(app, CACHE_DIR, {
       return null;
     }
   },
+  fetchLatestCandles: async (market, timeframe) => fetchAlertLatestCandles(market, timeframe),
   fetchRecentCandles: async (market, timeframe, limit) => {
     const safeInterval = timeframe in INTERVAL_CONFIG ? timeframe : '15m';
     const safeLimit = Math.min(500, Math.max(100, limit));
-    const ds = await syncHistoricalKlines(market, safeInterval, safeLimit);
+    const [ds, liveBars] = await Promise.all([
+      syncHistoricalKlines(market, safeInterval, safeLimit),
+      fetchAlertLatestCandles(market, safeInterval),
+    ]);
     const takeCount = Math.min(ds.count, safeLimit);
     const startIdx = ds.count - takeCount;
     const out: Candle[] = new Array(takeCount);
@@ -6831,7 +6870,23 @@ registerAlertEngine(app, CACHE_DIR, {
         volume: ds.buffer[off + 5],
       };
     }
-    return out;
+    for (const lb of liveBars) {
+      if (!Number.isFinite(lb.time) || lb.time <= 0) continue;
+      const last = out[out.length - 1];
+      if (!last || lb.time > last.time) {
+        out.push(lb);
+      } else {
+        const idx = out.findIndex((c) => c.time === lb.time);
+        if (idx >= 0) {
+          out[idx] = {
+            ...lb,
+            high: Math.max(out[idx].high, lb.high),
+            low: Math.min(out[idx].low, lb.low),
+          };
+        }
+      }
+    }
+    return out.length > safeLimit ? out.slice(-safeLimit) : out;
   },
 });
 

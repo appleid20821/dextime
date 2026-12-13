@@ -293,6 +293,8 @@ export interface ExchangeTemplateContext {
   limitOffsetPct?: number;
   message?: string;
   timestampIso?: string;
+  isExit?: boolean;
+  closedDirection?: 'long' | 'short';
 }
 
 function splitBaseQuote(pairLabel: string, rawSymbol?: string): { base: string; quote: string; ticker: string } {
@@ -389,9 +391,15 @@ export function renderExchangeWebhookPayload(
 
   const sideUpper = action.toUpperCase();
   const sideCap = action === 'buy' ? 'Buy' : 'Sell';
-  const okxAction = action === 'buy' ? 'ENTER_LONG' : 'ENTER_SHORT';
-  const marketPos = action === 'buy' ? 'long' : 'short';
-  const posSize = action === 'buy' ? (ctx.orderSize || '1') : `-${ctx.orderSize || '1'}`;
+  const okxAction = ctx.isExit
+    ? ctx.closedDirection === 'short' || action === 'buy'
+      ? 'EXIT_SHORT'
+      : 'EXIT_LONG'
+    : action === 'buy'
+      ? 'ENTER_LONG'
+      : 'ENTER_SHORT';
+  const marketPos = ctx.isExit ? 'flat' : action === 'buy' ? 'long' : 'short';
+  const posSize = ctx.isExit ? '0' : action === 'buy' ? (ctx.orderSize || '1') : `-${ctx.orderSize || '1'}`;
 
   const priceStr = formatCleanPrice(ctx.price);
   const computedOrderPrice = computeExchangeOrderPrice(ctx.price, action, activeOrderType, limitOffsetPct);

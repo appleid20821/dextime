@@ -172,6 +172,10 @@ export interface AlertDeliveryInput {
   targetPrice: number;
   triggeredPrice: number;
   signalAction?: 'buy' | 'sell';
+  isExit?: boolean;
+  exitReason?: string;
+  closedDirection?: 'long' | 'short';
+  isIntrabarExit?: boolean;
   strategyName?: string;
   signalSummary?: string;
   message?: string;
@@ -259,7 +263,19 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
           lines.push(`قیمت لحظه‌ای: $${formatNumberClean(safeTriggeredPrice)}`);
         } else {
           if (signalSummary) lines.push(`سیگنال: ${signalSummary}`);
-          if (safeTriggeredPrice > 0) lines.push(`قیمت کندل: $${formatNumberClean(safeTriggeredPrice)}`);
+          if (safeTriggeredPrice > 0) {
+            if (kind === 'pine' && input.isExit) {
+              const reasonLabel = input.exitReason ? ` (${input.exitReason})` : '';
+              lines.push(`قیمت خروج${reasonLabel}: $${formatNumberClean(safeTriggeredPrice)}`);
+            } else if (kind === 'pine') {
+              lines.push(`قیمت ورود معامله: $${formatNumberClean(safeTriggeredPrice)}`);
+            } else {
+              lines.push(`قیمت کندل: $${formatNumberClean(safeTriggeredPrice)}`);
+            }
+          }
+          if (kind === 'pine' && input.isIntrabarExit) {
+            lines.push('اجرا: لحظه‌ای در حین کندل (Real-time)');
+          }
         }
         if (customMsg) {
           lines.push(`پیام: ${customMsg}`);
@@ -334,6 +350,11 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
           condition,
           targetPrice: targetPrice || null,
           triggeredPrice: safeTriggeredPrice,
+          signalAction: input.signalAction ?? null,
+          isExit: Boolean(input.isExit),
+          exitReason: input.exitReason ?? null,
+          closedDirection: input.closedDirection ?? null,
+          realtimeIntrabar: Boolean(input.isIntrabarExit),
           signalSummary: signalSummary || null,
           message: customMsg || summaryLine,
           triggeredAt: triggeredAtIso,
@@ -437,6 +458,8 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
           limitOffsetPct: clampLimitOffsetPct(ex.limitOffsetPct ?? 0),
           message: customMsg || signalSummary,
           timestampIso: triggeredAtIso,
+          isExit: Boolean(input.isExit),
+          closedDirection: input.closedDirection,
         });
 
         if (!rendered.ok) {
@@ -493,7 +516,7 @@ export function registerAlertRoutes(app: Express): void {
     res.json({
       serverTelegramConfigured: TELEGRAM_TOKEN_REGEX.test(serverToken),
       backgroundWorkerEnabled: true,
-      pollIntervalSec: 12,
+      pollIntervalSec: 3,
     });
   });
 
@@ -530,6 +553,11 @@ export function registerAlertRoutes(app: Express): void {
       targetPrice,
       triggeredPrice: Number(body.triggeredPrice ?? targetPrice),
       signalAction: body.signalAction,
+      isExit: Boolean(body.isExit),
+      exitReason: typeof body.exitReason === 'string' ? body.exitReason.slice(0, 64) : undefined,
+      closedDirection:
+        body.closedDirection === 'long' || body.closedDirection === 'short' ? body.closedDirection : undefined,
+      isIntrabarExit: Boolean(body.isIntrabarExit),
       strategyName: body.strategyName,
       signalSummary: body.signalSummary,
       message: body.message,

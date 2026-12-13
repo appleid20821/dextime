@@ -26,7 +26,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { Candle, MarketPair, Timeframe } from '../types/market';
+import type { BacktestSettings, Candle, MarketPair, Timeframe } from '../types/market';
 import type { SavedPineScript } from '../lib/userStorage';
 import {
   ALERT_OSCILLATORS,
@@ -88,6 +88,7 @@ export interface CreateAlertInput {
   pineScript?: string;
   pineName?: string;
   pineAllowShort?: boolean;
+  pineBacktestSettings?: Partial<BacktestSettings>;
   volumeMaType?: VolumeMaType;
   volumeMaLength?: number;
   volumeCondition?: VolumeAlertCondition;
@@ -120,6 +121,7 @@ interface FloatingPriceAlertModalProps {
   activePineScript: string;
   activePineName: string;
   activePineAllowShort: boolean;
+  activePineBacktestSettings?: BacktestSettings;
   savedScripts: SavedPineScript[];
   onAddAlert: (input: CreateAlertInput) => Promise<{ ok: boolean; error?: string }>;
   onToggleAlert: (alertId: string) => void;
@@ -179,6 +181,7 @@ export function FloatingPriceAlertModal({
   activePineScript,
   activePineName,
   activePineAllowShort,
+  activePineBacktestSettings,
   savedScripts,
   onAddAlert,
   onToggleAlert,
@@ -279,6 +282,10 @@ export function FloatingPriceAlertModal({
     setTab(initialTab);
     setAlertKind(initialKind);
     setAlertTimeframe(activeTimeframe);
+    if (initialKind !== 'price') {
+      setFrequency('every_time');
+      setServerEnabled(true);
+    }
   }, [open, initialTab, initialKind, draftNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Pre-fill target price & defaults whenever opened or chart hover clicked
@@ -693,6 +700,13 @@ export function FloatingPriceAlertModal({
       pineScript: alertKind === 'pine' ? pineCodeDraft.trim() : undefined,
       pineName: alertKind === 'pine' ? pineNameDraft.trim() || 'پاین‌اسکریپت' : undefined,
       pineAllowShort: alertKind === 'pine' ? pineAllowShort : undefined,
+      pineBacktestSettings:
+        alertKind === 'pine' && activePineBacktestSettings
+          ? {
+              ...activePineBacktestSettings,
+              allowShort: pineAllowShort,
+            }
+          : undefined,
       volumeMaType: alertKind === 'volume' ? volumeMaType : undefined,
       volumeMaLength: alertKind === 'volume' ? volumeMaLength : undefined,
       volumeCondition: alertKind === 'volume' ? volumeCondition : undefined,

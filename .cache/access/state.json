@@ -5,7 +5,7 @@
       "displayName": "Morteza Farhoomand",
       "source": "firebase",
       "firstSeenAtMs": 1796870300809,
-      "lastSeenAtMs": 1796872820804,
+      "lastSeenAtMs": 1797123257894,
       "trialEndsAtMs": 1797475100809,
       "manualTier": "auto",
       "manualPremiumEndsAtMs": null,
@@ -46,5 +46,7 @@
   },
   "adminEmails": [],
   "adminWallets": [],
-  "walletAdminSessions": []
+  "walletAdminSessions": [],
+  "chatMenuEnabled": true,
+  "featureGates": {}
 }
