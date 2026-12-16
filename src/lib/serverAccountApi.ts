@@ -10,6 +10,14 @@ export interface ServerAccountUser {
   language?: LanguageCode;
 }
 
+export interface AuthPolicyInfo {
+  registrationEnabled: boolean;
+  registrationClosedMessage: string;
+  requireEmailVerification: boolean;
+  gmailOnlyRegistration: boolean;
+  smtpConfigured: boolean;
+}
+
 export interface ServerUserDataResponse {
   scripts: SavedPineScript[];
   workspace: Partial<PersistedWorkspace> | null;
@@ -37,6 +45,136 @@ export async function apiGetMe(): Promise<ServerAccountUser | null> {
   } catch {
     return null;
   }
+}
+
+export async function apiGetAuthPolicy(): Promise<AuthPolicyInfo> {
+  const fallback: AuthPolicyInfo = {
+    registrationEnabled: true,
+    registrationClosedMessage:
+      'ثبت‌نام کاربر جدید در حال حاضر موقتاً غیرفعال است. در صورت نیاز می‌توانید از بخش پشتیبانی بدون ورود با مدیر سایت در ارتباط باشید.',
+    requireEmailVerification: false,
+    gmailOnlyRegistration: true,
+    smtpConfigured: false,
+  };
+  try {
+    const res = await fetch('/api/auth/policy', {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      return fallback;
+    }
+    const data = await parseJsonSafe<Partial<AuthPolicyInfo>>(res);
+    return {
+      registrationEnabled: data.registrationEnabled !== false,
+      registrationClosedMessage:
+        typeof data.registrationClosedMessage === 'string' && data.registrationClosedMessage.trim()
+          ? data.registrationClosedMessage.trim()
+          : fallback.registrationClosedMessage,
+      requireEmailVerification: data.requireEmailVerification === true,
+      gmailOnlyRegistration: data.gmailOnlyRegistration !== false,
+      smtpConfigured: Boolean(data.smtpConfigured),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function apiRequestRegisterCode(
+  email: string,
+  password: string,
+  displayName?: string,
+  language?: LanguageCode
+): Promise<{ ok: true; email: string; expiresInSec: number; cooldownSec: number }> {
+  const res = await fetch('/api/auth/register/request-code', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ETHLab',
+    },
+    body: JSON.stringify({ email, password, displayName, language }),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    email?: string;
+    expiresInSec?: number;
+    cooldownSec?: number;
+    retryAfterSec?: number;
+  }>(res);
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || 'ارسال کد تایید به جیمیل ناموفق بود.');
+  }
+  return {
+    ok: true,
+    email: data.email || email,
+    expiresInSec: data.expiresInSec ?? 600,
+    cooldownSec: data.cooldownSec ?? 60,
+  };
+}
+
+export async function apiVerifyRegisterCode(
+  email: string,
+  code: string
+): Promise<ServerAccountUser> {
+  const res = await fetch('/api/auth/register/verify-code', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ETHLab',
+    },
+    body: JSON.stringify({ email, code }),
+  });
+  const data = await parseJsonSafe<{ user?: ServerAccountUser }>(res);
+  if (!res.ok || !data.user) {
+    throw new Error(data.error || 'تایید کد ناموفق بود.');
+  }
+  return data.user;
+}
+
+export async function apiRequestPasswordResetCode(
+  email: string
+): Promise<{ ok: true; message: string; cooldownSec: number }> {
+  const res = await fetch('/api/auth/password-reset/request-code', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ETHLab',
+    },
+    body: JSON.stringify({ email }),
+  });
+  const data = await parseJsonSafe<{ ok?: boolean; message?: string; cooldownSec?: number }>(res);
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || 'ارسال کد بازیابی رمز عبور ناموفق بود.');
+  }
+  return {
+    ok: true,
+    message: data.message || 'کد بازیابی ۶ رقمی به جیمیل شما ارسال شد.',
+    cooldownSec: data.cooldownSec ?? 60,
+  };
+}
+
+export async function apiConfirmPasswordReset(
+  email: string,
+  code: string,
+  newPassword: string
+): Promise<ServerAccountUser> {
+  const res = await fetch('/api/auth/password-reset/confirm', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ETHLab',
+    },
+    body: JSON.stringify({ email, code, newPassword }),
+  });
+  const data = await parseJsonSafe<{ ok?: boolean; user?: ServerAccountUser }>(res);
+  if (!res.ok || !data.user) {
+    throw new Error(data.error || 'بازنشانی رمز عبور ناموفق بود.');
+  }
+  return data.user;
 }
 
 export async function apiRegister(

@@ -9,16 +9,18 @@ import {
   Clock,
   Code2,
   Copy,
+  Droplets,
   Flame,
   KeyRound,
   Layers,
+  LayoutGrid,
   LineChart,
   Loader2,
   Lock,
   Maximize2,
   MessageSquare,
   Moon,
-  Play,
+  Palette,
   Rewind,
   Search,
   Shield,
@@ -43,6 +45,54 @@ import { evaluatePineIndicatorScript, runPineBacktest } from './lib/pineEngine';
 import { evaluateVolumeAlert } from './lib/alertEvaluators';
 import { formatAssetPrice, formatCompactUsd, truncateAddress } from './lib/format';
 import { EthChart, type BarReplayControl, type SyncProgress } from './components/EthChart';
+import { ChartAppearanceModal, type StyleTab } from './components/ChartAppearanceModal';
+import { ChartQuickTradeBar } from './components/ChartQuickTradeBar';
+import { LivePositionsDock } from './components/LivePositionsDock';
+import {
+  cancelLBankManualOrder,
+  executeLBankManualTrade,
+  fetchLBankStatus,
+} from './lib/lbankClient';
+import {
+  cancelMexcManualOrder,
+  executeMexcManualTrade,
+  fetchMexcLivePositions,
+  fetchMexcStatus,
+} from './lib/mexcClient';
+import {
+  computeLiquidationPrice,
+  computePositionPnl,
+  getTradingExchangeShortName,
+  loadTradingBook,
+  saveTradingBook,
+  useRealtimeBookPrices,
+  type ClosedTradeRecord,
+  type LiveOpenOrder,
+  type LivePosition,
+  type TradeMarginMode,
+  type TradeMarketMode,
+  type TradeOrderType,
+  type TradingBookState,
+} from './lib/realtimeTrading';
+import { MultiChartTile } from './components/MultiChartTile';
+import { MultiChartLayoutMenu } from './components/MultiChartLayoutMenu';
+import {
+  ensureSixteenPanes,
+  loadMultiChartWorkspace,
+  saveMultiChartWorkspace,
+  type ChartGridLayout,
+  type ChartPaneConfig,
+} from './lib/multiChartWorkspace';
+import {
+  getCachedPaneCandles,
+  seedCachedPaneCandles,
+} from './lib/multiChartDataCache';
+import {
+  DEFAULT_CHART_STYLE,
+  loadChartStyle,
+  saveChartStyle,
+  type ChartStyleConfig,
+} from './lib/chartStylePrefs';
 import { IndicatorsModal } from './components/IndicatorsModal';
 import { IndicatorSettingsFloat } from './components/IndicatorSettingsFloat';
 import { FloatingPineEditor } from './components/FloatingPineEditor';
@@ -84,6 +134,7 @@ import {
 } from './lib/technicalIndicators';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
 import { DexTrendingModal } from './components/DexTrendingModal';
+import { DexPlusWorkspace } from './components/DexPlusWorkspace';
 import { AccountMenu } from './components/AccountMenu';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { AuthModal } from './components/AuthModal';
@@ -171,6 +222,15 @@ import {
   type SavedPineScript,
 } from './lib/userStorage';
 
+const SECONDS_TIMEFRAMES: { id: Timeframe; label: string }[] = [
+  { id: '1s', label: '1s' },
+  { id: '5s', label: '5s' },
+  { id: '10s', label: '10s' },
+  { id: '15s', label: '15s' },
+  { id: '30s', label: '30s' },
+  { id: '45s', label: '45s' },
+];
+
 const TIMEFRAMES: { id: Timeframe; label: string }[] = [
   { id: '1m', label: '1m' },
   { id: '5m', label: '5m' },
@@ -205,6 +265,9 @@ const DEFAULT_SETTINGS: BacktestSettings = {
   allowShort: true,
   reverseSignals: false,
   showRiskLevelsOnChart: false,
+  liquidationEnabled: false,
+  leverage: 10,
+  marginMode: 'isolated',
 };
 
 const BLANK_PINE_TEMPLATE = `//@version=5
@@ -319,9 +382,11 @@ export default function App() {
   );
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isTrendingOpen, setIsTrendingOpen] = useState(false);
+  const [isDexPlusOpen, setIsDexPlusOpen] = useState(false);
   const [isWalletModalOpen, setIsWalletModalOpen] = useState(false);
   const [isAdminModalOpen, setIsAdminModalOpen] = useState(false);
   const [isChatModalOpen, setIsChatModalOpen] = useState(false);
+  const [chatGuestSupportMode, setChatGuestSupportMode] = useState(false);
   const [upgradePromptFeature, setUpgradePromptFeature] = useState<string | null>(null);
   const [connectedWallet, setConnectedWallet] = useState<ConnectedReadOnlyWallet | null>(null);
   const [accessStatus, setAccessStatus] = useState<UserAccessStatus | null>(null);
@@ -358,10 +423,59 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [streamConnected, setStreamConnected] = useState(false);
 
-  // Chart visibility controls (by default clean chart: only active strategy lines & last user indicators)
-  const [showVolume, setShowVolume] = useState(false);
-  const [showIndicators, setShowIndicators] = useState(true);
-  const [showMarkers, setShowMarkers] = useState(false);
+  // Chart visibility controls (by default: ONLY signals ON, all other overlays OFF unless user changes them)
+  const chartVisStorageKey = useMemo(() => {
+    const safe = scopeKey.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 64) || 'guest';
+    return `ethlab_chart_vis_v2_${safe}`;
+  }, [scopeKey]);
+  const readChartVisPrefs = useCallback((key: string) => {
+    const defaults = {
+      showVolume: false,
+      showIndicators: false,
+      showMarkers: true,
+      showForexSessions: false,
+    };
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return defaults;
+      const parsed = JSON.parse(raw) as Partial<typeof defaults>;
+      return {
+        showVolume: typeof parsed.showVolume === 'boolean' ? parsed.showVolume : defaults.showVolume,
+        showIndicators:
+          typeof parsed.showIndicators === 'boolean' ? parsed.showIndicators : defaults.showIndicators,
+        showMarkers: typeof parsed.showMarkers === 'boolean' ? parsed.showMarkers : defaults.showMarkers,
+        showForexSessions:
+          typeof parsed.showForexSessions === 'boolean'
+            ? parsed.showForexSessions
+            : defaults.showForexSessions,
+      };
+    } catch {
+      return defaults;
+    }
+  }, []);
+  const initialChartVis = useMemo(
+    () => readChartVisPrefs('ethlab_chart_vis_v2_guest'),
+    [readChartVisPrefs]
+  );
+  const [showVolume, setShowVolume] = useState<boolean>(initialChartVis.showVolume);
+  const [showIndicators, setShowIndicators] = useState<boolean>(initialChartVis.showIndicators);
+  const [showMarkers, setShowMarkers] = useState<boolean>(initialChartVis.showMarkers);
+  const [showForexSessions, setShowForexSessions] = useState<boolean>(initialChartVis.showForexSessions);
+  const hydratedChartVisKeyRef = useRef<string | null>(null);
+  const [chartStyle, setChartStyle] = useState<ChartStyleConfig>(() => loadChartStyle('guest'));
+  const hydratedChartStyleScopeRef = useRef<string | null>(null);
+  const [isChartStyleModalOpen, setIsChartStyleModalOpen] = useState(false);
+  const [chartStyleInitialTab, setChartStyleInitialTab] = useState<StyleTab | undefined>(undefined);
+  const [tradingBook, setTradingBook] = useState<TradingBookState>(() => loadTradingBook('guest'));
+  const hydratedTradingBookScopeRef = useRef<string | null>(null);
+  const [lbankLiveConnected, setLbankLiveConnected] = useState<boolean>(false);
+  const [mexcLiveConnected, setMexcLiveConnected] = useState<boolean>(false);
+  const [mexcLiveSyncedAt, setMexcLiveSyncedAt] = useState<number | null>(null);
+  const [tradeSubmitting, setTradeSubmitting] = useState<'buy' | 'sell' | null>(null);
+  const [tradeFeedback, setTradeFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [closingPositionId, setClosingPositionId] = useState<string | null>(null);
+  const [cancelingOrderId, setCancelingOrderId] = useState<string | null>(null);
+  const tradeFeedbackTimerRef = useRef<number | null>(null);
   const [fitSignal, setFitSignal] = useState(0);
   const [focusTime, setFocusTime] = useState<number | null>(null);
   const [focusNonce, setFocusNonce] = useState(0);
@@ -517,6 +631,14 @@ export default function App() {
               local.triggerCount !== srv.triggerCount ||
               local.lastTriggeredAt !== srv.lastTriggeredAt ||
               local.lastSignalSummary !== srv.lastSignalSummary ||
+              local.lastDeliverySummary !== srv.lastDeliverySummary ||
+              local.lastCheckedAt !== srv.lastCheckedAt ||
+              local.lastEvalError !== srv.lastEvalError ||
+              local.exchangePresetId !== srv.exchangePresetId ||
+              local.exchangeOrderSize !== srv.exchangeOrderSize ||
+              local.exchangeBuyOrderType !== srv.exchangeBuyOrderType ||
+              local.exchangeSellOrderType !== srv.exchangeSellOrderType ||
+              (typeof srv.hasExchange === 'boolean' && Boolean(local.channels.exchange) !== srv.hasExchange) ||
               !local.serverSynced
             ) {
               changed = true;
@@ -527,6 +649,17 @@ export default function App() {
                 lastTriggeredAt: srv.lastTriggeredAt ?? local.lastTriggeredAt,
                 lastTriggeredBarTime: srv.lastTriggeredBarTime ?? local.lastTriggeredBarTime,
                 lastSignalSummary: srv.lastSignalSummary ?? local.lastSignalSummary,
+                lastDeliverySummary: srv.lastDeliverySummary ?? local.lastDeliverySummary,
+                lastCheckedAt: srv.lastCheckedAt ?? local.lastCheckedAt,
+                lastEvalError: srv.lastEvalError,
+                exchangePresetId: srv.exchangePresetId ?? local.exchangePresetId,
+                exchangeOrderSize: srv.exchangeOrderSize ?? local.exchangeOrderSize,
+                exchangeBuyOrderType: srv.exchangeBuyOrderType ?? local.exchangeBuyOrderType,
+                exchangeSellOrderType: srv.exchangeSellOrderType ?? local.exchangeSellOrderType,
+                channels:
+                  typeof srv.hasExchange === 'boolean'
+                    ? { ...local.channels, exchange: srv.hasExchange }
+                    : local.channels,
                 serverSynced: true,
               };
             }
@@ -601,7 +734,11 @@ export default function App() {
 
     void pollServerAlerts();
     const id = window.setInterval(() => {
-      if (isPriceAlertModalOpen || priceAlertsRef.current.some((a) => a.serverEnabled && a.active)) {
+      if (
+        isPriceAlertModalOpen ||
+        isFloatingStrategySettingsOpen ||
+        priceAlertsRef.current.some((a) => a.serverEnabled && a.active)
+      ) {
         void pollServerAlerts();
       }
     }, 3_000);
@@ -609,7 +746,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [alertOwnerKey, isPriceAlertModalOpen]);
+  }, [alertOwnerKey, isPriceAlertModalOpen, isFloatingStrategySettingsOpen]);
 
   useEffect(() => {
     hydratedIndicatorsKeyRef.current = null;
@@ -1054,13 +1191,18 @@ export default function App() {
 
   // Fetch and keep Free / 7-day Trial / Premium / Admin access status synced with server
   const refreshAccessStatus = useCallback(async (walletOverride?: string | null) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     try {
       const targetWallet =
         walletOverride !== undefined ? walletOverride : connectedWallet?.address ?? null;
       const status = await apiGetAccessStatus(targetWallet);
       setAccessStatus(status);
     } catch (err) {
-      console.error('Access status sync error:', err);
+      if (err instanceof TypeError) {
+        console.warn('Access status sync paused (transient network/server restart):', err.message);
+      } else {
+        console.warn('Access status sync warning:', err);
+      }
     }
   }, [connectedWallet?.address]);
 
@@ -1237,7 +1379,42 @@ export default function App() {
       // ignore storage errors
     }
   }, [selectedTimezone]);
-  const [showForexSessions, setShowForexSessions] = useState<boolean>(false);
+  useEffect(() => {
+    const prefs = readChartVisPrefs(chartVisStorageKey);
+    hydratedChartVisKeyRef.current = chartVisStorageKey;
+    setShowVolume(prefs.showVolume);
+    setShowIndicators(prefs.showIndicators);
+    setShowMarkers(prefs.showMarkers);
+    setShowForexSessions(prefs.showForexSessions);
+  }, [chartVisStorageKey, readChartVisPrefs]);
+
+  useEffect(() => {
+    if (hydratedChartVisKeyRef.current !== chartVisStorageKey) return;
+    try {
+      window.localStorage.setItem(
+        chartVisStorageKey,
+        JSON.stringify({
+          showVolume,
+          showIndicators,
+          showMarkers,
+          showForexSessions,
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [chartVisStorageKey, showVolume, showIndicators, showMarkers, showForexSessions]);
+
+  useEffect(() => {
+    const loaded = loadChartStyle(scopeKey);
+    hydratedChartStyleScopeRef.current = scopeKey;
+    setChartStyle(loaded);
+  }, [scopeKey]);
+
+  useEffect(() => {
+    if (hydratedChartStyleScopeRef.current !== scopeKey) return;
+    saveChartStyle(scopeKey, chartStyle);
+  }, [scopeKey, chartStyle]);
 
   const isFeatureVip = useCallback(
     (featureId: SiteFeatureId): boolean => {
@@ -1250,7 +1427,8 @@ export default function App() {
         featureId === 'range_backtest' ||
         featureId === 'dex_trending' ||
         featureId === 'unlimited_scripts' ||
-        featureId === 'strategy_optimizer'
+        featureId === 'strategy_optimizer' ||
+        featureId === 'multi_chart_pro'
       );
     },
     [accessStatus?.featureGates]
@@ -1271,12 +1449,12 @@ export default function App() {
     };
   }, [refreshAccessStatus]);
 
-  // Immediately close Chat Room modal if Admin disables the Chat Room menu globally
+  // Immediately close Chat Room modal if Admin disables the Chat Room menu globally (except guest direct support)
   useEffect(() => {
-    if (!chatMenuEnabled && isChatModalOpen) {
+    if (!chatMenuEnabled && isChatModalOpen && !chatGuestSupportMode) {
       setIsChatModalOpen(false);
     }
-  }, [chatMenuEnabled, isChatModalOpen]);
+  }, [chatMenuEnabled, isChatModalOpen, chatGuestSupportMode]);
 
   useEffect(() => {
     if (isGuest) {
@@ -1289,6 +1467,13 @@ export default function App() {
     }
   }, [isGuest, hasPremiumAccess, historyLimit, isFeatureVip]);
 
+  // Sub-minute second candles (1s-45s) are supported on crypto CEX pairs; auto-fallback to 1m on DEX/Forex
+  useEffect(() => {
+    if (activePair.marketType !== 'cex' && timeframe.endsWith('s')) {
+      setTimeframe('1m');
+    }
+  }, [activePair.marketType, timeframe]);
+
   const requireFeatureAccess = useCallback(
     (featureId: SiteFeatureId, featureLabel: string): boolean => {
       if (!isFeatureVip(featureId)) return true;
@@ -1298,6 +1483,340 @@ export default function App() {
     },
     [isFeatureVip, hasPremiumAccess]
   );
+
+  // Multi-Chart Simultaneous Workspace (1 & 2 Free; 4, 8 & 16 VIP — click any pane to bind all controls, Pine, settings & reports)
+  const [multiChartLayout, setMultiChartLayout] = useState<ChartGridLayout>(1);
+  const [activePaneIndex, setActivePaneIndex] = useState<number>(0);
+  const [zoomedPaneIndex, setZoomedPaneIndex] = useState<number | null>(null);
+  const [multiPanes, setMultiPanes] = useState<ChartPaneConfig[]>(() =>
+    ensureSixteenPanes([], {
+      pair: activePair,
+      timeframe,
+      historyLimit,
+      script,
+      appliedScript,
+      activePresetId,
+      activeSavedScriptId,
+      activeCatalogScriptId,
+      settings,
+      activeIndicators,
+      showVolume,
+      showIndicators,
+      showMarkers,
+      showForexSessions,
+      chartStyle,
+      selectedTimezone,
+    })
+  );
+  const multiPanesRef = useRef<ChartPaneConfig[]>(multiPanes);
+  multiPanesRef.current = multiPanes;
+  const hydratedMultiScopeRef = useRef<string | null>(null);
+  const isSwitchingPaneRef = useRef<boolean>(false);
+
+  // Hydrate saved multi-chart layout & panes when account scope changes
+  useEffect(() => {
+    if (!authReady) return;
+    hydratedMultiScopeRef.current = null;
+    const loaded = loadMultiChartWorkspace(scopeKey, {
+      pair: activePair,
+      timeframe,
+      historyLimit,
+      script,
+      appliedScript,
+      activePresetId,
+      activeSavedScriptId,
+      activeCatalogScriptId,
+      settings,
+      activeIndicators,
+      showVolume,
+      showIndicators,
+      showMarkers,
+      showForexSessions,
+      chartStyle,
+      selectedTimezone,
+    });
+    const safeLayout: ChartGridLayout =
+      loaded.layout > 2 && isFeatureVip('multi_chart_pro') && !hasPremiumAccess
+        ? 2
+        : loaded.layout;
+    const safeIdx = Math.max(0, Math.min(safeLayout - 1, loaded.activePaneIndex));
+    setMultiPanes(loaded.panes);
+    setMultiChartLayout(safeLayout);
+    setActivePaneIndex(safeIdx);
+    setZoomedPaneIndex(null);
+    hydratedMultiScopeRef.current = scopeKey;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, scopeKey]);
+
+  // Enforce VIP cap (>2 charts) if user loses premium access
+  useEffect(() => {
+    if (multiChartLayout > 2 && isFeatureVip('multi_chart_pro') && !hasPremiumAccess) {
+      setMultiChartLayout(2);
+      setZoomedPaneIndex(null);
+      if (activePaneIndex >= 2) {
+        setActivePaneIndex(0);
+      }
+    }
+  }, [multiChartLayout, activePaneIndex, isFeatureVip, hasPremiumAccess]);
+
+  // Keep active pane's snapshot synchronized with all master workspace controls & persist to localStorage
+  useEffect(() => {
+    if (hydratedMultiScopeRef.current !== scopeKey || isSwitchingPaneRef.current) return;
+    setMultiPanes((prev) => {
+      const next = prev.slice();
+      const idx = Math.max(0, Math.min(next.length - 1, activePaneIndex));
+      const updatedPane: ChartPaneConfig = {
+        index: idx,
+        pair: activePair,
+        timeframe,
+        historyLimit,
+        script,
+        appliedScript,
+        activePresetId,
+        activeSavedScriptId,
+        activeCatalogScriptId,
+        settings,
+        activeIndicators,
+        showVolume,
+        showIndicators,
+        showMarkers,
+        showForexSessions,
+        chartStyle,
+        selectedTimezone,
+      };
+      next[idx] = updatedPane;
+      saveMultiChartWorkspace(scopeKey, {
+        layout: multiChartLayout,
+        activePaneIndex: idx,
+        panes: next,
+      });
+      return next;
+    });
+  }, [
+    scopeKey,
+    multiChartLayout,
+    activePaneIndex,
+    activePair,
+    timeframe,
+    historyLimit,
+    script,
+    appliedScript,
+    activePresetId,
+    activeSavedScriptId,
+    activeCatalogScriptId,
+    settings,
+    activeIndicators,
+    showVolume,
+    showIndicators,
+    showMarkers,
+    showForexSessions,
+    chartStyle,
+    selectedTimezone,
+  ]);
+
+  // Seed active pane's loaded candles into shared multi-chart cache for instant zero-flicker pane switching
+  useEffect(() => {
+    if (candles.length > 0) {
+      seedCachedPaneCandles(activePair, timeframe, candles, dataSource);
+    }
+  }, [candles, activePair, timeframe, dataSource]);
+
+  const handleSelectMultiPane = useCallback(
+    (targetIndex: number) => {
+      if (targetIndex < 0 || targetIndex >= multiPanesRef.current.length) return;
+      if (targetIndex === activePaneIndex) return;
+
+      // Snapshot outgoing active pane + seed its candles into shared cache
+      if (candles.length > 0) {
+        seedCachedPaneCandles(activePair, timeframe, candles, dataSource);
+      }
+      const outgoingSnapshot: ChartPaneConfig = {
+        index: activePaneIndex,
+        pair: activePair,
+        timeframe,
+        historyLimit,
+        script,
+        appliedScript,
+        activePresetId,
+        activeSavedScriptId,
+        activeCatalogScriptId,
+        settings,
+        activeIndicators,
+        showVolume,
+        showIndicators,
+        showMarkers,
+        showForexSessions,
+        chartStyle,
+        selectedTimezone,
+      };
+      const nextPanes = multiPanesRef.current.slice();
+      nextPanes[activePaneIndex] = outgoingSnapshot;
+      const targetPane = nextPanes[targetIndex];
+      if (!targetPane) return;
+
+      isSwitchingPaneRef.current = true;
+      setMultiPanes(nextPanes);
+      setActivePaneIndex(targetIndex);
+
+      // Immediately pre-seed cached candles for target pane so chart & bottom Equity Curve switch instantaneously
+      const cachedTarget = getCachedPaneCandles(targetPane.pair, targetPane.timeframe);
+      if (cachedTarget && cachedTarget.candles.length > 0) {
+        setCandles(cachedTarget.candles);
+      }
+
+      setActivePair(targetPane.pair);
+      setTimeframe(targetPane.timeframe);
+      setHistoryLimit(targetPane.historyLimit);
+      setScript(targetPane.script);
+      setAppliedScript(targetPane.appliedScript);
+      setActivePresetId(targetPane.activePresetId);
+      setActiveSavedScriptId(targetPane.activeSavedScriptId);
+      setActiveCatalogScriptId(targetPane.activeCatalogScriptId);
+      setSettings(targetPane.settings);
+      setActiveIndicators(targetPane.activeIndicators);
+      setShowVolume(targetPane.showVolume);
+      setShowIndicators(targetPane.showIndicators);
+      setShowMarkers(targetPane.showMarkers);
+      setShowForexSessions(targetPane.showForexSessions);
+      setChartStyle(targetPane.chartStyle);
+      setSelectedTimezone(targetPane.selectedTimezone);
+      setLiveStrategyError(null);
+      setLiveStrategyPreviewPlots(null);
+      setRangeOutput(null);
+      setReplayActive(false);
+
+      saveMultiChartWorkspace(scopeKey, {
+        layout: multiChartLayout,
+        activePaneIndex: targetIndex,
+        panes: nextPanes,
+      });
+
+      window.setTimeout(() => {
+        isSwitchingPaneRef.current = false;
+      }, 0);
+    },
+    [
+      activePaneIndex,
+      candles,
+      activePair,
+      timeframe,
+      dataSource,
+      historyLimit,
+      script,
+      appliedScript,
+      activePresetId,
+      activeSavedScriptId,
+      activeCatalogScriptId,
+      settings,
+      activeIndicators,
+      showVolume,
+      showIndicators,
+      showMarkers,
+      showForexSessions,
+      chartStyle,
+      selectedTimezone,
+      scopeKey,
+      multiChartLayout,
+    ]
+  );
+
+  const handleSelectMultiLayout = useCallback(
+    (nextLayout: ChartGridLayout) => {
+      if (
+        nextLayout > 2 &&
+        !requireFeatureAccess(
+          'multi_chart_pro',
+          'چیدمان چندچارته پیشرفته (۴، ۸ و ۱۶ چارت همزمان VIP)'
+        )
+      ) {
+        return;
+      }
+      setZoomedPaneIndex(null);
+      setMultiChartLayout(nextLayout);
+      if (activePaneIndex >= nextLayout) {
+        handleSelectMultiPane(0);
+      }
+    },
+    [requireFeatureAccess, activePaneIndex, handleSelectMultiPane]
+  );
+
+  const handleSyncStrategyToAllPanes = useCallback(() => {
+    setMultiPanes((prev) => {
+      const next = prev.map((p, idx) =>
+        idx < multiChartLayout
+          ? {
+              ...p,
+              script,
+              appliedScript,
+              activePresetId,
+              activeSavedScriptId,
+              activeCatalogScriptId,
+              settings: { ...settings },
+            }
+          : p
+      );
+      saveMultiChartWorkspace(scopeKey, {
+        layout: multiChartLayout,
+        activePaneIndex,
+        panes: next,
+      });
+      return next;
+    });
+  }, [
+    multiChartLayout,
+    script,
+    appliedScript,
+    activePresetId,
+    activeSavedScriptId,
+    activeCatalogScriptId,
+    settings,
+    scopeKey,
+    activePaneIndex,
+  ]);
+
+  const handleSyncTimeframeToAllPanes = useCallback(() => {
+    setMultiPanes((prev) => {
+      const next = prev.map((p, idx) => (idx < multiChartLayout ? { ...p, timeframe } : p));
+      saveMultiChartWorkspace(scopeKey, {
+        layout: multiChartLayout,
+        activePaneIndex,
+        panes: next,
+      });
+      return next;
+    });
+  }, [multiChartLayout, timeframe, scopeKey, activePaneIndex]);
+
+  const handleSyncStyleToAllPanes = useCallback(() => {
+    setMultiPanes((prev) => {
+      const next = prev.map((p, idx) =>
+        idx < multiChartLayout
+          ? {
+              ...p,
+              chartStyle: { ...chartStyle },
+              showVolume,
+              showIndicators,
+              showMarkers,
+              showForexSessions,
+            }
+          : p
+      );
+      saveMultiChartWorkspace(scopeKey, {
+        layout: multiChartLayout,
+        activePaneIndex,
+        panes: next,
+      });
+      return next;
+    });
+  }, [
+    multiChartLayout,
+    chartStyle,
+    showVolume,
+    showIndicators,
+    showMarkers,
+    showForexSessions,
+    scopeKey,
+    activePaneIndex,
+  ]);
 
   // Hydrate isolated per-Gmail (or guest) local storage immediately when active account changes
   useEffect(() => {
@@ -1570,13 +2089,16 @@ export default function App() {
 
       const myGen = ++fetchGenRef.current;
       const marketQs = buildMarketQuery(pair);
+      const isSubMin = tf.endsWith('s');
       const effectiveLimit =
         pair.marketType === 'dex'
           ? Math.min(limit, 10_000)
-          : pair.marketType === 'forex'
+          : pair.marketType === 'forex' || pair.marketType === 'mexc_futures'
             ? Math.min(limit, 300_000)
-            : limit;
-      const isDeepVip = pair.marketType === 'cex' && effectiveLimit > 300000;
+            : isSubMin
+              ? Math.min(limit, 1500)
+              : limit;
+      const isDeepVip = !isSubMin && pair.marketType === 'cex' && effectiveLimit > 300000;
 
       setIsLoading(true);
       setError(null);
@@ -1599,6 +2121,8 @@ export default function App() {
               : `GeckoTerminal (${pair.chainLabel ?? pair.chainId ?? 'DEX'})`
             : pair.marketType === 'forex'
             ? pair.forexSource || 'Forex / OANDA'
+            : pair.marketType === 'mexc_futures'
+            ? 'MEXC Futures'
             : isDeepVip
             ? 'Binance Vision Archive (VIP 3M)'
             : limit > 3000
@@ -2162,6 +2686,90 @@ export default function App() {
     return runPineBacktest(appliedScript, displayedCandles, settings);
   }, [appliedScript, displayedCandles, settings]);
 
+  // Attach compact trade number (#1, #2, ...) to every signal marker on the chart without touching strategy logic
+  const numberedChartMarkers = useMemo(() => {
+    const rawMarkers = chartBacktestResult?.markers;
+    if (!rawMarkers || rawMarkers.length === 0) return [];
+    const trades = chartBacktestResult?.trades ?? [];
+    const entryQueue = new Map<string, number[]>();
+    const exitQueue = new Map<string, number[]>();
+    let maxTradeId = 0;
+
+    for (let i = 0; i < trades.length; i++) {
+      const t = trades[i];
+      if (t.id > maxTradeId) maxTradeId = t.id;
+      const eKey = `${t.entryTime}:${t.direction}`;
+      const eArr = entryQueue.get(eKey);
+      if (eArr) eArr.push(t.id);
+      else entryQueue.set(eKey, [t.id]);
+
+      const xKey = `${t.exitTime}:${t.direction}`;
+      const xArr = exitQueue.get(xKey);
+      if (xArr) xArr.push(t.id);
+      else exitQueue.set(xKey, [t.id]);
+    }
+
+    const openTradeId = maxTradeId + 1;
+    const liveEntryTime = chartBacktestResult?.liveRiskLevels?.entryTime ?? null;
+    const liveEntryDir = chartBacktestResult?.liveRiskLevels?.direction ?? null;
+
+    return rawMarkers.map((m) => {
+      let kind:
+        | 'longEntry'
+        | 'shortEntry'
+        | 'takeProfit'
+        | 'stopLoss'
+        | 'trailingStop'
+        | 'liquidation'
+        | 'signalExit' = 'signalExit';
+      let tradeId: number | undefined;
+      if (m.shape === 'arrowUp' || m.shape === 'arrowDown') {
+        const dir = m.shape === 'arrowUp' ? 'long' : 'short';
+        kind = dir === 'long' ? 'longEntry' : 'shortEntry';
+        const q = entryQueue.get(`${m.time}:${dir}`);
+        if (q && q.length > 0) {
+          tradeId = q.shift();
+        } else if (liveEntryTime === m.time && liveEntryDir === dir) {
+          tradeId = openTradeId;
+        }
+      } else {
+        const txtUpper = m.text.toUpperCase();
+        if (m.kind === 'liquidation' || txtUpper.includes('LIQ')) kind = 'liquidation';
+        else if (txtUpper.includes('TSL') || txtUpper.includes('TRAIL')) kind = 'trailingStop';
+        else if (txtUpper.includes('TP')) kind = 'takeProfit';
+        else if (txtUpper.includes('SL')) kind = 'stopLoss';
+        else kind = 'signalExit';
+        const dir = m.position === 'aboveBar' ? 'long' : 'short';
+        const q = exitQueue.get(`${m.time}:${dir}`);
+        if (q && q.length > 0) {
+          tradeId = q.shift();
+        }
+      }
+      const labeledText =
+        m.text.startsWith('#') || tradeId === undefined ? m.text : `#${tradeId} ${m.text}`;
+      return { ...m, text: labeledText, kind };
+    });
+  }, [chartBacktestResult]);
+
+  // Exact Trailing Stop exit price points to render fine ticks directly inside exit candles
+  const trailingStopExits = useMemo(() => {
+    const trades = chartBacktestResult?.trades;
+    if (!trades || trades.length === 0) return [];
+    const out: Array<{ id: number; time: number; price: number; direction: 'long' | 'short' }> = [];
+    for (let i = 0; i < trades.length; i++) {
+      const t = trades[i];
+      if (t.exitReason === 'استاپ تریل' && Number.isFinite(t.exitPrice) && t.exitPrice > 0) {
+        out.push({
+          id: t.id,
+          time: t.exitTime,
+          price: t.exitPrice,
+          direction: t.direction,
+        });
+      }
+    }
+    return out;
+  }, [chartBacktestResult]);
+
   // Live Full-History Server Backtest when selected top-chart depth exceeds browser render window (e.g. 3,000,000 candles)
   const deepTotalCount = deepHistoryMeta?.totalCount ?? 0;
   const needsDeepServerBacktest =
@@ -2392,7 +3000,7 @@ export default function App() {
     setLatestTick(null);
     setFocusTime(null);
     setCopiedField(null);
-    if (nextPair.marketType === 'forex') {
+    if (nextPair.marketType === 'forex' || nextPair.marketType === 'mexc_futures') {
       setHistoryLimit((prev) => (prev > 300_000 ? 300_000 : prev));
     }
     if (nextPair.marketType === 'dex') {
@@ -3105,6 +3713,864 @@ export default function App() {
   const livePrice = latestTick?.close ?? ticker?.lastPrice ?? candles[candles.length - 1]?.close ?? null;
   const priceChangePct = ticker?.priceChangePercent ?? null;
 
+  // Hydrate & persist on-chart trading book per user scope
+  useEffect(() => {
+    hydratedTradingBookScopeRef.current = null;
+    setTradingBook(loadTradingBook(scopeKey));
+    hydratedTradingBookScopeRef.current = scopeKey;
+  }, [scopeKey]);
+
+  useEffect(() => {
+    if (hydratedTradingBookScopeRef.current !== scopeKey) return;
+    saveTradingBook(scopeKey, tradingBook);
+  }, [scopeKey, tradingBook]);
+
+  // Keep LBank & MEXC direct API connection statuses synced for quick-trade execution
+  useEffect(() => {
+    let cancelled = false;
+    const syncDirectExchangeStatuses = () => {
+      fetchLBankStatus(alertOwnerKey)
+        .then((status) => {
+          if (!cancelled) {
+            setLbankLiveConnected(Boolean(status?.configured));
+          }
+        })
+        .catch(() => {
+          // ignore transient network failures
+        });
+      fetchMexcStatus(alertOwnerKey)
+        .then((status) => {
+          if (!cancelled) {
+            setMexcLiveConnected(Boolean(status?.configured));
+          }
+        })
+        .catch(() => {
+          // ignore transient network failures
+        });
+    };
+    syncDirectExchangeStatuses();
+    window.addEventListener('ethlab-direct-api-changed', syncDirectExchangeStatuses);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('ethlab-direct-api-changed', syncDirectExchangeStatuses);
+    };
+  }, [alertOwnerKey, isPriceAlertModalOpen, isChartStyleModalOpen, isFloatingStrategySettingsOpen]);
+
+  const activeTradeSymbol = useMemo(
+    () => (activePair.symbol || activePair.displayPair.replace(/[^A-Za-z0-9]/g, '')).toUpperCase(),
+    [activePair.symbol, activePair.displayPair]
+  );
+
+  const extraTrackedSymbols = useMemo(() => {
+    const syms: string[] = [];
+    for (const p of tradingBook.positions) syms.push(p.symbol);
+    for (const o of tradingBook.openOrders) syms.push(o.symbol);
+    return syms;
+  }, [tradingBook.positions, tradingBook.openOrders]);
+
+  const realtimeQuotes = useRealtimeBookPrices({
+    activeSymbol: activeTradeSymbol,
+    activeMarketType: activePair.marketType,
+    fallbackPrice: livePrice,
+    extraSymbols: extraTrackedSymbols,
+  });
+
+  const activeLiveQuote = realtimeQuotes[activeTradeSymbol] ?? null;
+
+  const activeTradingExchange = chartStyle.tradingExchange;
+  const activeTradingMarketMode: TradeMarketMode =
+    chartStyle.exchangeMarketModes[activeTradingExchange] ?? 'futures';
+
+  const isActiveExchangeLiveConnected = useMemo(() => {
+    if (activeTradingExchange === 'paper') return false;
+    if (activeTradingExchange === 'lbank') return lbankLiveConnected;
+    if (activeTradingExchange === 'mexc') return mexcLiveConnected;
+    const exWh = alertChannels.exchangeWebhook;
+    return Boolean(
+      exWh &&
+        exWh.enabled &&
+        exWh.presetId === activeTradingExchange &&
+        exWh.webhookUrl.trim()
+    );
+  }, [activeTradingExchange, lbankLiveConnected, mexcLiveConnected, alertChannels]);
+
+  const showTradeFeedback = useCallback((ok: boolean, text: string) => {
+    setTradeFeedback({ ok, text });
+    if (tradeFeedbackTimerRef.current !== null) {
+      window.clearTimeout(tradeFeedbackTimerRef.current);
+    }
+    tradeFeedbackTimerRef.current = window.setTimeout(() => {
+      setTradeFeedback(null);
+      tradeFeedbackTimerRef.current = null;
+    }, 5000);
+  }, []);
+
+  // Auto-fill pending simulated limit orders in millisecond real-time when live quote crosses limitPrice
+  useEffect(() => {
+    if (tradingBook.openOrders.length === 0) return;
+    const toFill: Array<{ order: LiveOpenOrder; fillPrice: number }> = [];
+    for (const ord of tradingBook.openOrders) {
+      if (ord.executionMode !== 'paper') continue;
+      const q = realtimeQuotes[ord.symbol.toUpperCase()];
+      if (!q || q.mid <= 0) continue;
+      if (ord.side === 'long' && q.ask <= ord.limitPrice) {
+        toFill.push({ order: ord, fillPrice: ord.limitPrice });
+      } else if (ord.side === 'short' && q.bid >= ord.limitPrice) {
+        toFill.push({ order: ord, fillPrice: ord.limitPrice });
+      }
+    }
+    if (toFill.length === 0) return;
+
+    const filledIds = new Set(toFill.map((x) => x.order.id));
+    setTradingBook((prev) => {
+      const remainingOrders = prev.openOrders.filter((o) => !filledIds.has(o.id));
+      const newPositions: LivePosition[] = toFill.map(({ order, fillPrice }) => {
+        const lev = order.marketMode === 'futures' ? Math.max(1, order.leverage) : 1;
+        const marginUsd = order.marginUsd;
+        const notionalUsd = marginUsd * lev;
+        const quantity = fillPrice > 0 ? notionalUsd / fillPrice : 0;
+        return {
+          id: `pos_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          pairId: order.pairId,
+          pairLabel: order.pairLabel,
+          symbol: order.symbol,
+          exchange: order.exchange,
+          executionMode: order.executionMode,
+          marketMode: order.marketMode,
+          side: order.side,
+          leverage: lev,
+          marginMode: order.marginMode,
+          entryPrice: fillPrice,
+          quantity,
+          notionalUsd,
+          marginUsd,
+          liquidationPrice: computeLiquidationPrice(fillPrice, order.side, lev, order.marketMode),
+          openedAt: Date.now(),
+        };
+      });
+      return {
+        ...prev,
+        openOrders: remainingOrders,
+        positions: [...newPositions, ...prev.positions].slice(0, 60),
+      };
+    });
+    showTradeFeedback(true, `سفارش لیمیت ${toFill[0].order.pairLabel} با موفقیت پر شد و به پوزیشن باز تبدیل شد`);
+  }, [realtimeQuotes, tradingBook.openOrders, showTradeFeedback]);
+
+  const reconcileMexcLiveSnapshot = useCallback(
+    async (fresh = false, signal?: AbortSignal) => {
+      if (!mexcLiveConnected || !alertOwnerKey) return;
+      const snap = await fetchMexcLivePositions(alertOwnerKey, { fresh, signal });
+      if (!snap || !snap.ok || !snap.configured) return;
+
+      setMexcLiveSyncedAt(snap.syncedAt || Date.now());
+      setTradingBook((prev) => {
+        const keepNonMexcFutPositions = prev.positions.filter(
+          (p) => !(p.executionMode === 'mexc_live' && p.exchange === 'mexc' && p.marketMode === 'futures')
+        );
+        const livePositions: LivePosition[] = snap.positions.map((p) => ({
+          id: p.id,
+          pairId: p.pairId,
+          pairLabel: p.pairLabel,
+          symbol: p.symbol,
+          exchange: 'mexc',
+          executionMode: 'mexc_live',
+          marketMode: 'futures',
+          side: p.side,
+          leverage: p.leverage,
+          marginMode: p.marginMode,
+          entryPrice: p.entryPrice,
+          quantity: p.quantity,
+          notionalUsd: p.notionalUsd,
+          marginUsd: p.marginUsd,
+          liquidationPrice:
+            p.liquidationPrice ??
+            computeLiquidationPrice(p.entryPrice, p.side, p.leverage, 'futures'),
+          openedAt: p.openedAt,
+        }));
+
+        const nextPositions = [...livePositions, ...keepNonMexcFutPositions].slice(0, 60);
+
+        let nextOrders = prev.openOrders;
+        if (snap.ordersSynced) {
+          const keepNonMexcFutOrders = prev.openOrders.filter(
+            (o) => !(o.executionMode === 'mexc_live' && o.exchange === 'mexc' && o.marketMode === 'futures')
+          );
+          const liveOrders: LiveOpenOrder[] = snap.openOrders.map((o) => ({
+            id: o.id,
+            pairId: o.pairId,
+            pairLabel: o.pairLabel,
+            symbol: o.symbol,
+            exchange: 'mexc',
+            executionMode: 'mexc_live',
+            marketMode: 'futures',
+            side: o.side,
+            leverage: o.leverage,
+            marginMode: o.marginMode,
+            orderType: 'limit',
+            limitPrice: o.limitPrice,
+            quantity: o.quantity,
+            notionalUsd: o.notionalUsd,
+            marginUsd: o.marginUsd,
+            createdAt: o.createdAt,
+            exchangeOrderId: o.exchangeOrderId,
+          }));
+          nextOrders = [...liveOrders, ...keepNonMexcFutOrders].slice(0, 60);
+        }
+
+        // Shallow equality guard so 500ms polling causes zero unnecessary React re-renders when nothing changed
+        const samePos =
+          nextPositions.length === prev.positions.length &&
+          nextPositions.every((np, idx) => {
+            const op = prev.positions[idx];
+            return (
+              op &&
+              op.id === np.id &&
+              op.side === np.side &&
+              op.quantity === np.quantity &&
+              op.entryPrice === np.entryPrice &&
+              op.marginUsd === np.marginUsd &&
+              op.leverage === np.leverage &&
+              op.liquidationPrice === np.liquidationPrice
+            );
+          });
+
+        const sameOrd =
+          nextOrders.length === prev.openOrders.length &&
+          nextOrders.every((no, idx) => {
+            const oo = prev.openOrders[idx];
+            return (
+              oo &&
+              oo.id === no.id &&
+              oo.limitPrice === no.limitPrice &&
+              oo.quantity === no.quantity
+            );
+          });
+
+        if (samePos && sameOrd) return prev;
+        return {
+          ...prev,
+          positions: nextPositions,
+          openOrders: nextOrders,
+        };
+      });
+    },
+    [mexcLiveConnected, alertOwnerKey]
+  );
+
+  // Real-time 500ms MEXC Futures position & open order monitor (auto-pauses when tab is hidden)
+  useEffect(() => {
+    if (!mexcLiveConnected || !alertOwnerKey) {
+      setMexcLiveSyncedAt(null);
+      return;
+    }
+    let cancelled = false;
+    let timer: number | null = null;
+    let controller: AbortController | null = null;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void tick();
+      }, delayMs);
+    };
+
+    const tick = async () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        scheduleNext(1500);
+        return;
+      }
+      controller?.abort();
+      controller = new AbortController();
+      try {
+        await reconcileMexcLiveSnapshot(false, controller.signal);
+      } finally {
+        if (!cancelled) {
+          scheduleNext(500);
+        }
+      }
+    };
+
+    const onVisibility = () => {
+      if (!cancelled && document.visibilityState === 'visible') {
+        scheduleNext(50);
+      }
+    };
+
+    void tick();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      controller?.abort();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [mexcLiveConnected, alertOwnerKey, reconcileMexcLiveSnapshot]);
+
+  const activeTradeSymbolNorm = useMemo(
+    () => activeTradeSymbol.replace(/[^A-Z0-9]/gi, '').toUpperCase(),
+    [activeTradeSymbol]
+  );
+
+  const activeSymbolPositions = useMemo(
+    () =>
+      tradingBook.positions.filter(
+        (p) => p.symbol.replace(/[^A-Z0-9]/gi, '').toUpperCase() === activeTradeSymbolNorm
+      ),
+    [tradingBook.positions, activeTradeSymbolNorm]
+  );
+
+  const activeSymbolOpenOrders = useMemo(
+    () =>
+      tradingBook.openOrders.filter(
+        (o) => o.symbol.replace(/[^A-Z0-9]/gi, '').toUpperCase() === activeTradeSymbolNorm
+      ),
+    [tradingBook.openOrders, activeTradeSymbolNorm]
+  );
+
+  const handleQuickChangeMarketMode = useCallback((mode: TradeMarketMode) => {
+    setChartStyle((prev) => ({
+      ...prev,
+      exchangeMarketModes: {
+        ...prev.exchangeMarketModes,
+        [prev.tradingExchange]: mode,
+      },
+    }));
+  }, []);
+
+  const handleQuickExecuteOrder = useCallback(
+    async (params: { action: 'buy' | 'sell'; orderType: TradeOrderType; limitPrice?: number }) => {
+      if (tradeSubmitting) return;
+      const sizeUsdt = Number(String(chartStyle.tradingOrderSize || '').trim());
+      if (!Number.isFinite(sizeUsdt) || sizeUsdt <= 0) {
+        showTradeFeedback(false, 'حجم سفارش (USDT) باید بزرگ‌تر از صفر باشد.');
+        return;
+      }
+
+      const marketPrice =
+        params.action === 'buy'
+          ? activeLiveQuote?.ask ?? livePrice ?? 0
+          : activeLiveQuote?.bid ?? livePrice ?? 0;
+
+      const targetPrice =
+        params.orderType === 'limit' ? Number(params.limitPrice ?? marketPrice) : marketPrice;
+
+      if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
+        showTradeFeedback(false, 'قیمت لحظه‌ای نماد هنوز آماده نیست.');
+        return;
+      }
+
+      const exchange = activeTradingExchange;
+      const marketMode = activeTradingMarketMode;
+      const leverage = marketMode === 'futures' ? Math.max(1, Math.min(125, chartStyle.tradingLeverage)) : 1;
+      const marginMode: TradeMarginMode = chartStyle.tradingMarginMode;
+      const posSide: 'long' | 'short' = params.action === 'buy' ? 'long' : 'short';
+
+      setTradeSubmitting(params.action);
+      try {
+        let executionMode: 'lbank_live' | 'mexc_live' | 'webhook_live' | 'paper' = 'paper';
+        let exchangeOrderId: string | undefined;
+        let feedbackText = '';
+
+        // 1. Direct LBank / MEXC API real execution when configured
+        if (exchange === 'lbank' && lbankLiveConnected) {
+          const res = await executeLBankManualTrade({
+            ownerKey: alertOwnerKey,
+            pairLabel: activePair.displayPair,
+            symbol: activeTradeSymbol,
+            action: params.action,
+            orderType: params.orderType,
+            marketMode,
+            price: targetPrice,
+            orderSize: String(sizeUsdt),
+            orderSizeUnit: 'usdt',
+            leverage,
+            marginMode,
+          });
+          if (!res.ok) {
+            showTradeFeedback(false, res.error || 'ثبت سفارش در LBank ناموفق بود.');
+            return;
+          }
+          executionMode = 'lbank_live';
+          exchangeOrderId = res.orderId;
+          feedbackText = res.summaryFa || 'سفارش واقعی روی LBank ثبت شد.';
+        } else if (exchange === 'mexc' && mexcLiveConnected) {
+          const res = await executeMexcManualTrade({
+            ownerKey: alertOwnerKey,
+            pairLabel: activePair.displayPair,
+            symbol: activeTradeSymbol,
+            action: params.action,
+            orderType: params.orderType,
+            marketMode,
+            price: targetPrice,
+            orderSize: String(sizeUsdt),
+            orderSizeUnit: 'usdt',
+            leverage,
+            marginMode,
+          });
+          if (!res.ok) {
+            showTradeFeedback(false, res.error || 'ثبت سفارش در MEXC ناموفق بود.');
+            return;
+          }
+          executionMode = 'mexc_live';
+          exchangeOrderId = res.orderId;
+          feedbackText = res.summaryFa || 'سفارش واقعی روی MEXC ثبت شد.';
+        } else if (
+          exchange !== 'paper' &&
+          alertChannels.exchangeWebhook.enabled &&
+          alertChannels.exchangeWebhook.presetId === exchange &&
+          alertChannels.exchangeWebhook.webhookUrl.trim()
+        ) {
+          // 2. Configured Exchange Webhook real dispatch
+          const dispatchRes = await dispatchRemoteAlertChannels({
+            ownerKey: alertOwnerKey,
+            isTest: false,
+            kind: 'price',
+            pairId: activePair.id,
+            pairLabel: activePair.displayPair,
+            marketType: activePair.marketType,
+            symbol: activeTradeSymbol,
+            timeframe,
+            condition: params.action === 'buy' ? 'crossing_up' : 'crossing_down',
+            targetPrice,
+            triggeredPrice: targetPrice,
+            signalAction: params.action,
+            message: `معامله مستقیم از چارت (${marketMode === 'futures' ? `فیوچرز ${leverage}x` : 'اسپات'})`,
+            channels: {
+              ...alertChannels,
+              exchangeWebhook: {
+                ...alertChannels.exchangeWebhook,
+                orderSize: String(sizeUsdt),
+                buyOrderType: params.orderType,
+                sellOrderType: params.orderType,
+              },
+            },
+            sendTelegram: false,
+            sendWebhook: false,
+            sendExchange: true,
+          });
+          if (dispatchRes.error || (dispatchRes.exchange && !dispatchRes.exchange.ok)) {
+            showTradeFeedback(
+              false,
+              dispatchRes.exchange?.error || dispatchRes.error || 'ارسال سفارش به صرافی ناموفق بود.'
+            );
+            return;
+          }
+          executionMode = 'webhook_live';
+          feedbackText =
+            dispatchRes.exchange?.summaryFa ||
+            `سفارش ${params.action === 'buy' ? 'خرید' : 'فروش'} به ${getTradingExchangeShortName(exchange)} ارسال شد.`;
+        } else {
+          // 3. Instant local simulation (Paper / preview mode when no live API key is connected)
+          executionMode = 'paper';
+          const sideFa =
+            marketMode === 'futures'
+              ? params.action === 'buy'
+                ? `لانگ ${leverage}x`
+                : `شورت ${leverage}x`
+              : params.action === 'buy'
+                ? 'خرید اسپات'
+                : 'فروش اسپات';
+          feedbackText = `${params.orderType === 'limit' ? 'سفارش لیمیت' : 'پوزیشن'} ${sideFa} ${activePair.displayPair} روی ${getTradingExchangeShortName(exchange)} ثبت شد (شبیه‌ساز).`;
+        }
+
+        const notionalUsd = sizeUsdt * leverage;
+        const quantity = notionalUsd / targetPrice;
+
+        if (params.orderType === 'limit') {
+          const newOrder: LiveOpenOrder = {
+            id: `ord_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            pairId: activePair.id,
+            pairLabel: activePair.displayPair,
+            symbol: activeTradeSymbol,
+            exchange,
+            executionMode,
+            marketMode,
+            side: posSide,
+            leverage,
+            marginMode,
+            orderType: 'limit',
+            limitPrice: targetPrice,
+            quantity,
+            notionalUsd,
+            marginUsd: sizeUsdt,
+            createdAt: Date.now(),
+            exchangeOrderId,
+          };
+          setTradingBook((prev) => ({
+            ...prev,
+            openOrders: [newOrder, ...prev.openOrders].slice(0, 60),
+          }));
+        } else {
+          const newPos: LivePosition = {
+            id: `pos_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            pairId: activePair.id,
+            pairLabel: activePair.displayPair,
+            symbol: activeTradeSymbol,
+            exchange,
+            executionMode,
+            marketMode,
+            side: posSide,
+            leverage,
+            marginMode,
+            entryPrice: targetPrice,
+            quantity,
+            notionalUsd,
+            marginUsd: sizeUsdt,
+            liquidationPrice: computeLiquidationPrice(targetPrice, posSide, leverage, marketMode),
+            openedAt: Date.now(),
+            exchangeOrderId,
+          };
+          setTradingBook((prev) => ({
+            ...prev,
+            positions: [newPos, ...prev.positions].slice(0, 60),
+          }));
+        }
+
+        showTradeFeedback(true, feedbackText);
+        if (executionMode === 'mexc_live') {
+          void reconcileMexcLiveSnapshot(true);
+        }
+      } finally {
+        setTradeSubmitting(null);
+      }
+    },
+    [
+      tradeSubmitting,
+      chartStyle.tradingOrderSize,
+      chartStyle.tradingLeverage,
+      chartStyle.tradingMarginMode,
+      activeLiveQuote,
+      livePrice,
+      activeTradingExchange,
+      activeTradingMarketMode,
+      lbankLiveConnected,
+      mexcLiveConnected,
+      alertOwnerKey,
+      activePair.id,
+      activePair.displayPair,
+      activePair.marketType,
+      activeTradeSymbol,
+      alertChannels,
+      timeframe,
+      showTradeFeedback,
+      reconcileMexcLiveSnapshot,
+    ]
+  );
+
+  const handleClosePosition = useCallback(
+    async (pos: LivePosition, markPrice: number) => {
+      if (closingPositionId) return;
+      const exitPrice = Number.isFinite(markPrice) && markPrice > 0 ? markPrice : pos.entryPrice;
+      setClosingPositionId(pos.id);
+      try {
+        if (
+          (pos.executionMode === 'lbank_live' && pos.exchange === 'lbank' && lbankLiveConnected) ||
+          (pos.executionMode === 'mexc_live' && pos.exchange === 'mexc' && mexcLiveConnected)
+        ) {
+          const closeAction: 'buy' | 'sell' = pos.side === 'long' ? 'sell' : 'buy';
+          const execFn = pos.exchange === 'mexc' ? executeMexcManualTrade : executeLBankManualTrade;
+          const exLabel = pos.exchange === 'mexc' ? 'MEXC' : 'LBank';
+          const res = await execFn({
+            ownerKey: alertOwnerKey,
+            pairLabel: pos.pairLabel,
+            symbol: pos.symbol,
+            action: closeAction,
+            orderType: 'market',
+            marketMode: pos.marketMode,
+            price: exitPrice,
+            orderSize: String(pos.marginUsd),
+            orderSizeUnit: 'usdt',
+            leverage: pos.leverage,
+            marginMode: pos.marginMode,
+            isExit: true,
+            closedDirection: pos.side,
+          });
+          if (!res.ok) {
+            showTradeFeedback(false, res.error || `بستن پوزیشن در ${exLabel} ناموفق بود.`);
+            return;
+          }
+        }
+
+        const { pnlUsd, roiPct } = computePositionPnl(pos, exitPrice);
+        const closed: ClosedTradeRecord = {
+          id: `cls_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          pairLabel: pos.pairLabel,
+          symbol: pos.symbol,
+          exchange: pos.exchange,
+          executionMode: pos.executionMode,
+          marketMode: pos.marketMode,
+          side: pos.side,
+          leverage: pos.leverage,
+          entryPrice: pos.entryPrice,
+          exitPrice,
+          quantity: pos.quantity,
+          realizedPnlUsd: pnlUsd,
+          realizedRoiPct: roiPct,
+          openedAt: pos.openedAt,
+          closedAt: Date.now(),
+          closeReason: 'manual',
+        };
+
+        setTradingBook((prev) => ({
+          ...prev,
+          positions: prev.positions.filter((p) => p.id !== pos.id),
+          history: [closed, ...prev.history].slice(0, 120),
+        }));
+
+        const sign = pnlUsd >= 0 ? '+' : '-';
+        showTradeFeedback(
+          true,
+          `پوزیشن ${pos.pairLabel} بسته شد · سود/زیان: ${sign}$${Math.abs(pnlUsd).toFixed(2)}`
+        );
+        if (pos.executionMode === 'mexc_live') {
+          void reconcileMexcLiveSnapshot(true);
+        }
+      } finally {
+        setClosingPositionId(null);
+      }
+    },
+    [
+      closingPositionId,
+      lbankLiveConnected,
+      mexcLiveConnected,
+      alertOwnerKey,
+      showTradeFeedback,
+      reconcileMexcLiveSnapshot,
+    ]
+  );
+
+  const handleRemovePosition = useCallback(
+    (pos: LivePosition) => {
+      setTradingBook((prev) => ({
+        ...prev,
+        positions: prev.positions.filter((p) => p.id !== pos.id),
+      }));
+      showTradeFeedback(true, `ردیف ${pos.pairLabel} از لیست نمایش حذف شد.`);
+    },
+    [showTradeFeedback]
+  );
+
+  const handleReversePosition = useCallback(
+    async (pos: LivePosition, markPrice: number) => {
+      if (closingPositionId || pos.marketMode !== 'futures') return;
+      const execPrice = Number.isFinite(markPrice) && markPrice > 0 ? markPrice : pos.entryPrice;
+      const nextSide: 'long' | 'short' = pos.side === 'long' ? 'short' : 'long';
+      setClosingPositionId(pos.id);
+      try {
+        if (
+          (pos.executionMode === 'lbank_live' && pos.exchange === 'lbank' && lbankLiveConnected) ||
+          (pos.executionMode === 'mexc_live' && pos.exchange === 'mexc' && mexcLiveConnected)
+        ) {
+          const execFn = pos.exchange === 'mexc' ? executeMexcManualTrade : executeLBankManualTrade;
+          const closeRes = await execFn({
+            ownerKey: alertOwnerKey,
+            pairLabel: pos.pairLabel,
+            symbol: pos.symbol,
+            action: pos.side === 'long' ? 'sell' : 'buy',
+            orderType: 'market',
+            marketMode: 'futures',
+            price: execPrice,
+            orderSize: String(pos.marginUsd),
+            orderSizeUnit: 'usdt',
+            leverage: pos.leverage,
+            marginMode: pos.marginMode,
+            isExit: true,
+            closedDirection: pos.side,
+          });
+          if (!closeRes.ok) {
+            showTradeFeedback(false, closeRes.error || 'بستن پوزیشن برای معکوس کردن ناموفق بود.');
+            return;
+          }
+          const openRes = await execFn({
+            ownerKey: alertOwnerKey,
+            pairLabel: pos.pairLabel,
+            symbol: pos.symbol,
+            action: nextSide === 'long' ? 'buy' : 'sell',
+            orderType: 'market',
+            marketMode: 'futures',
+            price: execPrice,
+            orderSize: String(pos.marginUsd),
+            orderSizeUnit: 'usdt',
+            leverage: pos.leverage,
+            marginMode: pos.marginMode,
+          });
+          if (!openRes.ok) {
+            showTradeFeedback(false, openRes.error || 'باز کردن پوزیشن معکوس ناموفق بود.');
+            return;
+          }
+        }
+
+        const { pnlUsd, roiPct } = computePositionPnl(pos, execPrice);
+        const closed: ClosedTradeRecord = {
+          id: `cls_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          pairLabel: pos.pairLabel,
+          symbol: pos.symbol,
+          exchange: pos.exchange,
+          executionMode: pos.executionMode,
+          marketMode: pos.marketMode,
+          side: pos.side,
+          leverage: pos.leverage,
+          entryPrice: pos.entryPrice,
+          exitPrice: execPrice,
+          quantity: pos.quantity,
+          realizedPnlUsd: pnlUsd,
+          realizedRoiPct: roiPct,
+          openedAt: pos.openedAt,
+          closedAt: Date.now(),
+          closeReason: 'reverse',
+        };
+        const reversed: LivePosition = {
+          ...pos,
+          id: `pos_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          side: nextSide,
+          entryPrice: execPrice,
+          quantity: pos.notionalUsd / execPrice,
+          liquidationPrice: computeLiquidationPrice(execPrice, nextSide, pos.leverage, 'futures'),
+          openedAt: Date.now(),
+        };
+
+        setTradingBook((prev) => ({
+          ...prev,
+          positions: [reversed, ...prev.positions.filter((p) => p.id !== pos.id)],
+          history: [closed, ...prev.history].slice(0, 120),
+        }));
+        showTradeFeedback(
+          true,
+          `پوزیشن ${pos.pairLabel} به ${nextSide === 'long' ? 'لانگ' : 'شورت'} ${pos.leverage}x معکوس شد.`
+        );
+        if (pos.executionMode === 'mexc_live') {
+          void reconcileMexcLiveSnapshot(true);
+        }
+      } finally {
+        setClosingPositionId(null);
+      }
+    },
+    [
+      closingPositionId,
+      lbankLiveConnected,
+      mexcLiveConnected,
+      alertOwnerKey,
+      showTradeFeedback,
+      reconcileMexcLiveSnapshot,
+    ]
+  );
+
+  const handleCloseAllPositions = useCallback(async () => {
+    if (tradingBook.positions.length === 0) return;
+    const snapshot = [...tradingBook.positions];
+    for (const pos of snapshot) {
+      const sym = pos.symbol.toUpperCase();
+      const norm = sym.replace(/[^A-Z0-9]/gi, '');
+      const q = realtimeQuotes[sym] ?? realtimeQuotes[norm];
+      const mark =
+        norm === activeTradeSymbolNorm && livePrice
+          ? livePrice
+          : q?.mid ?? pos.entryPrice;
+      await handleClosePosition(pos, mark);
+    }
+  }, [tradingBook.positions, realtimeQuotes, activeTradeSymbolNorm, livePrice, handleClosePosition]);
+
+  const handleCancelOrder = useCallback(
+    async (order: LiveOpenOrder) => {
+      if (cancelingOrderId) return;
+      setCancelingOrderId(order.id);
+      try {
+        if (
+          order.exchangeOrderId &&
+          ((order.executionMode === 'lbank_live' && order.exchange === 'lbank' && lbankLiveConnected) ||
+            (order.executionMode === 'mexc_live' && order.exchange === 'mexc' && mexcLiveConnected))
+        ) {
+          const cancelFn = order.exchange === 'mexc' ? cancelMexcManualOrder : cancelLBankManualOrder;
+          const exLabel = order.exchange === 'mexc' ? 'MEXC' : 'LBank';
+          const res = await cancelFn({
+            ownerKey: alertOwnerKey,
+            pairLabel: order.pairLabel,
+            symbol: order.symbol,
+            marketMode: order.marketMode,
+            orderId: order.exchangeOrderId,
+          });
+          if (!res.ok) {
+            showTradeFeedback(false, res.error || `لغو سفارش در ${exLabel} ناموفق بود.`);
+            return;
+          }
+        }
+        setTradingBook((prev) => ({
+          ...prev,
+          openOrders: prev.openOrders.filter((o) => o.id !== order.id),
+        }));
+        showTradeFeedback(true, `سفارش لیمیت ${order.pairLabel} لغو شد.`);
+        if (order.executionMode === 'mexc_live') {
+          void reconcileMexcLiveSnapshot(true);
+        }
+      } finally {
+        setCancelingOrderId(null);
+      }
+    },
+    [
+      cancelingOrderId,
+      lbankLiveConnected,
+      mexcLiveConnected,
+      alertOwnerKey,
+      showTradeFeedback,
+      reconcileMexcLiveSnapshot,
+    ]
+  );
+
+  const handleClearTradeHistory = useCallback(() => {
+    setTradingBook((prev) => ({ ...prev, history: [] }));
+  }, []);
+
+  const quickTradeOverlayElement = useMemo(() => {
+    if (!chartStyle.showChartTradeBar) return null;
+    return (
+      <ChartQuickTradeBar
+        isDark={isDark}
+        pairLabel={activePair.displayPair}
+        quote={activeLiveQuote}
+        fallbackPrice={livePrice}
+        exchange={activeTradingExchange}
+        marketMode={activeTradingMarketMode}
+        leverage={chartStyle.tradingLeverage}
+        marginMode={chartStyle.tradingMarginMode}
+        orderSize={chartStyle.tradingOrderSize}
+        orderType={chartStyle.tradingOrderType}
+        isLiveConnected={isActiveExchangeLiveConnected}
+        isSubmitting={tradeSubmitting}
+        lastFeedback={tradeFeedback}
+        onChangeMarketMode={handleQuickChangeMarketMode}
+        onChangeLeverage={(lev) => setChartStyle((prev) => ({ ...prev, tradingLeverage: lev }))}
+        onChangeMarginMode={(mode) => setChartStyle((prev) => ({ ...prev, tradingMarginMode: mode }))}
+        onChangeOrderSize={(size) => setChartStyle((prev) => ({ ...prev, tradingOrderSize: size }))}
+        onChangeOrderType={(type) => setChartStyle((prev) => ({ ...prev, tradingOrderType: type }))}
+        onExecuteOrder={handleQuickExecuteOrder}
+        onOpenSettings={() => {
+          setChartStyleInitialTab('trading');
+          setIsChartStyleModalOpen(true);
+        }}
+      />
+    );
+  }, [
+    chartStyle.showChartTradeBar,
+    chartStyle.tradingLeverage,
+    chartStyle.tradingMarginMode,
+    chartStyle.tradingOrderSize,
+    chartStyle.tradingOrderType,
+    isDark,
+    activePair.displayPair,
+    activeLiveQuote,
+    livePrice,
+    activeTradingExchange,
+    activeTradingMarketMode,
+    isActiveExchangeLiveConnected,
+    tradeSubmitting,
+    tradeFeedback,
+    handleQuickChangeMarketMode,
+    handleQuickExecuteOrder,
+  ]);
+
   const activePairAlerts = useMemo(
     () => priceAlerts.filter((a) => a.pairId === activePair.id),
     [priceAlerts, activePair.id]
@@ -3195,6 +4661,51 @@ export default function App() {
       if (target?.serverEnabled) {
         void syncUpdateServerAlert({ ownerKey: alertOwnerKey, alertId, active: nextActive });
       }
+    },
+    [alertOwnerKey]
+  );
+
+  const handleToggleAlertExchange = useCallback(
+    async (alertId: string, nextEnabled: boolean): Promise<{ ok: boolean; error?: string }> => {
+      const target = priceAlertsRef.current.find((a) => a.id === alertId);
+      if (!target) return { ok: false, error: 'هشدار یافت نشد.' };
+
+      if (target.serverEnabled) {
+        const res = await syncUpdateServerAlert({
+          ownerKey: alertOwnerKey,
+          alertId,
+          exchangeEnabled: nextEnabled,
+          channels: alertChannelsRef.current,
+        });
+        if (!res.ok) {
+          return { ok: false, error: res.error || 'تغییر وضعیت اتصال به صرافی روی سرور ناموفق بود.' };
+        }
+        setPriceAlerts((prev) =>
+          prev.map((a) =>
+            a.id === alertId
+              ? {
+                  ...a,
+                  channels: { ...a.channels, exchange: Boolean(res.hasExchange ?? nextEnabled) },
+                  exchangePresetId: res.exchangePresetId ?? alertChannelsRef.current.exchangeWebhook.presetId,
+                }
+              : a
+          )
+        );
+        return { ok: true };
+      }
+
+      setPriceAlerts((prev) =>
+        prev.map((a) =>
+          a.id === alertId
+            ? {
+                ...a,
+                channels: { ...a.channels, exchange: nextEnabled },
+                exchangePresetId: alertChannelsRef.current.exchangeWebhook.presetId,
+              }
+            : a
+        )
+      );
+      return { ok: true };
     },
     [alertOwnerKey]
   );
@@ -3356,6 +4867,7 @@ export default function App() {
                 ? 'buy'
                 : 'sell';
         void dispatchRemoteAlertChannels({
+          ownerKey: alertOwnerKey,
           kind: 'price',
           signalAction: inferredAction,
           pairLabel: alert.pairLabel,
@@ -3387,7 +4899,12 @@ export default function App() {
               finalParts.push(res.webhook?.ok ? 'وبهوک ✓' : `وبهوک ✕`);
             }
             if (alert.channels.exchange) {
-              finalParts.push(res.exchange?.ok ? 'صرافی ✓' : `صرافی ✕`);
+              const exLabel = res.exchange?.preset || 'صرافی';
+              finalParts.push(
+                res.exchange?.ok
+                  ? `${exLabel} ✓`
+                  : `${exLabel} ✕${res.exchange?.error ? `: ${res.exchange.error.slice(0, 120)}` : ''}`
+              );
             }
           }
           setTriggeredAlertToasts((prevToasts) =>
@@ -3517,6 +5034,7 @@ export default function App() {
         (alert.channels.telegram || alert.channels.webhook || alert.channels.exchange)
       ) {
         void dispatchRemoteAlertChannels({
+          ownerKey: alertOwnerKey,
           kind: 'volume',
           pairLabel: alert.pairLabel,
           symbol: alert.symbol,
@@ -3544,7 +5062,14 @@ export default function App() {
           } else {
             if (alert.channels.telegram) finalParts.push(res.telegram?.ok ? 'تلگرام ✓' : 'تلگرام ✕');
             if (alert.channels.webhook) finalParts.push(res.webhook?.ok ? 'وبهوک ✓' : 'وبهوک ✕');
-            if (alert.channels.exchange) finalParts.push(res.exchange?.ok ? 'صرافی ✓' : 'صرافی ✕');
+            if (alert.channels.exchange) {
+              const exLabel = res.exchange?.preset || 'صرافی';
+              finalParts.push(
+                res.exchange?.ok
+                  ? `${exLabel} ✓`
+                  : `${exLabel} ✕${res.exchange?.error ? `: ${res.exchange.error.slice(0, 120)}` : ''}`
+              );
+            }
           }
           setTriggeredAlertToasts((prevToasts) =>
             prevToasts.map((t) => (t.id === toastId ? { ...t, deliverySummary: finalParts.join(' · ') } : t))
@@ -3567,109 +5092,252 @@ export default function App() {
   const resolvedPairAddress = activePair.pairAddress || ticker?.pairAddress;
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
-      {/* Top Bar Contract: strictly 3 zones, 1 row, whitespace-nowrap */}
-      <header className="sticky top-0 z-30 flex items-center justify-between gap-4 px-5 py-3 bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-xs border-b border-slate-200 dark:border-[#1E2636]">
-        <a
-          href="#top"
-          onClick={(e) => {
-            e.preventDefault();
-            chartTopRef.current?.scrollIntoView({ behavior: 'smooth' });
-          }}
-          className="text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
-          style={{ fontFamily: 'var(--font-display)' }}
-        >
-          {siteBrandName}
-        </a>
-
-        <nav className="hidden xl:flex items-center gap-4 text-xs font-medium text-slate-600 dark:text-slate-400">
-          <button
-            type="button"
-            disabled={isGuest}
-            onClick={() => chartTopRef.current?.scrollIntoView({ behavior: 'smooth' })}
-            title={isGuest ? 'برای استفاده ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
-            className="inline-flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-white disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-          >
-            <span>چارت زنده</span>
-            {isGuest && <VipBadge />}
-          </button>
-          <button
-            type="button"
-            disabled={isGuest}
-            onClick={() => {
-              if (requireFeatureAccess('dex_trending', 'اسکرینر دکس ترند')) {
-                setIsTrendingOpen(true);
+    <div className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
+      {/* Top Bar */}
+      <header className="sticky top-0 z-30 w-full max-w-full flex flex-wrap items-center justify-between gap-2.5 px-3 sm:px-5 py-2.5 bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-xs border-b border-slate-200 dark:border-[#1E2636]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 min-w-0 max-w-full">
+          {/* Active Pair Selector + Explicit Search Coin / Smart Contract Button */}
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0 max-w-full">
+            <button
+              type="button"
+              disabled={isGuest}
+              onClick={() => setIsSearchOpen(true)}
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] hover:border-blue-500/60 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+              title={
+                isGuest
+                  ? 'برای تغییر ارز، ابتدا با جیمیل یا ولت وارد شوید (VIP)'
+                  : 'تغییر ارز یا جستجوی اسمارت کانترکت (Ctrl+K)'
               }
-            }}
-            title={isGuest ? 'برای استفاده ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
-            className="inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-400 hover:text-amber-500 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-          >
-            <Flame className="w-3.5 h-3.5" />
-            <span>دکس ترند</span>
-            {isGuest ? (
-              <VipBadge />
-            ) : (
-              isFeatureVip('dex_trending') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />
-            )}
-          </button>
-          <button
-            type="button"
-            disabled={isGuest}
-            onClick={() => {
-              if (!requireFeatureAccess('pine_editor', 'ادیتور و پنجره شناور پاین‌اسکریپت')) return;
-              handleNavJump('editor');
-            }}
-            title={isGuest ? 'برای استفاده ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
-            className="inline-flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-white disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-          >
-            <span>ادیتور پاین‌اسکریپت</span>
-            {isGuest ? (
-              <VipBadge />
-            ) : (
-              isFeatureVip('pine_editor') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />
-            )}
-          </button>
-          <button
-            type="button"
-            disabled={isGuest}
-            onClick={() => {
-              if (!requireFeatureAccess('range_backtest', 'بکتست بازه تاریخ دستی')) return;
-              setBacktestMode('range');
-              handleNavJump('editor');
-            }}
-            title={isGuest ? 'برای استفاده ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
-            className="inline-flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-white disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-          >
-            <span>بازه تاریخ دستی</span>
-            {isGuest ? (
-              <VipBadge />
-            ) : (
-              isFeatureVip('range_backtest') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />
-            )}
-          </button>
-          <button
-            type="button"
-            disabled={isGuest}
-            onClick={() => handleNavJump('metrics')}
-            title={isGuest ? 'برای استفاده ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
-            className="inline-flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-white disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-          >
-            <span>آمار بکتست</span>
-            {isGuest && <VipBadge />}
-          </button>
-          <button
-            type="button"
-            disabled={isGuest}
-            onClick={() => handleNavJump('trades')}
-            title={isGuest ? 'برای استفاده ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
-            className="inline-flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-white disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-          >
-            <span>لیست معاملات</span>
-            {isGuest && <VipBadge />}
-          </button>
-        </nav>
+            >
+              <span dir="ltr" className="text-sm font-bold text-slate-900 dark:text-white">
+                {activePair.displayPair}
+              </span>
+              {activePair.marketType === 'mexc_futures' && (
+                <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px] font-semibold">
+                  PERP
+                </span>
+              )}
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              {isGuest && <VipBadge />}
+            </button>
 
-        <div className="flex items-center gap-2 shrink-0">
+            {(activePair.marketType === 'cex' || activePair.marketType === 'mexc_futures') && (
+              <div
+                className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#1E2636] shrink-0"
+                title="تغییر سریع چارت بین قیمت اسپات و فیوچرز MEXC"
+              >
+                <button
+                  type="button"
+                  disabled={isGuest}
+                  onClick={() => {
+                    if (activePair.marketType === 'cex') return;
+                    const base = (activePair.baseSymbol || 'ETH').toUpperCase();
+                    const quote = (activePair.quoteSymbol || 'USDT').toUpperCase();
+                    handleSelectPair({
+                      id: `cex:${base}${quote}`,
+                      marketType: 'cex',
+                      displayPair: `${base} / ${quote}`,
+                      baseSymbol: base,
+                      quoteSymbol: quote,
+                      baseName: activePair.baseName,
+                      symbol: `${base}${quote}`,
+                      cexSources: ['binance', 'mexc'],
+                    });
+                  }}
+                  className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-60 ${
+                    activePair.marketType === 'cex'
+                      ? 'bg-white dark:bg-[#1E293B] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  اسپات
+                </button>
+                <button
+                  type="button"
+                  disabled={isGuest}
+                  onClick={() => {
+                    if (activePair.marketType === 'mexc_futures') return;
+                    const base = (activePair.baseSymbol || 'ETH').toUpperCase();
+                    const quote = (activePair.quoteSymbol || 'USDT').toUpperCase();
+                    handleSelectPair({
+                      id: `mexc_futures:${base}_${quote}`,
+                      marketType: 'mexc_futures',
+                      displayPair: `${base} / ${quote}.P`,
+                      baseSymbol: base,
+                      quoteSymbol: quote,
+                      baseName: activePair.baseName,
+                      symbol: `${base}_${quote}`,
+                      cexSources: ['mexc'],
+                    });
+                  }}
+                  className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-60 ${
+                    activePair.marketType === 'mexc_futures'
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  فیوچرز MEXC
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={isGuest}
+              onClick={() => setIsSearchOpen(true)}
+              title={isGuest ? 'برای جستجوی ارز یا کانترکت ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/15 disabled:opacity-60 disabled:cursor-not-allowed text-blue-700 dark:text-blue-400 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>جستجوی ارز / کانترکت</span>
+              {isGuest && <VipBadge />}
+            </button>
+
+            <button
+              type="button"
+              disabled={isGuest}
+              onClick={() => {
+                if (requireFeatureAccess('dex_trending', 'اسکرینر دکس ترند')) {
+                  setIsTrendingOpen(true);
+                }
+              }}
+              title={isGuest ? 'برای استفاده از دکس ترند ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/15 disabled:opacity-60 disabled:cursor-not-allowed text-amber-700 dark:text-amber-400 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+            >
+              <Flame className="w-3.5 h-3.5" />
+              <span>دکس ترند</span>
+              {isGuest ? (
+                <VipBadge />
+              ) : (
+                isFeatureVip('dex_trending') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsDexPlusOpen(true)}
+              title="فضای اختصاصی دکس پلاس · کوه نقدینگی افقی آنچین و شبیه‌ساز سود فی بازه لیکوییدیتی"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                isDexPlusOpen
+                  ? 'border-emerald-500 bg-emerald-600 text-white'
+                  : 'border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+              }`}
+            >
+              <Droplets className="w-3.5 h-3.5" />
+              <span>دکس پلاس</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span className="whitespace-nowrap">
+              {activePair.marketType === 'dex'
+                ? `${activePair.dexLabel ?? 'DEX'} · ${activePair.chainLabel ?? activePair.chainId ?? ''}`
+                : dataSource}
+            </span>
+            {activePair.marketType === 'dex' && resolvedBaseAddress && (
+              <button
+                type="button"
+                disabled={isGuest}
+                onClick={() => void handleCopyAddress('base', resolvedBaseAddress)}
+                title={
+                  isGuest
+                    ? 'برای کپی کانترکت با جیمیل یا ولت وارد شوید (VIP)'
+                    : `کپی آدرس کانترکت ${activePair.baseSymbol}: ${resolvedBaseAddress}`
+                }
+                aria-label={`کپی آدرس کانترکت ${activePair.baseSymbol}`}
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
+                  copiedField === 'base'
+                    ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                    : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-600 dark:text-slate-300 hover:border-blue-500/50 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span className="text-slate-500 dark:text-slate-400">
+                  کانترکت <span dir="ltr" className="font-medium text-slate-700 dark:text-slate-200">{activePair.baseSymbol}</span>:
+                </span>
+                <span dir="ltr" className="font-mono-num">
+                  {truncateAddress(resolvedBaseAddress)}
+                </span>
+                {copiedField === 'base' ? (
+                  <span className="inline-flex items-center gap-0.5 font-medium">
+                    <Check className="w-3 h-3" />
+                    کپی شد
+                  </span>
+                ) : (
+                  <Copy className="w-3 h-3 text-slate-400" />
+                )}
+                {isGuest && <VipBadge />}
+              </button>
+            )}
+            {activePair.marketType === 'dex' && resolvedQuoteAddress && (
+              <button
+                type="button"
+                disabled={isGuest}
+                onClick={() => void handleCopyAddress('quote', resolvedQuoteAddress)}
+                title={
+                  isGuest
+                    ? 'برای کپی کانترکت با جیمیل یا ولت وارد شوید (VIP)'
+                    : `کپی آدرس کانترکت ${activePair.quoteSymbol}: ${resolvedQuoteAddress}`
+                }
+                aria-label={`کپی آدرس کانترکت ${activePair.quoteSymbol}`}
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
+                  copiedField === 'quote'
+                    ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                    : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-600 dark:text-slate-300 hover:border-blue-500/50 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span className="text-slate-500 dark:text-slate-400">
+                  کانترکت <span dir="ltr" className="font-medium text-slate-700 dark:text-slate-200">{activePair.quoteSymbol}</span>:
+                </span>
+                <span dir="ltr" className="font-mono-num">
+                  {truncateAddress(resolvedQuoteAddress)}
+                </span>
+                {copiedField === 'quote' ? (
+                  <span className="inline-flex items-center gap-0.5 font-medium">
+                    <Check className="w-3 h-3" />
+                    کپی شد
+                  </span>
+                ) : (
+                  <Copy className="w-3 h-3 text-slate-400" />
+                )}
+                {isGuest && <VipBadge />}
+              </button>
+            )}
+            {activePair.marketType === 'dex' && resolvedPairAddress && (
+              <button
+                type="button"
+                disabled={isGuest}
+                onClick={() => void handleCopyAddress('pair', resolvedPairAddress)}
+                title={
+                  isGuest
+                    ? 'برای کپی کانترکت با جیمیل یا ولت وارد شوید (VIP)'
+                    : `کپی آدرس کانترکت پیر (استخر): ${resolvedPairAddress}`
+                }
+                aria-label="کپی آدرس کانترکت پیر"
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
+                  copiedField === 'pair'
+                    ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                    : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-600 dark:text-slate-300 hover:border-blue-500/50 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span className="text-slate-500 dark:text-slate-400">کانترکت پیر:</span>
+                <span dir="ltr" className="font-mono-num">
+                  {truncateAddress(resolvedPairAddress)}
+                </span>
+                {copiedField === 'pair' ? (
+                  <span className="inline-flex items-center gap-0.5 font-medium">
+                    <Check className="w-3 h-3" />
+                    کپی شد
+                  </span>
+                ) : (
+                  <Copy className="w-3 h-3 text-slate-400" />
+                )}
+                {isGuest && <VipBadge />}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0 max-w-full">
           {isOwnerAdmin && (
             <button
               type="button"
@@ -3736,17 +5404,6 @@ export default function App() {
           )}
           <LanguageSwitcher />
           <AccountMenu savedScriptsCount={savedScripts.length} accessStatus={accessStatus} />
-          <button
-            type="button"
-            onClick={handleRunBacktest}
-            disabled={isGuest || isRangeRunning}
-            title={isGuest ? 'برای اجرای بکتست ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            <span>اجرای بکتست</span>
-            {isGuest && <VipBadge />}
-          </button>
         </div>
       </header>
 
@@ -3764,251 +5421,316 @@ export default function App() {
       )}
 
       {/* Main Terminal Content */}
-      <main ref={chartTopRef} className="flex-1 flex flex-col">
-        {/* Market Quote & Chart Controls Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-3 bg-white dark:bg-[#111622] border-b border-slate-200 dark:border-[#1E2636]">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-            {/* Active Pair Selector + Explicit Search Coin / Smart Contract Button */}
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={isGuest}
-                onClick={() => setIsSearchOpen(true)}
-                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] hover:border-blue-500/60 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-                title={
-                  isGuest
-                    ? 'برای تغییر ارز، ابتدا با جیمیل یا ولت وارد شوید (VIP)'
-                    : 'تغییر ارز یا جستجوی اسمارت کانترکت (Ctrl+K)'
+      <main ref={chartTopRef} className="flex-1 w-full min-w-0 max-w-full flex flex-col">
+        {/* Chart Controls Toolbar */}
+        <div className="w-full min-w-0 max-w-full flex flex-col gap-2 px-3 sm:px-5 py-2 bg-white dark:bg-[#111622] border-b border-slate-200 dark:border-[#1E2636]">
+          <div className="w-full min-w-0 max-w-full flex flex-wrap items-center gap-1">
+            <MultiChartLayoutMenu
+              layout={multiChartLayout}
+              activePaneIndex={activePaneIndex}
+              activePairLabel={activePair.displayPair}
+              isProVip={isFeatureVip('multi_chart_pro')}
+              hasPremiumAccess={hasPremiumAccess}
+              zoomedPaneIndex={zoomedPaneIndex}
+              onSelectLayout={handleSelectMultiLayout}
+              onExitZoom={() => setZoomedPaneIndex(null)}
+              onSyncStrategyToAll={handleSyncStrategyToAllPanes}
+              onSyncTimeframeToAll={handleSyncTimeframeToAllPanes}
+              onSyncStyleToAll={handleSyncStyleToAllPanes}
+            />
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!requireFeatureAccess('indicators', 'کتابخانه اندیکاتورهای تکنیکال')) return;
+                setIsIndicatorsModalOpen(true);
+              }}
+              title="افزودن اندیکاتورهای معروف تکنیکال (بدون محدودیت تعداد)"
+              className={`inline-flex items-center gap-1 xl:gap-1.5 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                activeIndicators.length > 0
+                  ? 'border-blue-500/50 bg-blue-500/12 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-blue-500/40 hover:text-blue-600 dark:hover:text-blue-400'
+              }`}
+            >
+              <LineChart className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              <span>اندیکاتورها</span>
+              {activeIndicators.length > 0 && (
+                <span className="font-mono-num text-[10px] xl:text-[11px] font-semibold">
+                  ({activeIndicators.length})
+                </span>
+              )}
+              {isFeatureVip('indicators') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!isFloatingPineOpen && !requireFeatureAccess('pine_editor', 'ادیتور و پنجره شناور پاین‌اسکریپت')) return;
+                setIsFloatingPineOpen((v) => !v);
+              }}
+              title="باز کردن پنجره شناور و شفاف پاین‌اسکریپت روی چارت"
+              className={`inline-flex items-center gap-1 xl:gap-1.5 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                isFloatingPineOpen
+                  ? 'border-emerald-500/55 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-emerald-500/45 hover:text-emerald-600 dark:hover:text-emerald-400'
+              }`}
+            >
+              <Code2 className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              <span>پاین شناور</span>
+              {isFeatureVip('pine_editor') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!isFloatingStrategySettingsOpen && !requireFeatureAccess('strategy_settings', 'تنظیمات استراتژی و پارامترها')) return;
+                setIsFloatingStrategySettingsOpen((v) => !v);
+              }}
+              title="پنجره شناور تنظیمات پارامترها، بکتست زنده و آلارم استراتژی پاین"
+              className={`inline-flex items-center gap-1 xl:gap-1.5 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                isFloatingStrategySettingsOpen
+                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-emerald-500/45 hover:text-emerald-600 dark:hover:text-emerald-400'
+              }`}
+            >
+              <SlidersHorizontal className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              <span>تنظیمات استراتژی</span>
+              {isFeatureVip('strategy_settings') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsProfilesModalOpen(true)}
+              title="ذخیره و بارگذاری نامحدود پروفایل‌های تنظیمات استراتژی و چارت برای این اکانت"
+              className={`inline-flex items-center gap-1 xl:gap-1.5 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isProfilesModalOpen || activeWorkspaceProfile
+                  ? 'border-blue-500/60 bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-blue-500/45 hover:text-blue-600 dark:hover:text-blue-400'
+              }`}
+            >
+              <Layers className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              <span className="max-w-[100px] xl:max-w-[120px] truncate">
+                {activeWorkspaceProfile ? activeWorkspaceProfile.name : 'پروفایل‌ها'}
+              </span>
+              {workspaceProfiles.length > 0 && (
+                <span className="font-mono-num text-[10px] xl:text-[11px] font-semibold">
+                  ({workspaceProfiles.length})
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleBarReplay}
+              title="پخش کندل‌به‌کندل چارت و بکتست زنده (Bar Replay)"
+              className={`inline-flex items-center gap-1 xl:gap-1.5 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                replayActive
+                  ? 'border-blue-500/60 bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400'
+              }`}
+            >
+              <Rewind className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              <span>بکتست کندل لایو</span>
+              {isFeatureVip('bar_replay') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!isPriceAlertModalOpen && !requireFeatureAccess('price_alerts', 'هشدار قیمت و تلگرام')) return;
+                if (!isPriceAlertModalOpen) {
+                  setAlertDraftPrice(livePrice);
+                  setAlertModalTab(activePairActiveAlertCount > 0 ? 'list' : 'create');
+                  setAlertDraftNonce((n) => n + 1);
                 }
-              >
-                <span dir="ltr" className="text-sm font-bold text-slate-900 dark:text-white">
-                  {activePair.displayPair}
+                setIsPriceAlertModalOpen((v) => !v);
+              }}
+              title="مدیریت هشدار قیمت (مرورگر، تلگرام و وبهوک)"
+              className={`inline-flex items-center gap-1 xl:gap-1.5 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                isPriceAlertModalOpen
+                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-amber-500/50 hover:text-amber-600 dark:hover:text-amber-400'
+              }`}
+            >
+              <Bell className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              <span>هشدار قیمت</span>
+              {activePairActiveAlertCount > 0 && (
+                <span className="font-mono-num tabular-nums text-[10px] xl:text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                  ({activePairActiveAlertCount})
                 </span>
-                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                {isGuest && <VipBadge />}
-              </button>
+              )}
+              {isFeatureVip('price_alerts') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+            </button>
 
+            <button
+              type="button"
+              onClick={() => {
+                if (!requireFeatureAccess('volume_alerts', 'هشدار حجم معاملات')) return;
+                setAlertDraftPrice(livePrice);
+                setAlertModalKind('volume');
+                setAlertModalTab('create');
+                setAlertDraftNonce((n) => n + 1);
+                setIsPriceAlertModalOpen(true);
+              }}
+              title="تنظیم هشدار میانگین متحرک حجم (تلگرام و مرورگر)"
+              className="inline-flex items-center gap-1 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs font-medium rounded-md border border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
+            >
+              <BarChart3 className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              <span>هشدار حجم</span>
+              {isFeatureVip('volume_alerts') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+            </button>
+
+            {chatMenuEnabled && (
               <button
                 type="button"
-                disabled={isGuest}
-                onClick={() => setIsSearchOpen(true)}
-                title={isGuest ? 'برای جستجوی ارز یا کانترکت ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/15 disabled:opacity-60 disabled:cursor-not-allowed text-blue-700 dark:text-blue-400 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
-              >
-                <Search className="w-3.5 h-3.5" />
-                <span>جستجوی ارز / کانترکت</span>
-                {isGuest && <VipBadge />}
-              </button>
-
-              <button
-                type="button"
-                disabled={isGuest}
                 onClick={() => {
-                  if (requireFeatureAccess('dex_trending', 'اسکرینر دکس ترند')) {
-                    setIsTrendingOpen(true);
-                  }
+                  if (!requireFeatureAccess('chat_room', 'چت روم زنده معامله‌گران')) return;
+                  setIsChatModalOpen(true);
                 }}
-                title={isGuest ? 'برای استفاده از دکس ترند ابتدا با جیمیل یا ولت وارد شوید (VIP)' : undefined}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/15 disabled:opacity-60 disabled:cursor-not-allowed text-amber-700 dark:text-amber-400 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                title="چت روم زنده معامله‌گران (عمومی، VIP و صندوق پیام خصوصی)"
+                className={`inline-flex items-center gap-1 xl:gap-1.5 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isChatModalOpen
+                    ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                    : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-400'
+                }`}
               >
-                <Flame className="w-3.5 h-3.5" />
-                <span>دکس ترند</span>
-                {isGuest ? (
-                  <VipBadge />
-                ) : (
-                  isFeatureVip('dex_trending') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />
-                )}
+                <MessageSquare className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+                <span>چت روم</span>
+                {isFeatureVip('chat_room') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
               </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span className="whitespace-nowrap">
-                {activePair.marketType === 'dex'
-                  ? `${activePair.dexLabel ?? 'DEX'} · ${activePair.chainLabel ?? activePair.chainId ?? ''}`
-                  : dataSource}
-              </span>
-              {activePair.marketType === 'dex' && resolvedBaseAddress && (
-                <button
-                  type="button"
-                  disabled={isGuest}
-                  onClick={() => void handleCopyAddress('base', resolvedBaseAddress)}
-                  title={
-                    isGuest
-                      ? 'برای کپی کانترکت با جیمیل یا ولت وارد شوید (VIP)'
-                      : `کپی آدرس کانترکت ${activePair.baseSymbol}: ${resolvedBaseAddress}`
-                  }
-                  aria-label={`کپی آدرس کانترکت ${activePair.baseSymbol}`}
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
-                    copiedField === 'base'
-                      ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                      : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-600 dark:text-slate-300 hover:border-blue-500/50 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  <span className="text-slate-500 dark:text-slate-400">
-                    کانترکت <span dir="ltr" className="font-medium text-slate-700 dark:text-slate-200">{activePair.baseSymbol}</span>:
-                  </span>
-                  <span dir="ltr" className="font-mono-num">
-                    {truncateAddress(resolvedBaseAddress)}
-                  </span>
-                  {copiedField === 'base' ? (
-                    <span className="inline-flex items-center gap-0.5 font-medium">
-                      <Check className="w-3 h-3" />
-                      کپی شد
-                    </span>
-                  ) : (
-                    <Copy className="w-3 h-3 text-slate-400" />
-                  )}
-                  {isGuest && <VipBadge />}
-                </button>
-              )}
-              {activePair.marketType === 'dex' && resolvedQuoteAddress && (
-                <button
-                  type="button"
-                  disabled={isGuest}
-                  onClick={() => void handleCopyAddress('quote', resolvedQuoteAddress)}
-                  title={
-                    isGuest
-                      ? 'برای کپی کانترکت با جیمیل یا ولت وارد شوید (VIP)'
-                      : `کپی آدرس کانترکت ${activePair.quoteSymbol}: ${resolvedQuoteAddress}`
-                  }
-                  aria-label={`کپی آدرس کانترکت ${activePair.quoteSymbol}`}
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
-                    copiedField === 'quote'
-                      ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                      : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-600 dark:text-slate-300 hover:border-blue-500/50 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  <span className="text-slate-500 dark:text-slate-400">
-                    کانترکت <span dir="ltr" className="font-medium text-slate-700 dark:text-slate-200">{activePair.quoteSymbol}</span>:
-                  </span>
-                  <span dir="ltr" className="font-mono-num">
-                    {truncateAddress(resolvedQuoteAddress)}
-                  </span>
-                  {copiedField === 'quote' ? (
-                    <span className="inline-flex items-center gap-0.5 font-medium">
-                      <Check className="w-3 h-3" />
-                      کپی شد
-                    </span>
-                  ) : (
-                    <Copy className="w-3 h-3 text-slate-400" />
-                  )}
-                  {isGuest && <VipBadge />}
-                </button>
-              )}
-              {activePair.marketType === 'dex' && resolvedPairAddress && (
-                <button
-                  type="button"
-                  disabled={isGuest}
-                  onClick={() => void handleCopyAddress('pair', resolvedPairAddress)}
-                  title={
-                    isGuest
-                      ? 'برای کپی کانترکت با جیمیل یا ولت وارد شوید (VIP)'
-                      : `کپی آدرس کانترکت پیر (استخر): ${resolvedPairAddress}`
-                  }
-                  aria-label="کپی آدرس کانترکت پیر"
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
-                    copiedField === 'pair'
-                      ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                      : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-600 dark:text-slate-300 hover:border-blue-500/50 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  <span className="text-slate-500 dark:text-slate-400">کانترکت پیر:</span>
-                  <span dir="ltr" className="font-mono-num">
-                    {truncateAddress(resolvedPairAddress)}
-                  </span>
-                  {copiedField === 'pair' ? (
-                    <span className="inline-flex items-center gap-0.5 font-medium">
-                      <Check className="w-3 h-3" />
-                      کپی شد
-                    </span>
-                  ) : (
-                    <Copy className="w-3 h-3 text-slate-400" />
-                  )}
-                  {isGuest && <VipBadge />}
-                </button>
-              )}
-              <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
-              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    streamConnected ? 'bg-emerald-500' : 'bg-amber-500'
-                  }`}
-                />
-                {streamConnected ? 'دیتای زنده' : 'در حال اتصال'}
-              </span>
-            </div>
-
-            {livePrice !== null && (
-              <div className="flex items-baseline gap-3" dir="ltr">
-                <span className="text-lg font-semibold font-mono-num text-slate-900 dark:text-white">
-                  {activePair.marketType === 'forex' && activePair.forexCategory !== 'metal'
-                    ? formatAssetPrice(livePrice, activePair.priceDecimals)
-                    : `$${formatAssetPrice(livePrice, activePair.priceDecimals)}`}
-                </span>
-                {priceChangePct !== null && (
-                  <span
-                    className={`text-xs font-mono-num font-medium ${
-                      priceChangePct >= 0
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-rose-600 dark:text-rose-400'
-                    }`}
-                  >
-                    {priceChangePct >= 0 ? '+' : ''}
-                    {priceChangePct.toFixed(2)}% (24h)
-                  </span>
-                )}
-              </div>
             )}
 
-            {ticker && (
-              <div className="hidden 2xl:flex items-center gap-4 text-xs text-slate-500 dark:text-slate-400">
-                {activePair.marketType === 'cex' || activePair.marketType === 'forex' ? (
-                  <>
-                    <span>
-                      سقف ۲۴س:{' '}
-                      <strong dir="ltr" className="font-mono-num text-slate-700 dark:text-slate-200 font-medium">
-                        {activePair.marketType === 'forex' && activePair.forexCategory !== 'metal'
-                          ? formatAssetPrice(ticker.highPrice, activePair.priceDecimals)
-                          : `$${formatAssetPrice(ticker.highPrice, activePair.priceDecimals)}`}
-                      </strong>
-                    </span>
-                    <span>
-                      کف ۲۴س:{' '}
-                      <strong dir="ltr" className="font-mono-num text-slate-700 dark:text-slate-200 font-medium">
-                        {activePair.marketType === 'forex' && activePair.forexCategory !== 'metal'
-                          ? formatAssetPrice(ticker.lowPrice, activePair.priceDecimals)
-                          : `$${formatAssetPrice(ticker.lowPrice, activePair.priceDecimals)}`}
-                      </strong>
-                    </span>
-                  </>
-                ) : (
-                  ticker.liquidityUsd !== undefined && (
-                    <span>
-                      نقدینگی استخر:{' '}
-                      <strong dir="ltr" className="font-mono-num text-slate-700 dark:text-slate-200 font-medium">
-                        {formatCompactUsd(ticker.liquidityUsd)}
-                      </strong>
-                    </span>
-                  )
-                )}
-                {activePair.marketType !== 'forex' && (
-                  <span>
-                    حجم ۲۴س:{' '}
-                    <strong dir="ltr" className="font-mono-num text-slate-700 dark:text-slate-200 font-medium">
-                      {formatCompactUsd(ticker.quoteVolume)}
-                    </strong>
-                  </span>
-                )}
-              </div>
-            )}
+            <select
+              dir="ltr"
+              value={selectedTimezone}
+              onChange={(e) => setSelectedTimezone(e.target.value)}
+              title="Timezone"
+              className="max-w-full px-1.5 py-1 xl:px-2 xl:py-1.5 text-[11px] xl:text-xs rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200 font-medium"
+            >
+              {TIMEZONES.map((tz) => (
+                <option key={tz.id} value={tz.id}>
+                  {tz.label}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setShowForexSessions((v) => !v)}
+              title="نمایش سیزن‌های باز و بسته شدن سیزن‌های بازار روی چارت"
+              className={`inline-flex items-center gap-1 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                showForexSessions
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Clock className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              <span>سیزن‌های بازار</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowVolume((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                showVolume
+                  ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-400'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <BarChart3 className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              حجم
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowIndicators((v) => !v)}
+              title={showIndicators ? 'مخفی کردن خطوط EMA استراتژی' : 'نمایش خطوط EMA استراتژی'}
+              className={`inline-flex items-center gap-1 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                showIndicators
+                  ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-400'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Activity className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              EMA استراتژی
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowMarkers((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                showMarkers
+                  ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-400'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <SlidersHorizontal className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              سیگنال‌ها
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsChartStyleModalOpen(true)}
+              title="تنظیمات رنگ‌ها، شکل علامت‌ها و خط نقطه خروج تریل استاپ روی چارت"
+              className={`inline-flex items-center gap-1 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                isChartStyleModalOpen
+                  ? 'border-blue-500/50 bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                  : 'border-slate-200 dark:border-[#1E2636] text-slate-600 dark:text-slate-300 hover:border-blue-500/45 hover:text-blue-600 dark:hover:text-blue-400'
+              }`}
+            >
+              <Palette className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+              <span>رنگ و علامت</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setFitSignal((n) => n + 1)}
+              title="تنظیم خودکار نمای چارت"
+              aria-label="تنظیم خودکار نمای چارت"
+              className="p-1 xl:p-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              <Maximize2 className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsDark((d) => !d)}
+              title={isDark ? 'تغییر به حالت روشن' : 'تغییر به حالت تاریک'}
+              aria-label={isDark ? 'تغییر به حالت روشن' : 'تغییر به حالت تاریک'}
+              className="p-1 xl:p-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              {isDark ? <Sun className="w-3 h-3 xl:w-3.5 xl:h-3.5" /> : <Moon className="w-3 h-3 xl:w-3.5 xl:h-3.5" />}
+            </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="w-full min-w-0 max-w-full flex flex-wrap items-center gap-2">
             <div
               dir="ltr"
-              className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#1E2636]"
-              title={isGuest ? 'برای تغییر تایم‌فریم ابتدا با جیمیل یا ولت وارد شوید (VIP)' : 'تایم‌فریم چارت'}
+              className="max-w-full flex flex-wrap items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#1E2636]"
+              title={isGuest ? 'برای تغییر تایم‌فریم ابتدا با جیمیل یا ولت وارد شوید (VIP)' : 'تایم‌فریم چارت (ثانیه‌ای مخصوص کریپتو CEX)'}
             >
+              {activePair.marketType === 'cex' && (
+                <>
+                  {SECONDS_TIMEFRAMES.map((tf) => (
+                    <button
+                      key={tf.id}
+                      type="button"
+                      disabled={isGuest}
+                      onClick={() => setTimeframe(tf.id)}
+                      title={`کندل ${tf.label} زنده (بایننس)`}
+                      className={`inline-flex items-center gap-1 px-1.5 py-1 text-xs font-mono-num font-medium rounded-md disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
+                        timeframe === tf.id
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-blue-600/85 dark:text-blue-400/90 hover:text-blue-700 dark:hover:text-blue-300'
+                      }`}
+                    >
+                      <span>{tf.label}</span>
+                      {isGuest && <VipBadge compact />}
+                    </button>
+                  ))}
+                  <span className="h-3.5 w-px bg-slate-300 dark:bg-slate-700 mx-0.5" aria-hidden="true" />
+                </>
+              )}
               {TIMEFRAMES.map((tf) => (
                 <button
                   key={tf.id}
@@ -4027,13 +5749,13 @@ export default function App() {
               ))}
             </div>
 
-            {activePair.marketType === 'cex' && (
+            {(activePair.marketType === 'cex' || activePair.marketType === 'mexc_futures') && (
               <div
                 dir="ltr"
-                className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#1E2636]"
+                className="max-w-full flex flex-wrap items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#1E2636]"
                 title="تعداد کندل‌های قابل مشاهده روی چارت"
               >
-                {HISTORY_DEPTHS.map((depth) => {
+                {HISTORY_DEPTHS.filter((d) => activePair.marketType === 'cex' || !d.vipOnly).map((depth) => {
                   const isVipOption = Boolean(depth.vipOnly) && isFeatureVip('deep_history_3m');
                   const isDisabledForGuest = isVipOption && isGuest;
                   return (
@@ -4069,310 +5791,355 @@ export default function App() {
                 })}
               </div>
             )}
-
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  if (!requireFeatureAccess('indicators', 'کتابخانه اندیکاتورهای تکنیکال')) return;
-                  setIsIndicatorsModalOpen(true);
-                }}
-                title="افزودن اندیکاتورهای معروف تکنیکال (بدون محدودیت تعداد)"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  activeIndicators.length > 0
-                    ? 'border-blue-500/50 bg-blue-500/12 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-blue-500/40 hover:text-blue-600 dark:hover:text-blue-400'
-                }`}
-              >
-                <LineChart className="w-3.5 h-3.5" />
-                <span>اندیکاتورها</span>
-                {activeIndicators.length > 0 && (
-                  <span className="font-mono-num text-[11px] font-semibold">
-                    ({activeIndicators.length})
-                  </span>
-                )}
-                {isFeatureVip('indicators') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (!isFloatingPineOpen && !requireFeatureAccess('pine_editor', 'ادیتور و پنجره شناور پاین‌اسکریپت')) return;
-                  setIsFloatingPineOpen((v) => !v);
-                }}
-                title="باز کردن پنجره شناور و شفاف پاین‌اسکریپت روی چارت"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  isFloatingPineOpen
-                    ? 'border-emerald-500/55 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-emerald-500/45 hover:text-emerald-600 dark:hover:text-emerald-400'
-                }`}
-              >
-                <Code2 className="w-3.5 h-3.5" />
-                <span>پاین شناور</span>
-                {isFeatureVip('pine_editor') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (!isFloatingStrategySettingsOpen && !requireFeatureAccess('strategy_settings', 'تنظیمات استراتژی و پارامترها')) return;
-                  setIsFloatingStrategySettingsOpen((v) => !v);
-                }}
-                title="پنجره شناور تنظیمات پارامترها، بکتست زنده و آلارم استراتژی پاین"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  isFloatingStrategySettingsOpen
-                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-emerald-500/45 hover:text-emerald-600 dark:hover:text-emerald-400'
-                }`}
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span>تنظیمات استراتژی</span>
-                {isFeatureVip('strategy_settings') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setIsProfilesModalOpen(true)}
-                title="ذخیره و بارگذاری نامحدود پروفایل‌های تنظیمات استراتژی و چارت برای این اکانت"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  isProfilesModalOpen || activeWorkspaceProfile
-                    ? 'border-blue-500/60 bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-blue-500/45 hover:text-blue-600 dark:hover:text-blue-400'
-                }`}
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span className="max-w-[120px] truncate">
-                  {activeWorkspaceProfile ? activeWorkspaceProfile.name : 'پروفایل‌ها'}
-                </span>
-                {workspaceProfiles.length > 0 && (
-                  <span className="font-mono-num text-[11px] font-semibold">
-                    ({workspaceProfiles.length})
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={handleToggleBarReplay}
-                title="پخش کندل‌به‌کندل چارت و بکتست زنده (Bar Replay)"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  replayActive
-                    ? 'border-blue-500/60 bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400'
-                }`}
-              >
-                <Rewind className="w-3.5 h-3.5" />
-                <span>بکتست کندل لایو</span>
-                {isFeatureVip('bar_replay') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (!isPriceAlertModalOpen && !requireFeatureAccess('price_alerts', 'هشدار قیمت و تلگرام')) return;
-                  if (!isPriceAlertModalOpen) {
-                    setAlertDraftPrice(livePrice);
-                    setAlertModalTab(activePairActiveAlertCount > 0 ? 'list' : 'create');
-                    setAlertDraftNonce((n) => n + 1);
-                  }
-                  setIsPriceAlertModalOpen((v) => !v);
-                }}
-                title="مدیریت هشدار قیمت (مرورگر، تلگرام و وبهوک)"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  isPriceAlertModalOpen
-                    ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-amber-500/50 hover:text-amber-600 dark:hover:text-amber-400'
-                }`}
-              >
-                <Bell className="w-3.5 h-3.5" />
-                <span>هشدار قیمت</span>
-                {activePairActiveAlertCount > 0 && (
-                  <span className="font-mono-num tabular-nums text-[11px] font-bold text-amber-600 dark:text-amber-400">
-                    ({activePairActiveAlertCount})
-                  </span>
-                )}
-                {isFeatureVip('price_alerts') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (!requireFeatureAccess('volume_alerts', 'هشدار حجم معاملات')) return;
-                  setAlertDraftPrice(livePrice);
-                  setAlertModalKind('volume');
-                  setAlertModalTab('create');
-                  setAlertDraftNonce((n) => n + 1);
-                  setIsPriceAlertModalOpen(true);
-                }}
-                title="تنظیم هشدار میانگین متحرک حجم (تلگرام و مرورگر)"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
-              >
-                <BarChart3 className="w-3.5 h-3.5" />
-                <span>هشدار حجم</span>
-                {isFeatureVip('volume_alerts') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
-              </button>
-
-              {chatMenuEnabled && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!requireFeatureAccess('chat_room', 'چت روم زنده معامله‌گران')) return;
-                    setIsChatModalOpen(true);
-                  }}
-                  title="چت روم زنده معامله‌گران (عمومی، VIP و صندوق پیام خصوصی)"
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    isChatModalOpen
-                      ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                      : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-400'
-                  }`}
-                >
-                  <MessageSquare className="w-3.5 h-3.5" />
-                  <span>چت روم</span>
-                  {isFeatureVip('chat_room') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
-                </button>
-              )}
-
-              <select
-                dir="ltr"
-                value={selectedTimezone}
-                onChange={(e) => setSelectedTimezone(e.target.value)}
-                title="Timezone"
-                className="px-2 py-1.5 text-xs rounded-md border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200 font-medium"
-              >
-                {TIMEZONES.map((tz) => (
-                  <option key={tz.id} value={tz.id}>
-                    {tz.label}
-                  </option>
-                ))}
-              </select>
-
-              <button
-                type="button"
-                onClick={() => setShowForexSessions((v) => !v)}
-                title="نمایش سیزن‌های باز و بسته شدن سیزن‌های بازار روی چارت"
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  showForexSessions
-                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                <Clock className="w-3.5 h-3.5" />
-                <span>سیزن‌های بازار</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowVolume((v) => !v)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  showVolume
-                    ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-400'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                <BarChart3 className="w-3.5 h-3.5" />
-                حجم
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowIndicators((v) => !v)}
-                title={showIndicators ? 'مخفی کردن خطوط EMA استراتژی' : 'نمایش خطوط EMA استراتژی'}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  showIndicators
-                    ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-400'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                <Activity className="w-3.5 h-3.5" />
-                EMA استراتژی
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowMarkers((v) => !v)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                  showMarkers
-                    ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-400'
-                    : 'border-slate-200 dark:border-[#1E2636] text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                سیگنال‌ها
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setFitSignal((n) => n + 1)}
-                title="تنظیم خودکار نمای چارت"
-                aria-label="تنظیم خودکار نمای چارت"
-                className="p-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
-              >
-                <Maximize2 className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setIsDark((d) => !d)}
-                title={isDark ? 'تغییر به حالت روشن' : 'تغییر به حالت تاریک'}
-                aria-label={isDark ? 'تغییر به حالت روشن' : 'تغییر به حالت تاریک'}
-                className="p-1.5 rounded-md border border-slate-200 dark:border-[#1E2636] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
-              >
-                {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-              </button>
-            </div>
           </div>
         </div>
 
-        {/* Primary Focal Anchor: Live TradingView Candlestick Chart */}
-        <EthChart
-          pairId={activePair.id}
-          storageScopeKey={scopeKey}
-          pairLabel={activePair.displayPair}
-          candles={displayedCandles}
-          latestTick={replayActive ? null : latestTick}
-          plots={liveStrategyPreviewPlots ?? chartBacktestResult?.plots ?? []}
-          markers={chartBacktestResult?.markers ?? []}
-          liveRiskLevels={settings.showRiskLevelsOnChart === true ? (chartBacktestResult?.liveRiskLevels ?? null) : null}
-          replayControl={replayControl}
-          showVolume={showVolume}
-          showIndicators={showIndicators}
-          showMarkers={showMarkers}
-          isDark={isDark}
-          isLoading={isLoading}
-          syncProgress={syncProgress}
-          error={error}
-          fitSignal={fitSignal}
-          focusTime={focusTime}
-          focusNonce={focusNonce}
-          onRetry={() => fetchHistory(activePair, timeframe, historyLimit)}
-          serverDrawings={activeServerDrawings}
-          onPersistDrawings={authMode === 'server' ? handlePersistServerDrawings : undefined}
-          isGuestLocked={isGuest}
-          remoteWindow={
-            deepHistoryMeta
-              ? {
-                  ...deepHistoryMeta,
-                  onShiftOffset: handleShiftDeepWindow,
-                }
-              : null
-          }
-          activeIndicators={activeIndicators}
-          onToggleIndicatorVisible={handleToggleIndicatorVisible}
-          onEditIndicator={(id) => {
-            setIsIndicatorsModalOpen(false);
-            setFloatingSettingsId(id);
+        {/* Primary Focal Anchor: Single Full Chart OR Multi-Chart Grid (2 / 4 / 8 / 16 Simultaneous Charts) */}
+        {multiChartLayout === 1 || zoomedPaneIndex !== null ? (
+          <div>
+            {multiChartLayout > 1 && zoomedPaneIndex !== null && (
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-blue-500/10 border-b border-blue-500/30 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span dir="ltr" className="font-mono-num font-bold text-blue-600 dark:text-blue-400">
+                    #{activePaneIndex + 1}
+                  </span>
+                  <span dir="ltr" className="font-mono-num font-semibold text-slate-900 dark:text-white truncate">
+                    {activePair.displayPair} · {timeframe}
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    نمای تمام‌صفحه موقت (با ابزار رسم و امکانات کامل)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setZoomedPaneIndex(null)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>بازگشت به {multiChartLayout} چارت</span>
+                </button>
+              </div>
+            )}
+            <EthChart
+              pairId={activePair.id}
+              storageScopeKey={scopeKey}
+              pairLabel={activePair.displayPair}
+              candles={displayedCandles}
+              latestTick={replayActive ? null : latestTick}
+              plots={liveStrategyPreviewPlots ?? chartBacktestResult?.plots ?? []}
+              markers={numberedChartMarkers}
+              liveRiskLevels={settings.showRiskLevelsOnChart === true ? (chartBacktestResult?.liveRiskLevels ?? null) : null}
+              replayControl={replayControl}
+              showVolume={showVolume}
+              showIndicators={showIndicators}
+              showMarkers={showMarkers}
+              isDark={isDark}
+              isLoading={isLoading}
+              syncProgress={syncProgress}
+              error={error}
+              fitSignal={fitSignal}
+              focusTime={focusTime}
+              focusNonce={focusNonce}
+              onRetry={() => fetchHistory(activePair, timeframe, historyLimit)}
+              serverDrawings={activeServerDrawings}
+              onPersistDrawings={authMode === 'server' ? handlePersistServerDrawings : undefined}
+              isGuestLocked={isGuest}
+              remoteWindow={
+                deepHistoryMeta
+                  ? {
+                      ...deepHistoryMeta,
+                      onShiftOffset: handleShiftDeepWindow,
+                    }
+                  : null
+              }
+              activeIndicators={activeIndicators}
+              onToggleIndicatorVisible={handleToggleIndicatorVisible}
+              onEditIndicator={(id) => {
+                setIsIndicatorsModalOpen(false);
+                setFloatingSettingsId(id);
+              }}
+              onEditIndicatorPine={handleOpenIndicatorInPine}
+              onRemoveIndicator={handleRemoveIndicator}
+              onToggleStrategyOverlays={() => setShowIndicators((v) => !v)}
+              priceAlerts={activePairAlerts}
+              onQuickCreateAlert={handleOpenQuickAlert}
+              selectedTimezone={selectedTimezone}
+              showForexSessions={showForexSessions}
+              timeframe={timeframe}
+              chartStyle={chartStyle}
+              trailingStopExits={trailingStopExits}
+              livePositions={activeSymbolPositions}
+              liveOpenOrders={activeSymbolOpenOrders}
+              showTradeLines={chartStyle.showTradeLinesOnChart}
+              tradeOverlay={quickTradeOverlayElement}
+            />
+          </div>
+        ) : (
+          <div
+            className={`grid gap-1.5 p-1.5 bg-slate-100 dark:bg-[#080B12] border-b border-slate-200 dark:border-[#1E2636] ${
+              multiChartLayout === 2
+                ? 'grid-cols-1 xl:grid-cols-2'
+                : multiChartLayout === 4
+                ? 'grid-cols-1 md:grid-cols-2'
+                : multiChartLayout === 8
+                ? 'grid-cols-2 lg:grid-cols-4'
+                : 'grid-cols-2 md:grid-cols-4'
+            }`}
+          >
+            {multiPanes.slice(0, multiChartLayout).map((pane) => {
+              const isPaneActive = pane.index === activePaneIndex;
+              const useFullEthChartInGrid = isPaneActive && (multiChartLayout === 2 || multiChartLayout === 4);
+              const tileHeightClass =
+                multiChartLayout === 2
+                  ? 'h-[450px] lg:h-[500px]'
+                  : multiChartLayout === 4
+                  ? 'h-[330px] lg:h-[360px]'
+                  : multiChartLayout === 8
+                  ? 'h-[245px]'
+                  : 'h-[205px]';
+
+              if (useFullEthChartInGrid) {
+                return (
+                  <div
+                    key={`pane-active-${pane.index}`}
+                    className="flex flex-col overflow-hidden bg-white dark:bg-[#0D121D] border border-blue-500 ring-2 ring-blue-500/35 z-[2]"
+                  >
+                    <div className="flex items-center justify-between gap-2 px-2 py-1 border-b border-blue-500/30 bg-blue-500/12 dark:bg-blue-500/15 shrink-0 select-none">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          dir="ltr"
+                          className="font-mono-num tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-600 text-white shrink-0"
+                        >
+                          #{pane.index + 1}
+                        </span>
+                        <span dir="ltr" className="text-[11px] font-bold text-slate-900 dark:text-white truncate">
+                          {activePair.displayPair}
+                        </span>
+                        <span dir="ltr" className="font-mono-num text-[10px] font-semibold text-blue-600 dark:text-blue-400 shrink-0">
+                          {timeframe}
+                        </span>
+                        <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                          چارت فعال · متصل به پاین و گزارش معاملات
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {!isGuest && (
+                          <button
+                            type="button"
+                            onClick={() => setIsSearchOpen(true)}
+                            title="تغییر نماد این چارت"
+                            className="p-1 rounded text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-500/15 transition-colors cursor-pointer"
+                          >
+                            <Search className="w-3 h-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setZoomedPaneIndex(pane.index)}
+                          title="بزرگ‌نمایی این چارت"
+                          className="p-1 rounded text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-500/15 transition-colors cursor-pointer"
+                        >
+                          <Maximize2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                    <EthChart
+                      pairId={activePair.id}
+                      storageScopeKey={`${scopeKey}_pane_${pane.index}`}
+                      pairLabel={activePair.displayPair}
+                      candles={displayedCandles}
+                      latestTick={replayActive ? null : latestTick}
+                      plots={liveStrategyPreviewPlots ?? chartBacktestResult?.plots ?? []}
+                      markers={numberedChartMarkers}
+                      liveRiskLevels={settings.showRiskLevelsOnChart === true ? (chartBacktestResult?.liveRiskLevels ?? null) : null}
+                      replayControl={replayControl}
+                      showVolume={showVolume}
+                      showIndicators={showIndicators}
+                      showMarkers={showMarkers}
+                      isDark={isDark}
+                      isLoading={isLoading}
+                      syncProgress={syncProgress}
+                      error={error}
+                      fitSignal={fitSignal}
+                      focusTime={focusTime}
+                      focusNonce={focusNonce}
+                      onRetry={() => fetchHistory(activePair, timeframe, historyLimit)}
+                      serverDrawings={activeServerDrawings}
+                      onPersistDrawings={authMode === 'server' ? handlePersistServerDrawings : undefined}
+                      isGuestLocked={isGuest}
+                      remoteWindow={
+                        deepHistoryMeta
+                          ? {
+                              ...deepHistoryMeta,
+                              onShiftOffset: handleShiftDeepWindow,
+                            }
+                          : null
+                      }
+                      activeIndicators={activeIndicators}
+                      onToggleIndicatorVisible={handleToggleIndicatorVisible}
+                      onEditIndicator={(id) => {
+                        setIsIndicatorsModalOpen(false);
+                        setFloatingSettingsId(id);
+                      }}
+                      onEditIndicatorPine={handleOpenIndicatorInPine}
+                      onRemoveIndicator={handleRemoveIndicator}
+                      onToggleStrategyOverlays={() => setShowIndicators((v) => !v)}
+                      priceAlerts={activePairAlerts}
+                      onQuickCreateAlert={handleOpenQuickAlert}
+                      selectedTimezone={selectedTimezone}
+                      showForexSessions={showForexSessions}
+                      timeframe={timeframe}
+                      chartStyle={chartStyle}
+                      trailingStopExits={trailingStopExits}
+                      customHeightClass={tileHeightClass}
+                      livePositions={activeSymbolPositions}
+                      liveOpenOrders={activeSymbolOpenOrders}
+                      showTradeLines={chartStyle.showTradeLinesOnChart}
+                      tradeOverlay={quickTradeOverlayElement}
+                    />
+                  </div>
+                );
+              }
+
+              return (
+                <MultiChartTile
+                  key={`pane-tile-${pane.index}`}
+                  pane={
+                    isPaneActive
+                      ? {
+                          ...pane,
+                          pair: activePair,
+                          timeframe,
+                          script,
+                          appliedScript,
+                          settings,
+                          showVolume,
+                          showIndicators,
+                          showMarkers,
+                          showForexSessions,
+                          chartStyle,
+                        }
+                      : pane
+                  }
+                  isActive={isPaneActive}
+                  isDark={isDark}
+                  compactDensity={
+                    multiChartLayout === 2
+                      ? 'normal'
+                      : multiChartLayout === 16
+                      ? 'ultra'
+                      : 'compact'
+                  }
+                  heightClass={tileHeightClass}
+                  activeOverride={
+                    isPaneActive
+                      ? {
+                          candles: displayedCandles,
+                          latestTick: replayActive ? null : latestTick,
+                          backtestResult: chartBacktestResult,
+                          markers: numberedChartMarkers,
+                          plots: liveStrategyPreviewPlots ?? chartBacktestResult?.plots ?? [],
+                          trailingStopExits,
+                          isLoading,
+                          error,
+                          fitSignal,
+                        }
+                      : null
+                  }
+                  onSelect={handleSelectMultiPane}
+                  onChangePair={(idx) => {
+                    if (idx !== activePaneIndex) {
+                      handleSelectMultiPane(idx);
+                    }
+                    if (!isGuest) {
+                      setIsSearchOpen(true);
+                    }
+                  }}
+                  onMaximize={(idx) => {
+                    if (idx !== activePaneIndex) {
+                      handleSelectMultiPane(idx);
+                    }
+                    setZoomedPaneIndex(idx);
+                  }}
+                />
+              );
+            })}
+          </div>
+        )}
+
+        {(chartStyle.showTradePositionsDock ||
+          tradingBook.positions.length > 0 ||
+          tradingBook.openOrders.length > 0) && (
+          <LivePositionsDock
+            isDark={isDark}
+            positions={tradingBook.positions}
+            openOrders={tradingBook.openOrders}
+            history={tradingBook.history}
+            quotes={realtimeQuotes}
+            activeSymbol={activeTradeSymbol}
+            activeFallbackPrice={livePrice}
+            closingPositionId={closingPositionId}
+            cancelingOrderId={cancelingOrderId}
+            mexcLiveSynced={mexcLiveConnected && mexcLiveSyncedAt !== null}
+            onClosePosition={handleClosePosition}
+            onReversePosition={handleReversePosition}
+            onCloseAllPositions={handleCloseAllPositions}
+            onRemovePosition={handleRemovePosition}
+            onCancelOrder={handleCancelOrder}
+            onClearHistory={handleClearTradeHistory}
+          />
+        )}
+
+        <ChartAppearanceModal
+          open={isChartStyleModalOpen}
+          onClose={() => {
+            setIsChartStyleModalOpen(false);
+            setChartStyleInitialTab(undefined);
           }}
-          onEditIndicatorPine={handleOpenIndicatorInPine}
-          onRemoveIndicator={handleRemoveIndicator}
-          onToggleStrategyOverlays={() => setShowIndicators((v) => !v)}
-          priceAlerts={activePairAlerts}
-          onQuickCreateAlert={handleOpenQuickAlert}
-          selectedTimezone={selectedTimezone}
-          showForexSessions={showForexSessions}
+          isDark={isDark}
+          config={chartStyle}
+          onChange={setChartStyle}
+          onReset={() => setChartStyle({ ...DEFAULT_CHART_STYLE })}
+          lbankConnected={lbankLiveConnected}
+          mexcConnected={mexcLiveConnected}
+          initialTab={chartStyleInitialTab}
         />
 
         {/* Dockable Strategy Editor, Custom Date Range Backtester, Statistics & Trade Log */}
         <div ref={panelSectionRef}>
+          {multiChartLayout > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-slate-50 dark:bg-[#0B101B] border-b border-slate-200 dark:border-[#1E2636] text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <LayoutGrid className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                <span className="text-slate-600 dark:text-slate-300">
+                  ادیتور پاین‌اسکریپت، تنظیمات و نمودار روند معاملات برای چارت فعال:
+                </span>
+                <span dir="ltr" className="font-mono-num font-bold text-blue-600 dark:text-blue-400 whitespace-nowrap">
+                  #{activePaneIndex + 1} · {activePair.displayPair} · {timeframe}
+                </span>
+              </div>
+              <div dir="ltr" className="flex flex-wrap items-center gap-1">
+                {multiPanes.slice(0, multiChartLayout).map((p) => {
+                  const sel = p.index === activePaneIndex;
+                  return (
+                    <button
+                      key={`jump-pane-${p.index}`}
+                      type="button"
+                      onClick={() => handleSelectMultiPane(p.index)}
+                      title={`انتخاب چارت #${p.index + 1} (${p.pair.displayPair})`}
+                      className={`px-2 py-0.5 rounded font-mono-num tabular-nums text-[11px] font-semibold border transition-colors cursor-pointer ${
+                        sel
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-white dark:bg-[#111726] border-slate-200 dark:border-[#1E2636] text-slate-600 dark:text-slate-300 hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400'
+                      }`}
+                    >
+                      #{p.index + 1} {p.pair.baseSymbol}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           <StrategyPanel
             activePair={activePair}
             activeTab={activeTab}
@@ -4459,8 +6226,25 @@ export default function App() {
         onOpenSearch={() => setIsSearchOpen(true)}
       />
 
+      {/* Dedicated Full-Screen DEX Plus Workspace (On-Chain Liquidity Mountain + LP Fee Range Simulator) */}
+      <DexPlusWorkspace
+        isOpen={isDexPlusOpen}
+        isDark={isDark}
+        isAdmin={isOwnerAdmin}
+        connectedWallet={connectedWallet}
+        onOpenWalletModal={() => setIsWalletModalOpen(true)}
+        activePair={activePair}
+        onClose={() => setIsDexPlusOpen(false)}
+        onOpenOnMainChart={handleSelectPair}
+      />
+
       {/* Built-In Gmail Login / Sign-Up & Google Account Modal */}
-      <AuthModal />
+      <AuthModal
+        onOpenGuestSupport={() => {
+          setChatGuestSupportMode(true);
+          setIsChatModalOpen(true);
+        }}
+      />
 
       {/* Read-Only DEX Wallet (Rabby / MetaMask) NFT Viewer Modal */}
       <WalletNftModal
@@ -4636,10 +6420,15 @@ export default function App() {
         isRangeRunning={isRangeRunning}
         liveStrategyError={liveStrategyError}
         onRunBacktest={handleRunBacktestFromFloat}
+        alerts={priceAlerts}
         channels={alertChannels}
+        alertOwnerKey={alertOwnerKey}
         serverTelegramConfigured={serverTelegramConfigured}
         onUpdateChannels={setAlertChannels}
         onAddAlert={handleAddPriceAlert}
+        onToggleAlert={handleTogglePriceAlert}
+        onToggleAlertExchange={handleToggleAlertExchange}
+        onDeleteAlert={handleDeletePriceAlert}
         onTestBrowserAlert={handleTestBrowserAlert}
         onOpenFullAlertChannels={() => {
           if (!requireFeatureAccess('price_alerts', 'هشدار قیمت و تلگرام')) return;
@@ -4705,6 +6494,7 @@ export default function App() {
         initialKind={alertModalKind}
         alerts={priceAlerts}
         channels={alertChannels}
+        alertOwnerKey={alertOwnerKey}
         serverTelegramConfigured={serverTelegramConfigured}
         serverWorkerActive={serverWorkerActive}
         activeIndicators={activeIndicators}
@@ -4719,6 +6509,7 @@ export default function App() {
         savedScripts={savedScripts}
         onAddAlert={handleAddPriceAlert}
         onToggleAlert={handleTogglePriceAlert}
+        onToggleAlertExchange={handleToggleAlertExchange}
         onRearmAlert={handleRearmPriceAlert}
         onDeleteAlert={handleDeletePriceAlert}
         onUpdateChannels={setAlertChannels}
@@ -4774,7 +6565,17 @@ export default function App() {
                     )}
                   </div>
                   {toast.deliverySummary && (
-                    <p className={`text-[10px] ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
+                    <p
+                      className={`text-[10px] break-words ${
+                        toast.deliverySummary.includes('✕') || toast.deliverySummary.includes('خطا')
+                          ? isDark
+                            ? 'text-rose-400 font-semibold'
+                            : 'text-rose-600 font-semibold'
+                          : isDark
+                            ? 'text-emerald-400'
+                            : 'text-emerald-700'
+                      }`}
+                    >
                       {toast.deliverySummary}
                     </p>
                   )}
@@ -4809,11 +6610,16 @@ export default function App() {
 
       <ChatRoomModal
         isOpen={isChatModalOpen}
-        onClose={() => setIsChatModalOpen(false)}
+        onClose={() => {
+          setIsChatModalOpen(false);
+          setChatGuestSupportMode(false);
+        }}
         walletAddress={connectedWallet?.address ?? null}
+        guestSupportMode={chatGuestSupportMode}
         onAccessUpdated={() => void refreshAccessStatus()}
         onRequestSignIn={() => {
           setIsChatModalOpen(false);
+          setChatGuestSupportMode(false);
           openAuthModal('login');
         }}
       />

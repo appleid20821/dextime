@@ -39,6 +39,7 @@ interface AuthContextValue {
   closeAuthModal: () => void;
   registerWithEmail: (email: string, password: string, displayName?: string) => Promise<boolean>;
   loginWithEmail: (email: string, password: string) => Promise<boolean>;
+  completeServerAuthUser: (account: ServerAccountUser) => Promise<void>;
   signInWithGoogle: () => Promise<boolean>;
   signOutUser: () => Promise<void>;
   clearAuthError: () => void;
@@ -199,6 +200,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const completeServerAuthUser = useCallback(async (account: ServerAccountUser) => {
+    if (auth.currentUser) {
+      await signOut(auth).catch(() => undefined);
+    }
+    setServerUser(account);
+    setAuthError(null);
+    setAuthModalOpen(false);
+  }, []);
+
   const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     setAuthLoading(true);
     setAuthError(null);
@@ -285,6 +295,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         closeAuthModal,
         registerWithEmail,
         loginWithEmail,
+        completeServerAuthUser,
         signInWithGoogle,
         signOutUser,
         clearAuthError,

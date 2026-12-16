@@ -6,12 +6,16 @@ import {
   clampLimitOffsetPct,
   getExchangeWebhookPreset,
   inferTradeActionFromSignal,
+  isDeprecatedExchangeDefaultUrl,
   isValidExchangePresetId,
   normalizeExchangeOrderType,
   renderExchangeWebhookPayload,
   type ExchangeOrderType,
   type ExchangeWebhookPresetId,
 } from '../lib/exchangeWebhooks.ts';
+import { getApiBaseUrl, getApiSecret } from './apiRegistry.ts';
+import { executeLBankOrder, readAlertOwnerHash } from './lbankApi.ts';
+import { executeMexcOrder } from './mexcApi.ts';
 
 export const TELEGRAM_TOKEN_REGEX = /^\d{6,15}:[A-Za-z0-9_-]{20,80}$/;
 export const TELEGRAM_CHAT_ID_REGEX = /^-?\d{4,20}$|^@[a-zA-Z0-9_]{4,40}$/;
@@ -158,12 +162,13 @@ export function formatNumberClean(val: number): string {
 }
 
 export interface AlertDeliveryInput {
+  ownerHash?: string;
   isTest?: boolean;
   fromServerWorker?: boolean;
   kind?: 'price' | 'oscillator' | 'pine' | 'volume';
   pairLabel: string;
   pairId: string;
-  marketType: 'cex' | 'dex' | 'forex';
+  marketType: 'cex' | 'mexc_futures' | 'dex' | 'forex';
   symbol?: string;
   chainId?: string;
   pairAddress?: string;
@@ -207,7 +212,7 @@ export interface AlertDeliveryInput {
 export interface AlertDeliveryResult {
   telegram?: { ok: boolean; error?: string };
   webhook?: { ok: boolean; status?: number; error?: string };
-  exchange?: { ok: boolean; status?: number; error?: string; preset?: string };
+  exchange?: { ok: boolean; status?: number; error?: string; preset?: string; summaryFa?: string };
 }
 
 /**
@@ -219,7 +224,14 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
   const kind = input.kind === 'oscillator' || input.kind === 'pine' ? input.kind : 'price';
   const pairLabel = String(input.pairLabel || 'ETH/USDT').trim().slice(0, 64);
   const pairId = String(input.pairId || pairLabel).trim().slice(0, 140);
-  const marketType = input.marketType === 'dex' ? 'dex' : input.marketType === 'forex' ? 'forex' : 'cex';
+  const marketType =
+    input.marketType === 'dex'
+      ? 'dex'
+      : input.marketType === 'forex'
+        ? 'forex'
+        : input.marketType === 'mexc_futures'
+          ? 'mexc_futures'
+          : 'cex';
   const chainId = typeof input.chainId === 'string' ? input.chainId.trim().slice(0, 32) : undefined;
   const pairAddress = typeof input.pairAddress === 'string' ? input.pairAddress.trim().slice(0, 128) : undefined;
   const timeframe = typeof input.timeframe === 'string' ? input.timeframe.trim().slice(0, 12) : undefined;
@@ -240,7 +252,7 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
     tasks.push(
       (async () => {
         const userToken = typeof input.telegram?.botToken === 'string' ? input.telegram.botToken.trim() : '';
-        const envToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+        const envToken = getApiSecret('telegram');
         const token = userToken || envToken;
         const chatId = typeof input.telegram?.chatId === 'string' ? input.telegram.chatId.trim() : '';
 
@@ -287,7 +299,8 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 8000);
         try {
-          const tgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+          const tgBase = getApiBaseUrl('telegram');
+          const tgRes = await fetch(`${tgBase}/bot${encodeURIComponent(token)}/sendMessage`, {
             method: 'POST',
             signal: controller.signal,
             redirect: 'manual',
@@ -416,22 +429,6 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
         const presetId: ExchangeWebhookPresetId =
           typeof ex.presetId === 'string' && isValidExchangePresetId(ex.presetId) ? ex.presetId : 'okx';
         const preset = getExchangeWebhookPreset(presetId);
-        const rawUrl = typeof ex.url === 'string' ? ex.url.trim() : '';
-
-        if (!rawUrl) {
-          results.exchange = {
-            ok: false,
-            preset: preset.shortName,
-            error: `آدرس Webhook API صرافی ${preset.shortName} وارد نشده است.`,
-          };
-          return;
-        }
-
-        const validation = await validatePublicWebhookUrl(rawUrl);
-        if (!validation.ok) {
-          results.exchange = { ok: false, preset: preset.shortName, error: validation.error };
-          return;
-        }
 
         const resolvedAction =
           input.signalAction === 'buy' || input.signalAction === 'sell'
@@ -441,6 +438,58 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
                 condition,
                 signalSummary,
               });
+
+        // Direct Exchange API execution (LBank / MEXC HmacSHA256) — no Webhook URL or 3Commas needed
+        if (presetId === 'lbank' || presetId === 'mexc') {
+          const buyOrderType = normalizeExchangeOrderType(ex.buyOrderType);
+          const sellOrderType = normalizeExchangeOrderType(ex.sellOrderType);
+          const activeOrderType = resolvedAction === 'sell' ? sellOrderType : buyOrderType;
+          const execFn = presetId === 'mexc' ? executeMexcOrder : executeLBankOrder;
+          const execRes = await execFn({
+            ownerHash: input.ownerHash,
+            isTest,
+            pairLabel,
+            symbol: input.symbol,
+            symbolOverride: ex.symbolOverride,
+            action: resolvedAction,
+            orderType: activeOrderType,
+            price: safeTriggeredPrice,
+            limitOffsetPct: clampLimitOffsetPct(ex.limitOffsetPct ?? 0),
+            orderSize: ex.orderSize,
+            isExit: Boolean(input.isExit),
+            closedDirection: input.closedDirection,
+          });
+          results.exchange = {
+            ok: execRes.ok,
+            status: execRes.status,
+            preset: preset.shortName,
+            summaryFa: execRes.summaryFa,
+            error: execRes.error,
+          };
+          return;
+        }
+
+        const rawUrl = typeof ex.url === 'string' ? ex.url.trim() : '';
+
+        if (!rawUrl || isDeprecatedExchangeDefaultUrl(rawUrl)) {
+          results.exchange = {
+            ok: false,
+            preset: preset.shortName,
+            error:
+              presetId === 'bybit'
+                ? 'آدرس عمومی بای‌بیت معتبر نیست؛ لطفاً در Bybit از مسیر Derivatives > Tools > Webhook Signal Trading > Create Now لینک Webhook اختصاصی اکانت خودتان را کپی و اینجا وارد کنید.'
+                : presetId === 'bitget'
+                  ? 'آدرس عمومی بیت‌گت معتبر نیست؛ لطفاً لینک Webhook اختصاصی ساخته‌شده در بخش Signal Bot اکانت Bitget خود را وارد کنید.'
+                  : `آدرس Webhook API صرافی ${preset.shortName} وارد نشده است.`,
+          };
+          return;
+        }
+
+        const validation = await validatePublicWebhookUrl(rawUrl);
+        if (!validation.ok) {
+          results.exchange = { ok: false, preset: preset.shortName, error: validation.error };
+          return;
+        }
 
         const rendered = renderExchangeWebhookPayload(presetId, ex.customTemplate, {
           action: resolvedAction,
@@ -480,17 +529,94 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
             },
             body: rendered.payloadStr,
           });
+          const rawBody = (await exRes.text().catch(() => '')).trim();
+          const contentType = (exRes.headers.get('content-type') || '').toLowerCase();
+
           if (exRes.status >= 200 && exRes.status < 300) {
-            results.exchange = { ok: true, status: exRes.status, preset: preset.shortName };
+            // Inspect HTTP 200 response body — many exchanges & signal bots return HTTP 200 with JSON error payloads or HTML pages
+            const bodyLower = rawBody.toLowerCase();
+            if (
+              contentType.includes('text/html') ||
+              bodyLower.startsWith('<!doctype') ||
+              bodyLower.startsWith('<html')
+            ) {
+              results.exchange = {
+                ok: false,
+                status: exRes.status,
+                preset: preset.shortName,
+                error: `آدرس Webhook کد HTTP ${exRes.status} اما صفحه HTML برگرداند (نشانی Webhook اشتباه است و سفارشی ثبت نشد).`,
+              };
+              return;
+            }
+
+            if (rawBody.startsWith('{') || rawBody.startsWith('[')) {
+              try {
+                const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                  const rawCode = parsed.code ?? parsed.retCode ?? parsed.errCode ?? parsed.errorCode;
+                  const codeStr = rawCode !== undefined && rawCode !== null ? String(rawCode).trim() : '';
+                  const isErrorCode =
+                    codeStr !== '' &&
+                    codeStr !== '0' &&
+                    codeStr !== '200' &&
+                    codeStr !== '00000' &&
+                    codeStr.toLowerCase() !== 'ok' &&
+                    codeStr.toLowerCase() !== 'success';
+                  const statusStr = typeof parsed.status === 'string' ? parsed.status.toLowerCase().trim() : '';
+                  const isExplicitFailure =
+                    parsed.success === false ||
+                    parsed.ok === false ||
+                    parsed.result === false ||
+                    statusStr === 'error' ||
+                    statusStr === 'failed' ||
+                    statusStr === 'fail' ||
+                    (typeof parsed.error === 'string' && parsed.error.trim().length > 0) ||
+                    isErrorCode;
+
+                  if (isExplicitFailure) {
+                    const detail = String(
+                      parsed.msg ||
+                        parsed.message ||
+                        parsed.retMsg ||
+                        parsed.error ||
+                        parsed.errMsg ||
+                        rawBody.slice(0, 140)
+                    ).trim();
+                    results.exchange = {
+                      ok: false,
+                      status: exRes.status,
+                      preset: preset.shortName,
+                      error: `صرافی ${preset.shortName} با وجود کد HTTP ${exRes.status} سفارش را رد کرد${codeStr ? ` (کد ${codeStr})` : ''}: ${detail}`,
+                    };
+                    return;
+                  }
+                }
+              } catch {
+                // Non-JSON text body with 2xx status — allow and report snippet
+              }
+            }
+
+            const snippet = rawBody ? ` — پاسخ: ${rawBody.slice(0, 120)}` : '';
+            results.exchange = {
+              ok: true,
+              status: exRes.status,
+              preset: preset.shortName,
+              summaryFa: `سیگنال به ${preset.shortName} ارسال و پذیرفته شد (HTTP ${exRes.status})${snippet}`,
+            };
           } else {
-            const snippet = (await exRes.text().catch(() => '')).slice(0, 140).trim();
+            const snippet = rawBody.slice(0, 140);
+            const isPersonalUrlExchange = presetId === 'bybit' || presetId === 'bitget';
+            const errorMsg =
+              exRes.status === 404 && isPersonalUrlExchange
+                ? `صرافی ${preset.shortName} کد HTTP 404 برگرداند — آدرس Webhook واردشده اشتباه، ناقص یا در پنل ${preset.shortName} حذف شده است. لینک کامل اختصاصی را دوباره از بخش Webhook Signal Trading کپی کنید.`
+                : snippet
+                  ? `صرافی ${preset.shortName} کد HTTP ${exRes.status} برگرداند: ${snippet}`
+                  : `صرافی ${preset.shortName} کد HTTP ${exRes.status} برگرداند.`;
             results.exchange = {
               ok: false,
               status: exRes.status,
               preset: preset.shortName,
-              error: snippet
-                ? `صرافی ${preset.shortName} کد HTTP ${exRes.status} برگرداند: ${snippet}`
-                : `صرافی ${preset.shortName} کد HTTP ${exRes.status} برگرداند.`,
+              error: errorMsg,
             };
           }
         } catch {
@@ -512,7 +638,7 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
 
 export function registerAlertRoutes(app: Express): void {
   app.get('/api/alerts/config', (_req, res) => {
-    const serverToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+    const serverToken = getApiSecret('telegram');
     res.json({
       serverTelegramConfigured: TELEGRAM_TOKEN_REGEX.test(serverToken),
       backgroundWorkerEnabled: true,
@@ -539,12 +665,21 @@ export function registerAlertRoutes(app: Express): void {
       return;
     }
 
+    const ownerHash = readAlertOwnerHash(req) || undefined;
     const results = await deliverAlertNotifications({
+      ownerHash,
       isTest: Boolean(body.isTest),
       kind,
       pairLabel: String(body.pairLabel || 'ETH/USDT'),
       pairId: String(body.pairId || body.pairLabel || 'cex:ETHUSDT'),
-      marketType: body.marketType === 'dex' ? 'dex' : body.marketType === 'forex' ? 'forex' : 'cex',
+      marketType:
+        body.marketType === 'dex'
+          ? 'dex'
+          : body.marketType === 'forex'
+            ? 'forex'
+            : body.marketType === 'mexc_futures'
+              ? 'mexc_futures'
+              : 'cex',
       symbol: body.symbol,
       chainId: body.chainId,
       pairAddress: body.pairAddress,

@@ -11,7 +11,10 @@ import {
   Copy,
   Crown,
   Database,
+  Eye,
+  EyeOff,
   FileCode2,
+  KeyRound,
   Loader2,
   Lock,
   Mail,
@@ -64,6 +67,10 @@ import {
   apiAdminTestTelegramBackup,
   apiAdminSendBackupToTelegram,
   apiAdminDeleteServerBackup,
+  apiAdminResetUserPassword,
+  apiAdminSendUserResetCode,
+  apiAdminGetAuthMailSettings,
+  apiAdminUpdateAuthMailSettings,
 } from '../lib/accessApi';
 import {
   listDriveBackups,
@@ -93,12 +100,14 @@ import type {
   BackupArchiveMeta,
   BackupScheduleConfig,
   SiteSeoSettings,
+  AdminPasswordResetResult,
 } from '../types/access';
 import { Archive, Bug, Download, Upload, HardDrive, Calendar, Globe, Layers, Rocket } from 'lucide-react';
 import { AdminSiteSeoTab } from './AdminSiteSeoTab';
 import { AdminSshDeployTab } from './AdminSshDeployTab';
 import { AdminDebugConsoleTab } from './AdminDebugConsoleTab';
 import { AdminPineCatalogTab } from './AdminPineCatalogTab';
+import { AdminAuthMailSupportTab } from './AdminAuthMailSupportTab';
 
 interface AdminPanelModalProps {
   isOpen: boolean;
@@ -109,7 +118,7 @@ interface AdminPanelModalProps {
   onLoadScript?: (code: string, name: string) => void;
 }
 
-type AdminTab = 'users' | 'features' | 'catalog' | 'seo' | 'ssh' | 'debug' | 'scripts' | 'apis' | 'wallets' | 'tokengate' | 'admins' | 'backup';
+type AdminTab = 'users' | 'authmail' | 'features' | 'catalog' | 'seo' | 'ssh' | 'debug' | 'scripts' | 'apis' | 'wallets' | 'tokengate' | 'admins' | 'backup';
 
 const FEATURE_TIMED_PRESETS: { id: string; label: string; minutes: number }[] = [
   { id: '60', label: '۱ ساعت', minutes: 60 },
@@ -214,6 +223,14 @@ export function AdminPanelModal({
   const [rowDurationByEmail, setRowDurationByEmail] = useState<Record<string, string>>({});
   const [rowCustomDaysByEmail, setRowCustomDaysByEmail] = useState<Record<string, string>>({});
   const [confirmDeleteEmail, setConfirmDeleteEmail] = useState<string | null>(null);
+  const [resetPasswordTarget, setResetPasswordTarget] = useState<AdminUserRecord | null>(null);
+  const [resetCustomPassword, setResetCustomPassword] = useState('');
+  const [resetSendEmail, setResetSendEmail] = useState(true);
+  const [resettingPassword, setResettingPassword] = useState(false);
+  const [resetResult, setResetResult] = useState<AdminPasswordResetResult | null>(null);
+  const [require2faSignup, setRequire2faSignup] = useState<boolean>(false);
+  const [smtpReadyFor2fa, setSmtpReadyFor2fa] = useState<boolean>(false);
+  const [toggling2faQuick, setToggling2faQuick] = useState<boolean>(false);
 
   // Saved scripts viewer state
   const [scriptsList, setScriptsList] = useState<AdminSavedScriptRecord[]>([]);
@@ -635,8 +652,21 @@ export function AdminPanelModal({
     });
   };
   const [expandedApiId, setExpandedApiId] = useState<string | null>(null);
+  const [showApiSecretById, setShowApiSecretById] = useState<Record<string, boolean>>({});
   const [apiDraftById, setApiDraftById] = useState<
-    Record<string, { timeoutMs: string; cacheTtlSec: string; note: string }>
+    Record<
+      string,
+      {
+        customBaseUrl: string;
+        apiKey: string;
+        accountId: string;
+        envMode: 'practice' | 'live';
+        authHeaderName: string;
+        timeoutMs: string;
+        cacheTtlSec: string;
+        note: string;
+      }
+    >
   >({});
 
   // Token-gate form state
@@ -669,10 +699,15 @@ export function AdminPanelModal({
 
   const syncApiDrafts = useCallback((items: AdminApiItem[]) => {
     setApiDraftById((prev) => {
-      const next: Record<string, { timeoutMs: string; cacheTtlSec: string; note: string }> = { ...prev };
+      const next = { ...prev };
       for (const item of items) {
         if (!next[item.id]) {
           next[item.id] = {
+            customBaseUrl: item.customBaseUrl || item.baseUrl || item.defaultBaseUrl || '',
+            apiKey: '',
+            accountId: item.accountId || '',
+            envMode: item.envMode === 'live' ? 'live' : 'practice',
+            authHeaderName: item.authHeaderName || '',
             timeoutMs: String(item.timeoutMs),
             cacheTtlSec: String(item.cacheTtlSec),
             note: item.note || '',
@@ -725,15 +760,47 @@ export function AdminPanelModal({
     setLoading(true);
     setError(null);
     try {
-      const payload = await apiGetAdminOverview();
+      const [payload, authMail] = await Promise.all([
+        apiGetAdminOverview(),
+        apiAdminGetAuthMailSettings().catch(() => null),
+      ]);
       setData(payload);
       hydrateTokenGateForm(payload);
+      if (authMail) {
+        setRequire2faSignup(Boolean(authMail.requireEmailVerification));
+        setSmtpReadyFor2fa(Boolean(authMail.smtpConfigured));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خطا در دریافت اطلاعات پنل مدیریت.');
     } finally {
       setLoading(false);
     }
   }, [hydrateTokenGateForm]);
+
+  const handleQuickToggleRequire2fa = async (next: boolean) => {
+    const prev = require2faSignup;
+    setRequire2faSignup(next);
+    setToggling2faQuick(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await apiAdminUpdateAuthMailSettings({
+        requireEmailVerification: next,
+      });
+      setRequire2faSignup(Boolean(updated.requireEmailVerification));
+      setSmtpReadyFor2fa(Boolean(updated.smtpConfigured));
+      setNotice(
+        updated.requireEmailVerification
+          ? 'اجبار تایید ۲ مرحله‌ای گوگل (جیمیل) برای ثبت‌نام فعال شد.'
+          : 'اجبار تایید ۲ مرحله‌ای غیرفعال شد — ثبت‌نام کاربران بدون تایید ۲ مرحله‌ای انجام می‌شود.'
+      );
+    } catch (err) {
+      setRequire2faSignup(prev);
+      setError(err instanceof Error ? err.message : 'خطا در تغییر وضعیت تایید ۲ مرحله‌ای ثبت‌نام.');
+    } finally {
+      setToggling2faQuick(false);
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -968,16 +1035,46 @@ export function AdminPanelModal({
     }
   };
 
-  const handleSaveApiSettings = async (api: AdminApiItem) => {
-    const draft = apiDraftById[api.id];
-    if (!draft) return;
+  const handleSaveApiSettings = async (
+    api: AdminApiItem,
+    extraPatch?: { resetBaseUrl?: boolean; clearApiKey?: boolean }
+  ) => {
+    const draft = apiDraftById[api.id] ?? {
+      customBaseUrl: api.customBaseUrl || api.baseUrl || api.defaultBaseUrl || '',
+      apiKey: '',
+      accountId: api.accountId || '',
+      envMode: api.envMode === 'live' ? 'live' : 'practice',
+      authHeaderName: api.authHeaderName || '',
+      timeoutMs: String(api.timeoutMs),
+      cacheTtlSec: String(api.cacheTtlSec),
+      note: api.note || '',
+    };
     setBusyKey(`api-save:${api.id}`);
     setError(null);
     try {
+      const trimmedUrl = draft.customBaseUrl.trim();
       const updated = await apiAdminUpdateApi(api.id, {
         timeoutMs: Number(draft.timeoutMs),
         cacheTtlSec: Number(draft.cacheTtlSec),
         note: draft.note,
+        ...(extraPatch?.resetBaseUrl
+          ? { resetBaseUrl: true }
+          : { customBaseUrl: trimmedUrl }),
+        ...(extraPatch?.clearApiKey
+          ? { clearApiKey: true }
+          : draft.apiKey.trim()
+            ? { apiKey: draft.apiKey.trim() }
+            : {}),
+        ...(api.id === 'oanda'
+          ? { accountId: draft.accountId.trim(), envMode: draft.envMode }
+          : {}),
+        ...(api.id !== 'oanda' &&
+        api.id !== 'twelvedata' &&
+        api.id !== 'telegram' &&
+        api.id !== 'thegraph' &&
+        api.id !== 'firebase'
+          ? { authHeaderName: draft.authHeaderName.trim() }
+          : {}),
       });
       setApisList(updated);
       const refreshed = updated.find((a) => a.id === api.id);
@@ -985,13 +1082,24 @@ export function AdminPanelModal({
         setApiDraftById((prev) => ({
           ...prev,
           [api.id]: {
+            customBaseUrl: refreshed.customBaseUrl || refreshed.baseUrl || refreshed.defaultBaseUrl || '',
+            apiKey: '',
+            accountId: refreshed.accountId || '',
+            envMode: refreshed.envMode === 'live' ? 'live' : 'practice',
+            authHeaderName: refreshed.authHeaderName || '',
             timeoutMs: String(refreshed.timeoutMs),
             cacheTtlSec: String(refreshed.cacheTtlSec),
             note: refreshed.note || '',
           },
         }));
       }
-      showTempNotice(`تنظیمات عملیاتی API «${api.name}» ذخیره شد.`);
+      showTempNotice(
+        extraPatch?.clearApiKey
+          ? `کلید ذخیره‌شده API «${api.name}» حذف شد.`
+          : extraPatch?.resetBaseUrl
+            ? `آدرس API «${api.name}» به مقدار پیش‌فرض بازگردانی شد.`
+            : `تنظیمات و آدرس/کلید API «${api.name}» ذخیره شد.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خطا در ذخیره تنظیمات API.');
     } finally {
@@ -1331,6 +1439,18 @@ export function AdminPanelModal({
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('authmail')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'authmail'
+                ? 'bg-emerald-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#172033]'
+            }`}
+          >
+            <Mail className="w-3.5 h-3.5" />
+            ایمیل، ۲ مرحله‌ای و ربات پشتیبانی
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('features')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
               activeTab === 'features'
@@ -1435,7 +1555,7 @@ export function AdminPanelModal({
             }`}
           >
             <Rocket className="w-3.5 h-3.5" />
-            نصب روی سرور (SSH)
+            نصب و آپدیت سرور (SSH)
           </button>
           <button
             type="button"
@@ -1488,6 +1608,71 @@ export function AdminPanelModal({
             </div>
           ) : !data ? null : activeTab === 'users' ? (
             <div className="space-y-4">
+              {/* Quick Mandatory 2FA Toggle for Registration */}
+              <div
+                className={`p-3.5 rounded-xl border transition-colors ${
+                  require2faSignup
+                    ? 'border-blue-500/40 bg-blue-500/8 dark:bg-blue-950/20'
+                    : 'border-slate-200 dark:border-[#1E2636] bg-slate-50/80 dark:bg-[#101624]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <ShieldCheck
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        require2faSignup ? 'text-blue-500' : 'text-slate-400'
+                      }`}
+                    />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white">
+                          اجبار تایید ۲ مرحله‌ای گوگل (جیمیل) هنگام ثبت‌نام
+                        </span>
+                        <span
+                          className={`text-[10.5px] font-semibold ${
+                            require2faSignup
+                              ? 'text-blue-600 dark:text-blue-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {require2faSignup ? 'فعال (اجباری)' : 'غیرفعال (پیش‌فرض بدون تایید ۲ مرحله‌ای)'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {require2faSignup
+                          ? 'کاربران جدید برای تکمیل ثبت‌نام باید کد تایید ۶ رقمی ارسال‌شده به جیمیل را وارد کنند.'
+                          : 'کاربران جدید بدون نیاز به تایید ۲ مرحله‌ای گوگل به‌صورت مستقیم ثبت‌نام می‌کنند.'}
+                      </p>
+                      {require2faSignup && !smtpReadyFor2fa && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('authmail')}
+                          className="text-[10.5px] font-semibold text-amber-600 dark:text-amber-400 hover:underline"
+                        >
+                          تنظیمات ایمیل (SMTP) هنوز تکمیل نشده — کلیک برای تنظیم در تب «ایمیل و ۲ مرحله‌ای»
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={require2faSignup}
+                      disabled={toggling2faQuick}
+                      onChange={(e) => void handleQuickToggleRequire2fa(e.target.checked)}
+                      className="w-4 h-4 accent-blue-600 cursor-pointer"
+                    />
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 whitespace-nowrap">
+                      {toggling2faQuick
+                        ? 'در حال ذخیره...'
+                        : require2faSignup
+                          ? 'اجبار فعال است'
+                          : 'اجبار تایید ۲ مرحله‌ای'}
+                    </span>
+                  </label>
+                </div>
+              </div>
+
               {/* Quick Add / Grant Premium to any Gmail */}
               <div className="p-4 rounded-xl border border-amber-500/25 bg-amber-500/5 space-y-2.5">
                 <p className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
@@ -1574,12 +1759,28 @@ export function AdminPanelModal({
                               {u.email}
                             </span>
                             {renderTierBadge(u)}
+                            {u.emailVerified && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-500/30 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                <Check className="w-2.5 h-2.5" />
+                                ایمیل تاییدشده
+                              </span>
+                            )}
+                            <span
+                              title="رمزهای کاربران به صورت یک‌طرفه (scrypt) رمزنگاری می‌شوند و جهت امنیت قابل مشاهده نیستند. از دکمه ریست رمز استفاده کنید."
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[10px] font-medium text-slate-600 dark:text-slate-300"
+                            >
+                              <Lock className="w-2.5 h-2.5" />
+                              {u.hasServerPassword ? 'رمز رمزنگاری‌شده (scrypt)' : 'بدون رمز سرور'}
+                            </span>
                           </div>
                           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
                             <span>نام: {u.displayName}</span>
                             <span>
                               پایان ترایال ۷ روزه: {formatDateTime(u.trialEndsAtMs)}
                             </span>
+                            {u.passwordUpdatedAtMs && (
+                              <span>آخرین تغییر رمز: {formatDateTime(u.passwordUpdatedAtMs)}</span>
+                            )}
                             {u.manualTier === 'premium' && (
                               <span className="text-amber-600 dark:text-amber-400 font-medium">
                                 انقضای پرمیوم دستی:{' '}
@@ -1612,113 +1813,161 @@ export function AdminPanelModal({
                           )}
                         </div>
 
-                        {!isSelfAdmin && (
-                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                            <select
-                              value={presetVal}
-                              onChange={(e) =>
-                                setRowDurationByEmail((prev) => ({
-                                  ...prev,
-                                  [u.email]: e.target.value,
-                                }))
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={rowBusy || busyKey !== null}
+                            onClick={() => {
+                              setResetPasswordTarget(u);
+                              setResetCustomPassword('');
+                              setResetSendEmail(true);
+                              setResetResult(null);
+                              setError(null);
+                              setNotice(null);
+                            }}
+                            title="ساخت رمز جدید و ارسال به ایمیل کاربر"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium transition-colors disabled:opacity-60"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            ریست رمز + ایمیل
+                          </button>
+                          <button
+                            type="button"
+                            disabled={rowBusy || busyKey !== null}
+                            onClick={async () => {
+                              setBusyKey(`reset-code:${u.email}`);
+                              setError(null);
+                              setNotice(null);
+                              try {
+                                const msg = await apiAdminSendUserResetCode(u.email);
+                                setNotice(msg);
+                              } catch (err) {
+                                setError(
+                                  err instanceof Error ? err.message : 'ارسال کد بازیابی ناموفق بود.'
+                                );
+                              } finally {
+                                setBusyKey(null);
                               }
-                              className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-[11px] text-slate-900 dark:text-slate-100"
-                            >
-                              {DURATION_PRESETS.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.label}
-                                </option>
-                              ))}
-                            </select>
-                            {presetVal === 'custom' && (
-                              <input
-                                type="number"
-                                min={1}
-                                max={3650}
-                                value={customDaysVal}
+                            }}
+                            title="ارسال کد ۶ رقمی بازیابی رمز به ایمیل کاربر"
+                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-[11px] font-medium transition-colors disabled:opacity-60"
+                          >
+                            {busyKey === `reset-code:${u.email}` ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Mail className="w-3 h-3" />
+                            )}
+                            کد بازیابی
+                          </button>
+
+                          {!isSelfAdmin && (
+                            <>
+                              <select
+                                value={presetVal}
                                 onChange={(e) =>
-                                  setRowCustomDaysByEmail((prev) => ({
+                                  setRowDurationByEmail((prev) => ({
                                     ...prev,
                                     [u.email]: e.target.value,
                                   }))
                                 }
-                                className="w-16 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-[11px] font-mono-num"
-                                placeholder="روز"
-                              />
-                            )}
-                            <button
-                              type="button"
-                              disabled={rowBusy || busyKey === `del-user:${u.email}`}
-                              onClick={() =>
-                                void applyTierUpdate(u.email, 'premium', presetVal, customDaysVal)
-                              }
-                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium transition-colors disabled:opacity-60"
-                            >
-                              پرمیوم
-                            </button>
-                            <button
-                              type="button"
-                              disabled={rowBusy || busyKey === `del-user:${u.email}`}
-                              onClick={() =>
-                                void applyTierUpdate(u.email, 'free', presetVal, customDaysVal)
-                              }
-                              className="px-2.5 py-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 text-[11px] font-medium transition-colors disabled:opacity-60"
-                            >
-                              رایگان
-                            </button>
-                            {u.manualTier !== 'auto' && (
+                                className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-[11px] text-slate-900 dark:text-slate-100"
+                              >
+                                {DURATION_PRESETS.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.label}
+                                  </option>
+                                ))}
+                              </select>
+                              {presetVal === 'custom' && (
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={3650}
+                                  value={customDaysVal}
+                                  onChange={(e) =>
+                                    setRowCustomDaysByEmail((prev) => ({
+                                      ...prev,
+                                      [u.email]: e.target.value,
+                                    }))
+                                  }
+                                  className="w-16 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-[11px] font-mono-num"
+                                  placeholder="روز"
+                                />
+                              )}
                               <button
                                 type="button"
                                 disabled={rowBusy || busyKey === `del-user:${u.email}`}
                                 onClick={() =>
-                                  void applyTierUpdate(u.email, 'auto', presetVal, customDaysVal)
+                                  void applyTierUpdate(u.email, 'premium', presetVal, customDaysVal)
                                 }
-                                className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1A2438]"
-                                title="بازگشت به محاسبه خودکار ترایال و ولت"
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium transition-colors disabled:opacity-60"
                               >
-                                خودکار
+                                پرمیوم
                               </button>
-                            )}
-                            {u.email.toLowerCase() !== data.currentAdminActor.toLowerCase() && (
-                              confirmDeleteEmail === u.email ? (
-                                <div className="inline-flex items-center gap-1 mr-1">
-                                  <button
-                                    type="button"
-                                    disabled={busyKey === `del-user:${u.email}`}
-                                    onClick={() => void handleDeleteUser(u.email)}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold transition-colors disabled:opacity-60"
-                                  >
-                                    {busyKey === `del-user:${u.email}` ? (
-                                      <Loader2 className="w-3 h-3 animate-spin" />
-                                    ) : (
-                                      <Trash2 className="w-3 h-3" />
-                                    )}
-                                    تایید حذف
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busyKey === `del-user:${u.email}`}
-                                    onClick={() => setConfirmDeleteEmail(null)}
-                                    className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1A2438]"
-                                  >
-                                    لغو
-                                  </button>
-                                </div>
-                              ) : (
+                              <button
+                                type="button"
+                                disabled={rowBusy || busyKey === `del-user:${u.email}`}
+                                onClick={() =>
+                                  void applyTierUpdate(u.email, 'free', presetVal, customDaysVal)
+                                }
+                                className="px-2.5 py-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 text-[11px] font-medium transition-colors disabled:opacity-60"
+                              >
+                                رایگان
+                              </button>
+                              {u.manualTier !== 'auto' && (
                                 <button
                                   type="button"
-                                  disabled={rowBusy}
-                                  onClick={() => setConfirmDeleteEmail(u.email)}
-                                  title="حذف کامل کاربر"
-                                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-rose-500/35 text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 text-[11px] font-medium transition-colors"
+                                  disabled={rowBusy || busyKey === `del-user:${u.email}`}
+                                  onClick={() =>
+                                    void applyTierUpdate(u.email, 'auto', presetVal, customDaysVal)
+                                  }
+                                  className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1A2438]"
+                                  title="بازگشت به محاسبه خودکار ترایال و ولت"
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  حذف
+                                  خودکار
                                 </button>
-                              )
-                            )}
-                          </div>
-                        )}
+                              )}
+                              {u.email.toLowerCase() !== data.currentAdminActor.toLowerCase() && (
+                                confirmDeleteEmail === u.email ? (
+                                  <div className="inline-flex items-center gap-1 mr-1">
+                                    <button
+                                      type="button"
+                                      disabled={busyKey === `del-user:${u.email}`}
+                                      onClick={() => void handleDeleteUser(u.email)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold transition-colors disabled:opacity-60"
+                                    >
+                                      {busyKey === `del-user:${u.email}` ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="w-3 h-3" />
+                                      )}
+                                      تایید حذف
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busyKey === `del-user:${u.email}`}
+                                      onClick={() => setConfirmDeleteEmail(null)}
+                                      className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1A2438]"
+                                    >
+                                      لغو
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={rowBusy}
+                                    onClick={() => setConfirmDeleteEmail(u.email)}
+                                    title="حذف کامل کاربر"
+                                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-rose-500/35 text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 text-[11px] font-medium transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    حذف
+                                  </button>
+                                )
+                              )}
+                            </>
+                          )}
+                        </div>
                       </div>
                     );
                   })
@@ -1956,7 +2205,7 @@ export function AdminPanelModal({
                     <strong className="font-mono-num text-emerald-600 dark:text-emerald-400">
                       {apisList.filter((a) => a.enabled).length}
                     </strong>{' '}
-                    از <strong className="font-mono-num">{apisList.length}</strong> سرویس · کلیدهای محرمانه صرفاً در متغیرهای محیطی سرور (ENV) نگهداری می‌شوند.
+                    از <strong className="font-mono-num">{apisList.length}</strong> سرویس · می‌توانید آدرس (Base URL) و کلید API هر سایت را مستقیماً ویرایش کنید (کلیدها با رمزنگاری امن روی سرور ذخیره می‌شوند).
                   </p>
                 </div>
 
@@ -2027,6 +2276,11 @@ export function AdminPanelModal({
                   {filteredApis.map((api) => {
                     const isSettingsOpen = expandedApiId === api.id;
                     const draft = apiDraftById[api.id] ?? {
+                      customBaseUrl: api.customBaseUrl || api.baseUrl || api.defaultBaseUrl || '',
+                      apiKey: '',
+                      accountId: api.accountId || '',
+                      envMode: api.envMode === 'live' ? 'live' : 'practice',
+                      authHeaderName: api.authHeaderName || '',
                       timeoutMs: String(api.timeoutMs),
                       cacheTtlSec: String(api.cacheTtlSec),
                       note: api.note || '',
@@ -2034,6 +2288,13 @@ export function AdminPanelModal({
                     const testing = busyKey === `api-test:${api.id}` || busyKey === 'api-test-all';
                     const toggling = busyKey === `api-toggle:${api.id}`;
                     const saving = busyKey === `api-save:${api.id}`;
+                    const isSecretVisible = Boolean(showApiSecretById[api.id]);
+                    const supportsCustomHeader =
+                      api.id !== 'oanda' &&
+                      api.id !== 'twelvedata' &&
+                      api.id !== 'telegram' &&
+                      api.id !== 'thegraph' &&
+                      api.id !== 'firebase';
 
                     const categoryLabel =
                       api.category === 'forex'
@@ -2066,12 +2327,19 @@ export function AdminPanelModal({
                                   {categoryLabel}
                                 </span>
                               </div>
-                              <p
-                                dir="ltr"
-                                className="text-[11px] font-mono-num text-blue-600 dark:text-blue-400 truncate text-right"
-                              >
-                                {api.endpointHost}
-                              </p>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p
+                                  dir="ltr"
+                                  className="text-[11px] font-mono-num text-blue-600 dark:text-blue-400 truncate text-right"
+                                >
+                                  {api.baseUrl || api.endpointHost}
+                                </p>
+                                {api.customBaseUrl && (
+                                  <span className="px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-600 dark:text-blue-300 text-[9px] font-semibold">
+                                    سفارشی
+                                  </span>
+                                )}
+                              </div>
                             </div>
 
                             {/* Enable/Disable Toggle */}
@@ -2168,10 +2436,14 @@ export function AdminPanelModal({
                               <button
                                 type="button"
                                 onClick={() => setExpandedApiId(isSettingsOpen ? null : api.id)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-[11px] text-slate-700 dark:text-slate-200 hover:border-blue-500/50"
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                                  isSettingsOpen
+                                    ? 'border-blue-500 bg-blue-500/15 text-blue-600 dark:text-blue-300'
+                                    : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200 hover:border-blue-500/50'
+                                }`}
                               >
                                 <Settings2 className="w-3 h-3" />
-                                تنظیمات
+                                ویرایش API
                               </button>
                             </div>
                           </div>
@@ -2179,6 +2451,172 @@ export function AdminPanelModal({
 
                         {isSettingsOpen && (
                           <div className="p-3.5 border-t border-slate-200 dark:border-[#1E2636] bg-white/80 dark:bg-[#0D121D] space-y-3">
+                            {/* Editable Base URL */}
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                  <Globe className="w-3 h-3 text-blue-500" />
+                                  آدرس پایه API سایت (Base URL - HTTPS)
+                                </label>
+                                {api.customBaseUrl && (
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => void handleSaveApiSettings(api, { resetBaseUrl: true })}
+                                    className="inline-flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-400 hover:underline disabled:opacity-50"
+                                  >
+                                    <RotateCcw className="w-2.5 h-2.5" />
+                                    بازگردانی پیش‌فرض
+                                  </button>
+                                )}
+                              </div>
+                              <input
+                                type="url"
+                                dir="ltr"
+                                value={draft.customBaseUrl}
+                                onChange={(e) =>
+                                  setApiDraftById((prev) => ({
+                                    ...prev,
+                                    [api.id]: { ...draft, customBaseUrl: e.target.value },
+                                  }))
+                                }
+                                placeholder={api.defaultBaseUrl}
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-xs font-mono text-slate-900 dark:text-slate-100"
+                              />
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                پیش‌فرض:{' '}
+                                <span dir="ltr" className="font-mono text-slate-600 dark:text-slate-300">
+                                  {api.defaultBaseUrl}
+                                </span>
+                              </p>
+                            </div>
+
+                            {/* Editable API Key / Token */}
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                  <KeyRound className="w-3 h-3 text-emerald-500" />
+                                  کلید API / توکن (API Key / Token)
+                                </label>
+                                {api.hasStoredSecret && (
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => void handleSaveApiSettings(api, { clearApiKey: true })}
+                                    className="inline-flex items-center gap-1 text-[10px] text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-2.5 h-2.5" />
+                                    حذف کلید ذخیره‌شده
+                                  </button>
+                                )}
+                              </div>
+                              <div className="relative">
+                                <input
+                                  type={isSecretVisible ? 'text' : 'password'}
+                                  dir="ltr"
+                                  autoComplete="new-password"
+                                  value={draft.apiKey}
+                                  onChange={(e) =>
+                                    setApiDraftById((prev) => ({
+                                      ...prev,
+                                      [api.id]: { ...draft, apiKey: e.target.value },
+                                    }))
+                                  }
+                                  placeholder={
+                                    api.secretMasked
+                                      ? `ذخیره‌شده (${api.secretMasked}) — برای تغییر، کلید جدید وارد کنید`
+                                      : 'کلید API یا توکن جدید را وارد کنید...'
+                                  }
+                                  className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-xs font-mono text-slate-900 dark:text-slate-100"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setShowApiSecretById((prev) => ({
+                                      ...prev,
+                                      [api.id]: !prev[api.id],
+                                    }))
+                                  }
+                                  className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                                  title={isSecretVisible ? 'مخفی کردن' : 'نمایش کلید'}
+                                >
+                                  {isSecretVisible ? (
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* OANDA specific fields */}
+                            {api.id === 'oanda' && (
+                              <div className="grid grid-cols-2 gap-2.5">
+                                <div className="space-y-1">
+                                  <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                    شناسه اکانت (OANDA Account ID)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    dir="ltr"
+                                    value={draft.accountId}
+                                    onChange={(e) =>
+                                      setApiDraftById((prev) => ({
+                                        ...prev,
+                                        [api.id]: { ...draft, accountId: e.target.value },
+                                      }))
+                                    }
+                                    placeholder="101-001-12345678-001"
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-xs font-mono text-slate-900 dark:text-slate-100"
+                                  />
+                                </div>
+                                <div className="space-y-1">
+                                  <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                    نوع حساب (Demo / Live)
+                                  </label>
+                                  <select
+                                    value={draft.envMode}
+                                    onChange={(e) =>
+                                      setApiDraftById((prev) => ({
+                                        ...prev,
+                                        [api.id]: {
+                                          ...draft,
+                                          envMode: e.target.value === 'live' ? 'live' : 'practice',
+                                        },
+                                      }))
+                                    }
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-xs text-slate-900 dark:text-slate-100"
+                                  >
+                                    <option value="practice">Demo (fxpractice)</option>
+                                    <option value="live">Live (fxtrade)</option>
+                                  </select>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Optional Auth Header Name for generic REST APIs */}
+                            {supportsCustomHeader && (
+                              <div className="space-y-1">
+                                <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                  نام هدر ارسال کلید (اختیاری — پیش‌فرض: x-api-key)
+                                </label>
+                                <input
+                                  type="text"
+                                  dir="ltr"
+                                  maxLength={64}
+                                  value={draft.authHeaderName}
+                                  onChange={(e) =>
+                                    setApiDraftById((prev) => ({
+                                      ...prev,
+                                      [api.id]: { ...draft, authHeaderName: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="x-api-key یا Authorization"
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-xs font-mono text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                            )}
+
                             <div className="grid grid-cols-2 gap-2.5">
                               <div className="space-y-1">
                                 <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
@@ -2251,7 +2689,7 @@ export function AdminPanelModal({
                                 ) : (
                                   <Check className="w-3 h-3" />
                                 )}
-                                ذخیره تنظیمات
+                                ذخیره تغییرات API
                               </button>
                             </div>
                           </div>
@@ -3482,6 +3920,14 @@ export function AdminPanelModal({
             <AdminDebugConsoleTab onError={setError} onNotice={setNotice} />
           )}
 
+          {/* TAB: EMAIL SMTP, 2FA POLICY & SUPPORT TELEGRAM BOT */}
+          {activeTab === 'authmail' && data && (
+            <AdminAuthMailSupportTab
+              defaultTestEmail={data.adminEmail}
+              onRequire2faChanged={(enabled) => setRequire2faSignup(enabled)}
+            />
+          )}
+
           {/* TAB: PINE SCRIPT CATALOG & LIBRARIES STUDIO */}
           {activeTab === 'catalog' && (
             <AdminPineCatalogTab
@@ -3492,6 +3938,158 @@ export function AdminPanelModal({
             />
           )}
         </div>
+
+        {/* Admin Password Reset + Email Modal */}
+        {resetPasswordTarget && (
+          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
+            <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#121826] p-5 shadow-2xl space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <KeyRound className="w-4 h-4 text-indigo-500" />
+                    ریست رمز عبور و ارسال ایمیل
+                  </h3>
+                  <p dir="ltr" className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 mt-0.5">
+                    {resetPasswordTarget.email}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetPasswordTarget(null);
+                    setResetResult(null);
+                  }}
+                  className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-800 dark:text-amber-200 leading-relaxed">
+                به دلیل حفظ امنیت کاربران، رمزهای فعلی به صورت یک‌طرفه رمزنگاری (scrypt) شده‌اند و
+                قابل مشاهده نیستند. با تایید این فرم، یک رمز جدید جایگزین می‌شود، نشست‌های قبلی کاربر
+                باطل می‌گردد و رمز جدید در صورت فعال بودن گزینه ایمیل برای کاربر ارسال خواهد شد.
+              </div>
+
+              {resetResult ? (
+                <div className="space-y-3">
+                  <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
+                    <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                      رمز عبور جدید تنظیم شد (فقط همین یک بار نمایش داده می‌شود):
+                    </p>
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white dark:bg-[#0B0F17] border border-emerald-500/30">
+                      <code dir="ltr" className="text-sm font-mono-num font-bold text-slate-900 dark:text-white select-all">
+                        {resetResult.tempPassword}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(resetResult.tempPassword)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold"
+                      >
+                        {copiedText === resetResult.tempPassword ? (
+                          <>
+                            <Check className="w-3 h-3" />
+                            کپی شد
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            کپی رمز
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                      {resetResult.emailed
+                        ? 'ایمیل حاوی رمز جدید با موفقیت برای کاربر ارسال شد.'
+                        : resetResult.emailError
+                        ? `رمز روی سرور تغییر کرد اما ارسال ایمیل انجام نشد: ${resetResult.emailError}`
+                        : 'رمز روی سرور تغییر کرد (ارسال ایمیل انتخاب نشده بود).'}
+                    </p>
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetPasswordTarget(null);
+                        setResetResult(null);
+                      }}
+                      className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-slate-700 text-white text-xs font-bold"
+                    >
+                      بستن
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 block">
+                      رمز عبور جدید (اختیاری — در صورت خالی بودن، رمز قوی خودکار ساخته می‌شود)
+                    </label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={resetCustomPassword}
+                      onChange={(e) => setResetCustomPassword(e.target.value)}
+                      placeholder="خالی بگذارید برای تولید خودکار رمز ۱۲ کاراکتری"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0B0F17] text-xs font-mono-num text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={resetSendEmail}
+                      onChange={(e) => setResetSendEmail(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-700"
+                    />
+                    ارسال خودکار رمز جدید به ایمیل کاربر
+                  </label>
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-[#1E2636]">
+                    <button
+                      type="button"
+                      disabled={resettingPassword}
+                      onClick={() => setResetPasswordTarget(null)}
+                      className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300"
+                    >
+                      انصراف
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resettingPassword}
+                      onClick={async () => {
+                        setResettingPassword(true);
+                        setError(null);
+                        try {
+                          const res = await apiAdminResetUserPassword({
+                            email: resetPasswordTarget.email,
+                            customPassword: resetCustomPassword.trim() || undefined,
+                            sendEmail: resetSendEmail,
+                          });
+                          setResetResult(res);
+                          void loadOverview();
+                        } catch (err) {
+                          setError(
+                            err instanceof Error ? err.message : 'تغییر رمز عبور کاربر ناموفق بود.'
+                          );
+                        } finally {
+                          setResettingPassword(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold disabled:opacity-60"
+                    >
+                      {resettingPassword ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <KeyRound className="w-3.5 h-3.5" />
+                      )}
+                      تنظیم رمز جدید
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Confirm Modal Dialog */}
         {confirmModal && (

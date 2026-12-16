@@ -8,6 +8,7 @@ import type {
 import {
   clampLimitOffsetPct,
   DEFAULT_EXCHANGE_WEBHOOK_CONFIG,
+  isDeprecatedExchangeDefaultUrl,
   isValidExchangePresetId,
   normalizeExchangeOrderType,
   type ExchangeWebhookConfig,
@@ -35,7 +36,7 @@ export interface PriceAlert {
   kind: AlertKind;
   pairId: string;
   pairLabel: string;
-  marketType: 'cex' | 'dex' | 'forex';
+  marketType: 'cex' | 'mexc_futures' | 'dex' | 'forex';
   symbol?: string;
   chainId?: string;
   pairAddress?: string;
@@ -78,6 +79,13 @@ export interface PriceAlert {
   lastTriggeredAt?: number;
   lastTriggeredBarTime?: number;
   lastSignalSummary?: string;
+  lastDeliverySummary?: string;
+  lastCheckedAt?: number;
+  lastEvalError?: string;
+  exchangePresetId?: string;
+  exchangeOrderSize?: string;
+  exchangeBuyOrderType?: string;
+  exchangeSellOrderType?: string;
   triggerCount: number;
 }
 
@@ -222,7 +230,10 @@ export function loadAlertChannels(scopeKey: string): AlertChannelsConfig {
           typeof rawEx.presetId === 'string' && isValidExchangePresetId(rawEx.presetId)
             ? rawEx.presetId
             : DEFAULT_EXCHANGE_WEBHOOK_CONFIG.presetId,
-        webhookUrl: typeof rawEx.webhookUrl === 'string' ? rawEx.webhookUrl : '',
+        webhookUrl:
+          typeof rawEx.webhookUrl === 'string' && !isDeprecatedExchangeDefaultUrl(rawEx.webhookUrl)
+            ? rawEx.webhookUrl
+            : '',
         signalToken: typeof rawEx.signalToken === 'string' ? rawEx.signalToken : '',
         botId: typeof rawEx.botId === 'string' ? rawEx.botId : '',
         symbolOverride: typeof rawEx.symbolOverride === 'string' ? rawEx.symbolOverride : '',
@@ -347,11 +358,12 @@ export function triggerBrowserNotification(title: string, body: string): boolean
 }
 
 export async function dispatchRemoteAlertChannels(params: {
+  ownerKey?: string;
   isTest?: boolean;
   kind?: AlertKind;
   pairLabel: string;
   pairId: string;
-  marketType: 'cex' | 'dex' | 'forex';
+  marketType: 'cex' | 'mexc_futures' | 'dex' | 'forex';
   symbol?: string;
   chainId?: string;
   pairAddress?: string;
@@ -370,15 +382,19 @@ export async function dispatchRemoteAlertChannels(params: {
 }): Promise<{
   telegram?: { ok: boolean; error?: string };
   webhook?: { ok: boolean; status?: number; error?: string };
-  exchange?: { ok: boolean; status?: number; error?: string; preset?: string };
+  exchange?: { ok: boolean; status?: number; error?: string; preset?: string; summaryFa?: string };
   error?: string;
 }> {
   if (!params.sendTelegram && !params.sendWebhook && !params.sendExchange) return {};
 
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (params.ownerKey) {
+      headers['X-Alert-Owner-Key'] = params.ownerKey;
+    }
     const res = await fetch('/api/alerts/dispatch', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         isTest: Boolean(params.isTest),
         kind: params.kind ?? 'price',
@@ -468,6 +484,14 @@ export interface ServerAlertSyncResponse {
     lastTriggeredAt?: number;
     lastTriggeredBarTime?: number;
     lastSignalSummary?: string;
+    lastDeliverySummary?: string;
+    lastCheckedAt?: number;
+    lastEvalError?: string;
+    hasExchange?: boolean;
+    exchangePresetId?: string;
+    exchangeOrderSize?: string;
+    exchangeBuyOrderType?: string;
+    exchangeSellOrderType?: string;
   }>;
   events?: ServerAlertEvent[];
   error?: string;
@@ -533,20 +557,52 @@ export async function syncCreateServerAlert(params: {
 export async function syncUpdateServerAlert(params: {
   ownerKey: string;
   alertId: string;
-  active: boolean;
+  active?: boolean;
   rearm?: boolean;
-}): Promise<{ ok: boolean; error?: string }> {
+  exchangeEnabled?: boolean;
+  channels?: AlertChannelsConfig;
+}): Promise<{ ok: boolean; hasExchange?: boolean; exchangePresetId?: string; error?: string }> {
   try {
+    const payload: Record<string, unknown> = {};
+    if (typeof params.active === 'boolean') payload.active = params.active;
+    if (params.rearm) payload.rearm = true;
+    if (typeof params.exchangeEnabled === 'boolean') {
+      payload.exchangeEnabled = params.exchangeEnabled;
+      if (params.exchangeEnabled && params.channels) {
+        payload.exchangeWebhook = {
+          presetId: params.channels.exchangeWebhook.presetId,
+          url: params.channels.exchangeWebhook.webhookUrl,
+          signalToken: params.channels.exchangeWebhook.signalToken,
+          botId: params.channels.exchangeWebhook.botId,
+          symbolOverride: params.channels.exchangeWebhook.symbolOverride,
+          orderSize: params.channels.exchangeWebhook.orderSize,
+          buyOrderType: params.channels.exchangeWebhook.buyOrderType,
+          sellOrderType: params.channels.exchangeWebhook.sellOrderType,
+          limitOffsetPct: params.channels.exchangeWebhook.limitOffsetPct,
+          customTemplate: params.channels.exchangeWebhook.customTemplate,
+        };
+      }
+    }
     const res = await fetch(`/api/alerts/server/${encodeURIComponent(params.alertId)}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
         'X-Alert-Owner-Key': params.ownerKey,
       },
-      body: JSON.stringify({ active: params.active, rearm: Boolean(params.rearm) }),
+      body: JSON.stringify(payload),
     });
-    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-    return { ok: res.ok && Boolean(json.ok), error: json.error };
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      hasExchange?: boolean;
+      exchangePresetId?: string;
+      error?: string;
+    };
+    return {
+      ok: res.ok && Boolean(json.ok),
+      hasExchange: json.hasExchange,
+      exchangePresetId: json.exchangePresetId,
+      error: json.error,
+    };
   } catch {
     return { ok: false };
   }
@@ -621,5 +677,40 @@ export async function syncFetchServerAlerts(params: {
     return (await res.json()) as ServerAlertSyncResponse;
   } catch {
     return null;
+  }
+}
+
+export async function syncTestFireServerAlert(params: {
+  ownerKey: string;
+  alertId: string;
+  action?: 'buy' | 'sell';
+  executeLive?: boolean;
+}): Promise<{ ok: boolean; summaryFa?: string; deliverySummary?: string; error?: string }> {
+  try {
+    const res = await fetch(`/api/alerts/server/${encodeURIComponent(params.alertId)}/test-fire`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Alert-Owner-Key': params.ownerKey,
+      },
+      body: JSON.stringify({
+        action: params.action ?? 'buy',
+        executeLive: Boolean(params.executeLive),
+      }),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      summaryFa?: string;
+      deliverySummary?: string;
+      error?: string;
+    };
+    return {
+      ok: res.ok && Boolean(json.ok),
+      summaryFa: json.summaryFa,
+      deliverySummary: json.deliverySummary,
+      error: json.error || (!res.ok ? `HTTP ${res.status}` : undefined),
+    };
+  } catch {
+    return { ok: false, error: 'ارتباط با سرور برای تست اجرای آلارم برقرار نشد.' };
   }
 }

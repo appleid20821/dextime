@@ -160,6 +160,7 @@ export function registerSshTerminalWs(
               port: Number(msg.port ?? 22),
               username: String(msg.username || ''),
               password: String(msg.password || ''),
+              useSavedPassword: Boolean((msg as { useSavedPassword?: boolean }).useSavedPassword),
             },
             false
           );

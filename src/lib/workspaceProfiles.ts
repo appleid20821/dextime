@@ -170,8 +170,8 @@ export function sanitizeWorkspaceProfile(
       timeframe: sanitizeTimeframe(rawChart.timeframe),
       historyLimit,
       showVolume: Boolean(rawChart.showVolume),
-      showIndicators: rawChart.showIndicators !== false,
-      showMarkers: Boolean(rawChart.showMarkers),
+      showIndicators: Boolean(rawChart.showIndicators),
+      showMarkers: rawChart.showMarkers !== false,
       showForexSessions: Boolean(rawChart.showForexSessions),
       selectedTimezone:
         typeof rawChart.selectedTimezone === 'string' && rawChart.selectedTimezone.trim()

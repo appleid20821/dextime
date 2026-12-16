@@ -18,6 +18,7 @@ interface AdminSshTerminalProps {
   port: string;
   username: string;
   password: string;
+  hasSavedPassword?: boolean;
   installDir?: string;
   domain?: string;
   autoConnectTrigger?: number;
@@ -31,6 +32,7 @@ export function AdminSshTerminal({
   port,
   username,
   password,
+  hasSavedPassword = false,
   installDir,
   domain,
   autoConnectTrigger,
@@ -184,7 +186,7 @@ export function AdminSshTerminal({
     const cleanUser = username.trim();
     const numPort = Number(port) || 22;
 
-    if (!cleanHost || !cleanUser || !password) {
+    if (!cleanHost || !cleanUser || (!password && !hasSavedPassword)) {
       const msg = 'برای اتصال به ترمینال SSH، ابتدا آی‌پی، نام کاربری و رمز عبور سرور را در فرم بالا وارد کنید.';
       onError?.(msg);
       termRef.current?.writeln(`\r\n\x1b[31m[Error] ${msg}\x1b[0m`);
@@ -235,6 +237,7 @@ export function AdminSshTerminal({
           port: numPort,
           username: cleanUser,
           password,
+          useSavedPassword: !password && hasSavedPassword,
           cols,
           rows,
         })

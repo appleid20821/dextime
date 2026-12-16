@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   CandlestickSeries,
   ColorType,
@@ -41,10 +41,23 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import type { Candle, ChartMarker, LiveRiskLevels, PlotLine } from '../types/market';
+import type {
+  Candle,
+  ChartMarker,
+  ChartMarkerKind,
+  LiveRiskLevels,
+  PlotLine,
+  TrailingStopExitPoint,
+} from '../types/market';
 import type { ChartDrawing, DrawingTool } from '../types/drawings';
 import type { PriceAlert } from '../lib/priceAlerts';
+import {
+  DEFAULT_CHART_STYLE,
+  hexToRgba,
+  type ChartStyleConfig,
+} from '../lib/chartStylePrefs';
 import { formatAssetPrice, getChartPriceFormat } from '../lib/format';
+import type { LiveOpenOrder, LivePosition } from '../lib/realtimeTrading';
 import {
   computeTechnicalIndicators,
   type ActiveIndicatorConfig,
@@ -122,6 +135,14 @@ interface EthChartProps {
   replayControl?: BarReplayControl | null;
   selectedTimezone?: string;
   showForexSessions?: boolean;
+  timeframe?: string;
+  chartStyle?: ChartStyleConfig;
+  trailingStopExits?: TrailingStopExitPoint[];
+  customHeightClass?: string;
+  livePositions?: LivePosition[];
+  liveOpenOrders?: LiveOpenOrder[];
+  showTradeLines?: boolean;
+  tradeOverlay?: ReactNode;
 }
 
 interface HoverOhlc {
@@ -311,7 +332,7 @@ function formatUtcHourInTimezone(utcHour: number, timezone: string): string {
   }
 }
 
-function createTimezoneFormatters(timezone: string) {
+function createTimezoneFormatters(timezone: string, includeSeconds = false) {
   const tz = getEffectiveTimeZone(timezone);
   const makeFmt = (options: Intl.DateTimeFormatOptions) => {
     try {
@@ -326,6 +347,7 @@ function createTimezoneFormatters(timezone: string) {
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
+    ...(includeSeconds ? { second: '2-digit' as const } : {}),
     hour12: false,
   });
   const fmtYear = makeFmt({ year: 'numeric' });
@@ -381,6 +403,39 @@ function getBarStepSec(candles: Candle[]): number {
   if (diffs.length === 0) return 900;
   diffs.sort((a, b) => a - b);
   return diffs[Math.floor(diffs.length / 2)] || 900;
+}
+
+const TIMEFRAME_TO_SEC: Record<string, number> = {
+  '1s': 1,
+  '5s': 5,
+  '10s': 10,
+  '15s': 15,
+  '30s': 30,
+  '45s': 45,
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '30m': 1800,
+  '1h': 3600,
+  '4h': 14400,
+  '1d': 86400,
+  '1w': 604800,
+};
+
+function formatCandleCountdown(remSec: number): string {
+  const safe = Math.max(0, Math.floor(remSec));
+  const days = Math.floor(safe / 86400);
+  const hours = Math.floor((safe % 86400) / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const p2 = (n: number) => String(n).padStart(2, '0');
+  if (days > 0) {
+    return `${days}d ${p2(hours)}:${p2(mins)}:${p2(secs)}`;
+  }
+  if (hours > 0) {
+    return `${p2(hours)}:${p2(mins)}:${p2(secs)}`;
+  }
+  return `${p2(mins)}:${p2(secs)}`;
 }
 
 function timeToLogical(time: number, candles: Candle[], stepSec: number): number {
@@ -461,7 +516,18 @@ export function EthChart({
   replayControl = null,
   selectedTimezone = 'local',
   showForexSessions = false,
+  timeframe,
+  chartStyle = DEFAULT_CHART_STYLE,
+  trailingStopExits = [],
+  customHeightClass,
+  livePositions = [],
+  liveOpenOrders = [],
+  showTradeLines = true,
+  tradeOverlay = null,
 }: EthChartProps) {
+  const activeStyle = chartStyle ?? DEFAULT_CHART_STYLE;
+  const activeStyleRef = useRef<ChartStyleConfig>(activeStyle);
+  activeStyleRef.current = activeStyle;
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -515,6 +581,7 @@ export function EthChart({
   const techSeriesRef = useRef<ISeriesApi<'Line' | 'Histogram', Time>[]>([]);
   const alertPriceLinesRef = useRef<IPriceLine[]>([]);
   const riskPriceLinesRef = useRef<IPriceLine[]>([]);
+  const tradePriceLinesRef = useRef<IPriceLine[]>([]);
   const candleMapRef = useRef<Map<number, Candle>>(new Map());
   const timeToIndexRef = useRef<Map<number, number>>(new Map());
   const lastRenderedTimeRef = useRef<number | null>(null);
@@ -956,13 +1023,22 @@ export function EthChart({
     };
   }, [scheduleViewportTick]);
 
-  // Update theme colors without recreating chart
+  // Update theme & user custom chart appearance without recreating chart
   useEffect(() => {
     const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
     if (!chart) return;
+    const bgColor = activeStyle.useCustomBg
+      ? activeStyle.backgroundColor
+      : isDark
+        ? '#0D121D'
+        : '#FFFFFF';
+    const gridRgba = hexToRgba(activeStyle.gridColor, activeStyle.gridOpacity);
+    const crosshairRgba = hexToRgba(activeStyle.crosshairColor, isDark ? 0.45 : 0.35);
+
     chart.applyOptions({
       layout: {
-        background: { type: ColorType.Solid, color: isDark ? '#0D121D' : '#FFFFFF' },
+        background: { type: ColorType.Solid, color: bgColor },
         textColor: isDark ? '#94A3B8' : '#475569',
         panes: {
           enableResize: true,
@@ -971,30 +1047,54 @@ export function EthChart({
         },
       },
       grid: {
-        vertLines: { color: isDark ? 'rgba(148, 163, 184, 0.06)' : 'rgba(15, 23, 42, 0.06)' },
-        horzLines: { color: isDark ? 'rgba(148, 163, 184, 0.06)' : 'rgba(15, 23, 42, 0.06)' },
+        vertLines: { color: gridRgba },
+        horzLines: { color: gridRgba },
+      },
+      crosshair: {
+        vertLine: {
+          color: crosshairRgba,
+          labelBackgroundColor: isDark ? '#1E293B' : '#334155',
+        },
+        horzLine: {
+          color: crosshairRgba,
+          labelBackgroundColor: isDark ? '#1E293B' : '#334155',
+        },
       },
       rightPriceScale: { borderColor: isDark ? '#1E2636' : '#E2E8F0' },
       timeScale: { borderColor: isDark ? '#1E2636' : '#E2E8F0' },
     });
-  }, [isDark]);
 
-  // Update chart X-axis clock & crosshair time formatter whenever user changes timezone
+    if (candleSeries) {
+      candleSeries.applyOptions({
+        upColor: activeStyle.candleUpColor,
+        downColor: activeStyle.candleDownColor,
+        wickUpColor: activeStyle.wickUpColor,
+        wickDownColor: activeStyle.wickDownColor,
+        borderVisible: activeStyle.candleBorderVisible,
+        borderUpColor: activeStyle.borderUpColor,
+        borderDownColor: activeStyle.borderDownColor,
+      });
+    }
+  }, [isDark, activeStyle, candleSeriesInstance]);
+
+  // Update chart X-axis clock, seconds visibility & crosshair time formatter whenever timezone or timeframe changes
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    const { timeFormatter, tickMarkFormatter } = createTimezoneFormatters(selectedTimezone);
+    const isSubMin = Boolean(timeframe && timeframe.endsWith('s'));
+    const { timeFormatter, tickMarkFormatter } = createTimezoneFormatters(selectedTimezone, isSubMin);
     chart.applyOptions({
       localization: {
         locale: 'en-GB',
         timeFormatter,
       },
       timeScale: {
+        secondsVisible: isSubMin,
         tickMarkFormatter,
       },
     });
     scheduleViewportTick();
-  }, [selectedTimezone, scheduleViewportTick]);
+  }, [selectedTimezone, timeframe, scheduleViewportTick]);
 
   // Populate active window candles & volume (incremental updates preserve user zoom & keep live volume smooth)
   useEffect(() => {
@@ -1024,10 +1124,14 @@ export function EthChart({
       map.set(c.time, c);
       const t = c.time as UTCTimestamp;
       candleData.push({ time: t, open: c.open, high: c.high, low: c.low, close: c.close });
+      const st = activeStyleRef.current;
       volData.push({
         time: t,
         value: Number.isFinite(c.volume) ? c.volume : 0,
-        color: c.close >= c.open ? 'rgba(16, 185, 129, 0.30)' : 'rgba(244, 63, 94, 0.30)',
+        color:
+          c.close >= c.open
+            ? hexToRgba(st.volumeUpColor, st.volumeOpacity)
+            : hexToRgba(st.volumeDownColor, st.volumeOpacity),
       });
     }
 
@@ -1142,19 +1246,43 @@ export function EthChart({
         low: latestTick.low,
         close: latestTick.close,
       });
+      const st = activeStyleRef.current;
       volumeSeriesRef.current.update({
         time: t,
         value: Number.isFinite(latestTick.volume) ? latestTick.volume : 0,
         color:
           latestTick.close >= latestTick.open
-            ? 'rgba(16, 185, 129, 0.28)'
-            : 'rgba(244, 63, 94, 0.28)',
+            ? hexToRgba(st.volumeUpColor, st.volumeOpacity)
+            : hexToRgba(st.volumeDownColor, st.volumeOpacity),
       });
       lastRenderedTimeRef.current = latestTick.time;
     } catch {
       // Ignore out-of-order tick race during pair/timeframe transitions
     }
   }, [latestTick, isAtLiveEdge, isLoading]);
+
+  // Repaint volume bar colors instantly when user changes volume colors in style menu
+  useEffect(() => {
+    const volumeSeries = volumeSeriesRef.current;
+    if (!volumeSeries || visibleCandles.length === 0) return;
+    const upCol = hexToRgba(activeStyle.volumeUpColor, activeStyle.volumeOpacity);
+    const downCol = hexToRgba(activeStyle.volumeDownColor, activeStyle.volumeOpacity);
+    const volData: HistogramData<Time>[] = [];
+    let prevTime = -Infinity;
+    for (let i = 0; i < visibleCandles.length; i++) {
+      const c = visibleCandles[i];
+      if (!Number.isFinite(c.time) || !Number.isFinite(c.close) || c.time <= prevTime) continue;
+      prevTime = c.time;
+      volData.push({
+        time: c.time as UTCTimestamp,
+        value: Number.isFinite(c.volume) ? c.volume : 0,
+        color: c.close >= c.open ? upCol : downCol,
+      });
+    }
+    if (volData.length > 0) {
+      volumeSeries.setData(volData);
+    }
+  }, [activeStyle.volumeUpColor, activeStyle.volumeDownColor, activeStyle.volumeOpacity, visibleCandles]);
 
   // Toggle volume visibility
   useEffect(() => {
@@ -1203,7 +1331,7 @@ export function EthChart({
       const lineData: LineData<Time>[] = [];
       for (let i = winStart; i < winEnd; i++) {
         const v = p.values[i];
-        if (v === v && Number.isFinite(v)) {
+        if (v === v && Number.isFinite(v) && Math.abs(v) <= 9e13) {
           lineData.push({ time: candles[i].time as UTCTimestamp, value: v });
         }
       }
@@ -1312,7 +1440,7 @@ export function EthChart({
           const histData: HistogramData<Time>[] = [];
           for (let i = winStart; i < winEnd; i++) {
             const v = s.values[i];
-            if (v === v && Number.isFinite(v)) {
+            if (v === v && Number.isFinite(v) && Math.abs(v) <= 9e13) {
               histData.push({
                 time: candles[i].time as UTCTimestamp,
                 value: v,
@@ -1359,7 +1487,7 @@ export function EthChart({
           const lineData: LineData<Time>[] = [];
           for (let i = winStart; i < winEnd; i++) {
             const v = s.values[i];
-            if (v === v && Number.isFinite(v)) {
+            if (v === v && Number.isFinite(v) && Math.abs(v) <= 9e13) {
               const barColor = s.barColors?.[i];
               if (barColor) {
                 lineData.push({
@@ -1473,28 +1601,31 @@ export function EthChart({
       }> = [
         {
           price: liveRiskLevels.entryPrice,
-          color: liveRiskLevels.direction === 'long' ? '#3B82F6' : '#A855F7',
+          color:
+            liveRiskLevels.direction === 'long'
+              ? activeStyle.riskEntryLongColor
+              : activeStyle.riskEntryShortColor,
           title: liveRiskLevels.direction === 'long' ? 'Entry Long' : 'Entry Short',
           lineStyle: LineStyle.Dotted,
           lineWidth: 1,
         },
         {
           price: liveRiskLevels.fixedStopPrice,
-          color: '#F43F5E',
+          color: activeStyle.riskSlColor,
           title: 'SL',
           lineStyle: LineStyle.Dashed,
           lineWidth: 2,
         },
         {
           price: liveRiskLevels.trailingStopPrice,
-          color: '#F59E0B',
+          color: activeStyle.riskTrailColor,
           title: `Trail (${(liveRiskLevels.trailingType ?? 'percent').toUpperCase()})`,
           lineStyle: LineStyle.Solid,
           lineWidth: 2,
         },
         {
           price: liveRiskLevels.takeProfitPrice,
-          color: '#10B981',
+          color: activeStyle.riskTpColor,
           title: 'TP',
           lineStyle: LineStyle.Dashed,
           lineWidth: 2,
@@ -1530,9 +1661,103 @@ export function EthChart({
       }
       riskPriceLinesRef.current = [];
     };
-  }, [candleSeriesInstance, liveRiskLevels]);
+  }, [
+    candleSeriesInstance,
+    liveRiskLevels,
+    activeStyle.riskEntryLongColor,
+    activeStyle.riskEntryShortColor,
+    activeStyle.riskSlColor,
+    activeStyle.riskTrailColor,
+    activeStyle.riskTpColor,
+  ]);
 
-  // Update Buy/Sell strategy markers strictly within visible window
+  // Render live manual positions & pending limit orders horizontal price lines on chart
+  useEffect(() => {
+    const series = candleSeriesInstance;
+    if (!series) return;
+
+    for (const line of tradePriceLinesRef.current) {
+      try {
+        series.removePriceLine(line);
+      } catch {
+        // series may already be detached
+      }
+    }
+    tradePriceLinesRef.current = [];
+
+    if (showTradeLines) {
+      for (const pos of livePositions) {
+        if (Number.isFinite(pos.entryPrice) && pos.entryPrice > 0) {
+          try {
+            const modeTag = pos.marketMode === 'futures' ? `${pos.leverage}x` : 'SPOT';
+            const line = series.createPriceLine({
+              price: pos.entryPrice,
+              color: pos.side === 'long' ? '#10B981' : '#F43F5E',
+              lineWidth: 2,
+              lineStyle: LineStyle.Solid,
+              axisLabelVisible: true,
+              title: `${pos.side === 'long' ? 'LONG' : 'SHORT'} ${modeTag}`,
+            });
+            tradePriceLinesRef.current.push(line);
+          } catch {
+            // ignore invalid price line
+          }
+        }
+        if (
+          pos.marketMode === 'futures' &&
+          pos.liquidationPrice &&
+          Number.isFinite(pos.liquidationPrice) &&
+          pos.liquidationPrice > 0
+        ) {
+          try {
+            const liqLine = series.createPriceLine({
+              price: pos.liquidationPrice,
+              color: '#F59E0B',
+              lineWidth: 1,
+              lineStyle: LineStyle.Dotted,
+              axisLabelVisible: true,
+              title: 'LIQ',
+            });
+            tradePriceLinesRef.current.push(liqLine);
+          } catch {
+            // ignore invalid price line
+          }
+        }
+      }
+
+      for (const ord of liveOpenOrders) {
+        if (Number.isFinite(ord.limitPrice) && ord.limitPrice > 0) {
+          try {
+            const modeTag = ord.marketMode === 'futures' ? ` ${ord.leverage}x` : '';
+            const line = series.createPriceLine({
+              price: ord.limitPrice,
+              color: ord.side === 'long' ? '#38BDF8' : '#FB7185',
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: `LIMIT ${ord.side === 'long' ? 'BUY' : 'SELL'}${modeTag}`,
+            });
+            tradePriceLinesRef.current.push(line);
+          } catch {
+            // ignore invalid price line
+          }
+        }
+      }
+    }
+
+    return () => {
+      for (const line of tradePriceLinesRef.current) {
+        try {
+          series.removePriceLine(line);
+        } catch {
+          // ignore on unmount
+        }
+      }
+      tradePriceLinesRef.current = [];
+    };
+  }, [candleSeriesInstance, livePositions, liveOpenOrders, showTradeLines]);
+
+  // Update Buy/Sell strategy markers strictly within visible window using user's custom colors & shapes
   useEffect(() => {
     const plugin = markersPluginRef.current;
     if (!plugin) return;
@@ -1542,6 +1767,38 @@ export function EthChart({
       return;
     }
 
+    const inferKind = (m: ChartMarker): ChartMarkerKind => {
+      if (m.kind) return m.kind;
+      if (m.shape === 'arrowUp') return 'longEntry';
+      if (m.shape === 'arrowDown') return 'shortEntry';
+      const txt = m.text.toUpperCase();
+      if (txt.includes('LIQ')) return 'liquidation';
+      if (txt.includes('TSL') || txt.includes('TRAIL')) return 'trailingStop';
+      if (txt.includes('TP')) return 'takeProfit';
+      if (txt.includes('SL')) return 'stopLoss';
+      return 'signalExit';
+    };
+
+    const resolveVisual = (kind: ChartMarkerKind): { color: string; shape: SeriesMarker<Time>['shape'] } => {
+      switch (kind) {
+        case 'longEntry':
+          return { color: activeStyle.longEntryColor, shape: activeStyle.longEntryShape };
+        case 'shortEntry':
+          return { color: activeStyle.shortEntryColor, shape: activeStyle.shortEntryShape };
+        case 'trailingStop':
+          return { color: activeStyle.tslExitColor, shape: activeStyle.tslExitShape };
+        case 'takeProfit':
+          return { color: activeStyle.tpExitColor, shape: activeStyle.tpExitShape };
+        case 'stopLoss':
+          return { color: activeStyle.slExitColor, shape: activeStyle.slExitShape };
+        case 'liquidation':
+          return { color: '#EF4444', shape: 'square' };
+        case 'signalExit':
+        default:
+          return { color: activeStyle.signalExitColor, shape: activeStyle.signalExitShape };
+      }
+    };
+
     const minTime = visibleCandles[0].time;
     const maxTime = visibleCandles[visibleCandles.length - 1].time;
     const formatted: SeriesMarker<Time>[] = [];
@@ -1549,17 +1806,19 @@ export function EthChart({
     for (let i = 0; i < markers.length; i++) {
       const m = markers[i];
       if (m.time >= minTime && m.time <= maxTime) {
+        const vis = resolveVisual(inferKind(m));
         formatted.push({
           time: m.time as UTCTimestamp,
           position: m.position,
-          color: m.color,
-          shape: m.shape,
+          color: vis.color,
+          shape: vis.shape,
           text: m.text,
+          size: activeStyle.markerSize,
         });
       }
     }
     plugin.setMarkers(formatted);
-  }, [markers, showMarkers, visibleCandles]);
+  }, [markers, showMarkers, visibleCandles, activeStyle]);
 
   // Fit content trigger
   useEffect(() => {
@@ -1705,7 +1964,7 @@ export function EthChart({
     <div
       style={chartHeightPx ? { height: `${chartHeightPx}px` } : undefined}
       className={`relative flex w-full ${
-        chartHeightPx ? '' : 'h-[460px] lg:h-[520px]'
+        chartHeightPx ? '' : (customHeightClass || 'h-[460px] lg:h-[520px]')
       } bg-white dark:bg-[#0D121D] border-b border-slate-200 dark:border-[#1E2636]`}
     >
       {/* TradingView-Style Vertical Drawing Tools Rail */}
@@ -2561,6 +2820,184 @@ export function EthChart({
           );
         })()}
 
+        {/* Live Candle Close Countdown Timer anchored right underneath the live price badge on the price axis */}
+        {(() => {
+          if (
+            isLoading ||
+            error ||
+            replayControl?.active ||
+            !isAtLiveEdge ||
+            !chartInstance ||
+            !candleSeriesInstance ||
+            visibleCandles.length === 0
+          ) {
+            return null;
+          }
+          const lastArrBar = visibleCandles[visibleCandles.length - 1];
+          const activeBar =
+            latestTick && latestTick.time >= lastArrBar.time ? latestTick : lastArrBar;
+          if (!activeBar || !Number.isFinite(activeBar.close) || !Number.isFinite(activeBar.time)) {
+            return null;
+          }
+          const stepSec =
+            (timeframe && TIMEFRAME_TO_SEC[timeframe]) || getBarStepSec(visibleCandles);
+          if (!stepSec || stepSec <= 0) return null;
+
+          let closeAtMs = (activeBar.time + stepSec) * 1000;
+          if (liveNowMs - closeAtMs > 3000) {
+            // Roll forward smoothly to next bar boundary while waiting for quiet pair's next tick
+            const nowSec = Math.floor(liveNowMs / 1000);
+            closeAtMs = (Math.floor(nowSec / stepSec) + 1) * stepSec * 1000;
+          }
+          const remSec = Math.max(0, Math.floor((closeAtMs - liveNowMs) / 1000));
+          const coordY = candleSeriesInstance.priceToCoordinate(activeBar.close);
+          if (coordY === null || !Number.isFinite(Number(coordY))) return null;
+
+          const containerH = containerRef.current?.clientHeight || 460;
+          const topPx = Math.round(Number(coordY) + 9);
+          if (topPx < 2 || topPx > containerH - 42) return null;
+
+          let scaleW = 68;
+          try {
+            const measured = chartInstance.priceScale('right').width();
+            if (Number.isFinite(measured) && measured >= 46) {
+              scaleW = Math.round(measured);
+            }
+          } catch {
+            // fallback width
+          }
+          const isUp = activeBar.close >= activeBar.open;
+
+          return (
+            <div
+              key={`cd-${viewportTick}`}
+              dir="ltr"
+              title="زمان باقی‌مانده تا بسته شدن کندل فعلی"
+              style={{
+                top: `${topPx}px`,
+                width: `${scaleW}px`,
+                backgroundColor: isUp ? activeStyle.candleUpColor : activeStyle.candleDownColor,
+              }}
+              className="absolute right-0 z-[12] pointer-events-none select-none flex items-center justify-center py-[1px] text-[10px] leading-[13px] font-mono-num font-bold tracking-tight text-white/95 rounded-b-[2px] shadow-xs"
+            >
+              {formatCandleCountdown(remSec)}
+            </div>
+          );
+        })()}
+
+        {/* Exact Trailing Stop Exit Fine Line inside each exit candle */}
+        {showMarkers &&
+          activeStyle.showTrailingExitTicks &&
+          trailingStopExits.length > 0 &&
+          !isLoading &&
+          !error &&
+          chartInstance &&
+          candleSeriesInstance &&
+          visibleCandles.length > 0 &&
+          (() => {
+            void viewportTick;
+            const containerEl = containerRef.current;
+            const totalW = containerEl?.clientWidth ?? 0;
+            const totalH = containerEl?.clientHeight ?? 0;
+            if (totalW <= 0 || totalH <= 0) return null;
+
+            let rightAxisW = 66;
+            let timeAxisH = 28;
+            let mainPaneH = totalH - timeAxisH;
+            let barSpacing = 8;
+            try {
+              rightAxisW = chartInstance.priceScale('right').width() || 66;
+              timeAxisH = chartInstance.timeScale().height() || 28;
+              barSpacing = chartInstance.timeScale().options().barSpacing || 8;
+              const pane0 = chartInstance.panes()[0] as { getHeight?: () => number } | undefined;
+              const pH = pane0?.getHeight?.();
+              if (typeof pH === 'number' && pH > 40) {
+                mainPaneH = pH;
+              } else {
+                mainPaneH = Math.max(0, totalH - timeAxisH);
+              }
+            } catch {
+              mainPaneH = Math.max(0, totalH - timeAxisH);
+            }
+
+            const plotWidth = Math.max(0, totalW - rightAxisW);
+            if (plotWidth <= 0 || mainPaneH <= 0) return null;
+
+            const minTime = visibleCandles[0].time;
+            const maxTime = visibleCandles[visibleCandles.length - 1].time;
+            const halfW = Math.max(3, Math.min(barSpacing * 0.46, 16));
+            const tickW = activeStyle.trailingExitTickWidth;
+            const tickCol = activeStyle.trailingExitTickColor;
+            const dashArr = activeStyle.trailingExitTickStyle === 'dashed' ? '3 2' : undefined;
+            const haloCol = isDark ? 'rgba(9, 13, 22, 0.88)' : 'rgba(255, 255, 255, 0.92)';
+
+            const ticks: Array<{ key: string; x: number; y: number }> = [];
+            for (let i = 0; i < trailingStopExits.length; i++) {
+              const ex = trailingStopExits[i];
+              if (ex.time < minTime || ex.time > maxTime) continue;
+              if (!Number.isFinite(ex.price) || ex.price <= 0) continue;
+              const rawX = chartInstance.timeScale().timeToCoordinate(ex.time as UTCTimestamp);
+              const rawY = candleSeriesInstance.priceToCoordinate(ex.price);
+              if (rawX === null || rawY === null) continue;
+              const x = Number(rawX);
+              const y = Number(rawY);
+              if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+              if (x < -halfW || x > plotWidth + halfW || y < 2 || y > mainPaneH - 2) continue;
+              ticks.push({ key: `tsl-${ex.id}-${ex.time}`, x, y });
+            }
+
+            if (ticks.length === 0) return null;
+
+            return (
+              <svg
+                width={totalW}
+                height={totalH}
+                className="absolute inset-0 z-[7] pointer-events-none overflow-hidden"
+              >
+                <defs>
+                  <clipPath id="ethlab-tsl-ticks-clip">
+                    <rect x={0} y={0} width={plotWidth} height={mainPaneH} />
+                  </clipPath>
+                </defs>
+                <g clipPath="url(#ethlab-tsl-ticks-clip)">
+                  {ticks.map((pt) => (
+                    <g key={pt.key}>
+                      <line
+                        x1={pt.x - halfW}
+                        y1={pt.y}
+                        x2={pt.x + halfW}
+                        y2={pt.y}
+                        stroke={haloCol}
+                        strokeWidth={tickW + 2}
+                        strokeLinecap="round"
+                      />
+                      <line
+                        x1={pt.x - halfW}
+                        y1={pt.y}
+                        x2={pt.x + halfW}
+                        y2={pt.y}
+                        stroke={tickCol}
+                        strokeWidth={tickW}
+                        strokeDasharray={dashArr}
+                        strokeLinecap="round"
+                      />
+                      {activeStyle.trailingExitTickDot && (
+                        <circle
+                          cx={pt.x}
+                          cy={pt.y}
+                          r={Math.max(1.8, tickW + 0.5)}
+                          fill={tickCol}
+                          stroke={haloCol}
+                          strokeWidth={0.9}
+                        />
+                      )}
+                    </g>
+                  ))}
+                </g>
+              </svg>
+            );
+          })()}
+
         {/* Interactive TradingView SVG Drawing Overlay */}
         {!isLoading && !error && visibleCandles.length > 0 && !isGuestLocked && (
           <ChartDrawingOverlay
@@ -2675,6 +3112,9 @@ export function EthChart({
             )}
           </div>
         )}
+
+        {/* On-chart Quick Trade Bar overlay */}
+        {tradeOverlay}
 
         {/* Loading & Deep-Sync Progress Overlay */}
         {isLoading && (

@@ -335,7 +335,7 @@ export function evaluatePineAlert(params: {
   } = params;
   if (!candles || candles.length < 40) return null;
   const code = String(pineScript || '').trim();
-  if (!code || code.length > 32_768) return null;
+  if (!code || code.length > 131_072) return null;
 
   const closedIdx = confirmOnClose ? candles.length - 2 : candles.length - 1;
   const liveIdx = candles.length - 1;
@@ -437,30 +437,55 @@ export function evaluatePineAlert(params: {
   //    a) Safety-net check for any TSL/SL/TP exit that may have occurred right at bar close
   collectRiskExitsOnBar(closedBar);
 
-  //    b) Entry signals (arrowUp / arrowDown) on closedBar (entries stay strictly on candle close when confirmOnClose=true)
-  //       Note: bt.markers is sorted oldest-first (last index = newest marker).
+  //    b) Entry signals on closedBar (entries stay strictly on candle close when confirmOnClose=true)
+  //       Primary source of truth: actual executed entries in bt.trades / bt.liveRiskLevels so reversal bars
+  //       are ALWAYS classified as new entries (isExit: false) even if an exit also occurred on the same bar.
   let detectedEntry: 'buy' | 'sell' | null = null;
+  let detectedEntryPrice: number | null = null;
   let markerLabel = '';
-  for (let i = bt.markers.length - 1; i >= 0; i--) {
-    const m = bt.markers[i];
-    if (m.time < closedBar.time) break;
-    if (m.time === closedBar.time) {
-      if (m.shape === 'arrowUp') {
-        detectedEntry = 'buy';
-        markerLabel = m.text || 'Long';
-        break;
-      }
-      if (m.shape === 'arrowDown') {
-        detectedEntry = 'sell';
-        markerLabel = m.text || 'Short';
-        break;
+
+  for (let i = 0; i < bt.trades.length; i++) {
+    const tr = bt.trades[i];
+    if (tr.entryTime === closedBar.time) {
+      detectedEntry = tr.direction === 'long' ? 'buy' : 'sell';
+      detectedEntryPrice = Number.isFinite(tr.entryPrice) && tr.entryPrice > 0 ? tr.entryPrice : null;
+      markerLabel = tr.direction === 'long' ? 'Long' : 'Short';
+      break;
+    }
+  }
+
+  if (!detectedEntry && bt.liveRiskLevels && bt.liveRiskLevels.entryTime === closedBar.time) {
+    detectedEntry = bt.liveRiskLevels.direction === 'long' ? 'buy' : 'sell';
+    detectedEntryPrice =
+      Number.isFinite(bt.liveRiskLevels.entryPrice) && bt.liveRiskLevels.entryPrice > 0
+        ? bt.liveRiskLevels.entryPrice
+        : null;
+    markerLabel = bt.liveRiskLevels.direction === 'long' ? 'Long' : 'Short';
+  }
+
+  //       Fallback: inspect bt.markers (sorted oldest-first) for arrowUp / arrowDown
+  if (!detectedEntry) {
+    for (let i = bt.markers.length - 1; i >= 0; i--) {
+      const m = bt.markers[i];
+      if (m.time < closedBar.time) break;
+      if (m.time === closedBar.time) {
+        if (m.shape === 'arrowUp') {
+          detectedEntry = 'buy';
+          markerLabel = m.text || 'Long';
+          break;
+        }
+        if (m.shape === 'arrowDown') {
+          detectedEntry = 'sell';
+          markerLabel = m.text || 'Short';
+          break;
+        }
       }
     }
   }
 
   if (detectedEntry && matchesFilter(detectedEntry)) {
     const dir: 'long' | 'short' = detectedEntry === 'buy' ? 'long' : 'short';
-    const exactEntryPrice = findExactEntryPrice(closedBar.time, dir) ?? closedBar.close;
+    const exactEntryPrice = detectedEntryPrice ?? findExactEntryPrice(closedBar.time, dir) ?? closedBar.close;
     pushEvent({
       eventKey: `${closedBar.time}:entry:${detectedEntry}`,
       signalType: detectedEntry,

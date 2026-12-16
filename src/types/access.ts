@@ -33,7 +33,8 @@ export type SiteFeatureId =
   | 'volume_alerts'
   | 'forex_markets'
   | 'wallet_nft'
-  | 'chat_room';
+  | 'chat_room'
+  | 'multi_chart_pro';
 
 export type SiteFeatureAccessMode = 'free' | 'vip';
 
@@ -95,6 +96,57 @@ export interface AdminUserRecord {
   linkedWallets: string[];
   walletMeetsTokenGate: boolean;
   note: string;
+  hasServerPassword?: boolean;
+  emailVerified?: boolean;
+  passwordUpdatedAtMs?: number | null;
+}
+
+export interface AuthMailSupportSettingsView {
+  registrationEnabled: boolean;
+  registrationClosedMessage: string;
+  requireEmailVerification: boolean;
+  gmailOnlyRegistration: boolean;
+  smtpConfigured: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpFrom: string;
+  hasSmtpPassword: boolean;
+  smtpFromEnv: boolean;
+  supportBotEnabled: boolean;
+  supportBotConfigured: boolean;
+  supportBotChatId: string;
+  supportBotFromEnv: boolean;
+  lastSupportNotifyAtMs: number | null;
+  lastSupportNotifyError: string | null;
+  updatedAtMs: number | null;
+}
+
+export interface AuthMailSupportPatch {
+  registrationEnabled?: boolean;
+  registrationClosedMessage?: string;
+  requireEmailVerification?: boolean;
+  gmailOnlyRegistration?: boolean;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpSecure?: boolean;
+  smtpUser?: string;
+  smtpPassword?: string;
+  clearSmtpPassword?: boolean;
+  smtpFrom?: string;
+  supportBotEnabled?: boolean;
+  supportBotToken?: string;
+  clearSupportBotToken?: boolean;
+  supportBotChatId?: string;
+}
+
+export interface AdminPasswordResetResult {
+  email: string;
+  displayName: string;
+  tempPassword: string;
+  emailed: boolean;
+  emailError: string | null;
 }
 
 export interface AdminWalletRecord {
@@ -164,17 +216,40 @@ export interface AdminApiItem {
   name: string;
   category: AdminApiCategory;
   endpointHost: string;
+  defaultBaseUrl: string;
+  baseUrl: string;
+  customBaseUrl: string;
   description: string;
   authMode: 'none' | 'optional_env' | 'config_file';
   envVars: string[];
   secretConfigured: boolean;
   secretStatusText: string;
+  hasStoredSecret: boolean;
+  secretMasked: string;
+  secretSource: 'admin' | 'env' | 'none';
+  accountId: string;
+  envMode: 'practice' | 'live';
+  authHeaderName: string;
   enabled: boolean;
   timeoutMs: number;
   cacheTtlSec: number;
   note: string;
   updatedAtMs: number | null;
   health: AdminApiHealth | null;
+}
+
+export interface AdminApiUpdatePatch {
+  enabled?: boolean;
+  timeoutMs?: number;
+  cacheTtlSec?: number;
+  note?: string;
+  customBaseUrl?: string;
+  resetBaseUrl?: boolean;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  accountId?: string;
+  envMode?: 'practice' | 'live';
+  authHeaderName?: string;
 }
 
 export interface AdminSavedScriptRecord {
@@ -234,12 +309,31 @@ export interface SshDeployConfigInput {
   host: string;
   port: number;
   username: string;
-  password: string;
+  password?: string;
+  useSavedPassword?: boolean;
+  saveConfig?: boolean;
+  mode?: 'install' | 'update';
+  backupToRoot?: boolean;
   appPort?: number;
   installDir?: string;
   enableSsl?: boolean;
   sslEmail?: string;
   includeCurrentData?: boolean;
+}
+
+export interface SavedSshConfigView {
+  configured: boolean;
+  domain: string;
+  includeWww: boolean;
+  host: string;
+  port: number;
+  username: string;
+  hasSavedPassword: boolean;
+  appPort: number;
+  installDir: string;
+  enableSsl: boolean;
+  sslEmail: string;
+  updatedAtMs: number | null;
 }
 
 export interface SshTestResult {
@@ -263,6 +357,7 @@ export interface SshTestResult {
 export type SshDeployStepId =
   | 'package'
   | 'connect'
+  | 'backup'
   | 'prereqs'
   | 'upload'
   | 'build'
@@ -279,6 +374,7 @@ export interface SshDeployStepState {
 
 export interface SshDeployJobStatus {
   jobId: string;
+  mode?: 'install' | 'update';
   status: 'running' | 'completed' | 'failed' | 'cancelled';
   domain: string;
   host: string;
@@ -290,6 +386,8 @@ export interface SshDeployJobStatus {
   finishedAtMs: number | null;
   siteUrl: string | null;
   sslActive: boolean;
+  backupPath?: string | null;
+  backupSizeText?: string | null;
   error: string | null;
   steps: SshDeployStepState[];
   logs: string[];

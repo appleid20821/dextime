@@ -1,5 +1,11 @@
 import type { Candle, ForexCategory, MarketPair, Ticker24h } from '../types/market.ts';
-import { isApiEnabled } from './apiRegistry.ts';
+import {
+  getApiAuthHeaders,
+  getApiBaseUrl,
+  getApiExtraConfig,
+  getApiSecret,
+  isApiEnabled,
+} from './apiRegistry.ts';
 
 export interface ForexInstrumentSpec {
   symbol: string; // Compact uppercase key, e.g. 'EURUSD', 'XAUUSD'
@@ -453,11 +459,11 @@ function getOandaConfig(): {
   streamBase: string;
   label: string;
 } {
-  const token = (process.env.OANDA_API_TOKEN || '').trim();
-  const accountId = (process.env.OANDA_ACCOUNT_ID || '').trim();
-  const rawEnv = (process.env.OANDA_ENV || 'practice').trim().toLowerCase();
-  const env: 'practice' | 'live' = rawEnv === 'live' ? 'live' : 'practice';
-  const restBase = env === 'live' ? 'https://api-fxtrade.oanda.com' : 'https://api-fxpractice.oanda.com';
+  const token = getApiSecret('oanda');
+  const extra = getApiExtraConfig('oanda');
+  const accountId = extra.accountId;
+  const env: 'practice' | 'live' = extra.envMode === 'live' ? 'live' : 'practice';
+  const restBase = getApiBaseUrl('oanda');
   const streamBase =
     env === 'live' ? 'https://stream-fxtrade.oanda.com' : 'https://stream-fxpractice.oanda.com';
   return {
@@ -473,7 +479,7 @@ function getOandaConfig(): {
 
 function getTwelveDataKey(): string {
   if (!isApiEnabled('twelvedata')) return '';
-  return (process.env.TWELVEDATA_API_KEY || '').trim();
+  return getApiSecret('twelvedata');
 }
 
 export function resolveForexSpec(rawSymbol: string): ForexInstrumentSpec | null {
@@ -810,7 +816,7 @@ async function fetchTwelveDataCandles(
   }
 
   try {
-    const url = `https://api.twelvedata.com/time_series?${params.toString()}`;
+    const url = `${getApiBaseUrl('twelvedata')}/time_series?${params.toString()}`;
     const data = await fetchJsonTimeout<TwelveDataResponse>(url, { Accept: 'application/json' }, 12_000);
     if (!Array.isArray(data.values) || data.values.length === 0) return null;
     const out: Candle[] = [];
@@ -982,7 +988,11 @@ async function fetchYahooCandles(
     params.set('range', options?.rangeOverride ?? iv.yahooRange);
   }
 
-  const hosts = ['https://query1.finance.yahoo.com', 'https://query2.finance.yahoo.com'];
+  const customYahooBase = getApiBaseUrl('yahoo_forex');
+  const hosts = Array.from(
+    new Set([customYahooBase, 'https://query1.finance.yahoo.com', 'https://query2.finance.yahoo.com'])
+  );
+  const yahooExtraHeaders = getApiAuthHeaders('yahoo_forex');
   let lastErr: Error | null = null;
 
   for (const host of hosts) {
@@ -993,6 +1003,7 @@ async function fetchYahooCandles(
         {
           'User-Agent': YAHOO_UA,
           Accept: 'application/json',
+          ...yahooExtraHeaders,
         },
         10_000
       );

@@ -21,6 +21,9 @@ import {
   TELEGRAM_TOKEN_REGEX,
   validatePublicWebhookUrl,
 } from './alertDispatch.ts';
+import { getApiSecret } from './apiRegistry.ts';
+import { hasLBankCredentials } from './lbankApi.ts';
+import { hasMexcCredentials } from './mexcApi.ts';
 import {
   clampLimitOffsetPct,
   isValidExchangePresetId,
@@ -37,14 +40,29 @@ const MAX_EVENTS_PER_OWNER = 40;
 const MUTATION_WINDOW_MS = 60_000;
 const MUTATION_MAX_PER_MIN = 45;
 
-const VALID_TIMEFRAMES = new Set<Timeframe>(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']);
+const VALID_TIMEFRAMES = new Set<Timeframe>([
+  '1s',
+  '5s',
+  '10s',
+  '15s',
+  '30s',
+  '45s',
+  '1m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '4h',
+  '1d',
+  '1w',
+]);
 const SAFE_ID_RE = /^[a-zA-Z0-9_\-]{3,96}$/;
-const SAFE_SYMBOL_RE = /^[A-Z0-9]{2,24}$/;
+const SAFE_SYMBOL_RE = /^[A-Z0-9_]{2,28}$/;
 const SAFE_CHAIN_RE = /^[a-z0-9-]{2,32}$/;
 const SAFE_ADDR_RE = /^[a-zA-Z0-9_-]{10,128}$/;
 
 export interface AlertMarketDescriptor {
-  marketType: 'cex' | 'dex' | 'forex';
+  marketType: 'cex' | 'mexc_futures' | 'dex' | 'forex';
   symbol: string;
   chainId?: string;
   pairAddress?: string;
@@ -62,7 +80,7 @@ interface StoredServerAlert {
   kind: 'price' | 'oscillator' | 'pine' | 'volume';
   pairId: string;
   pairLabel: string;
-  marketType: 'cex' | 'dex' | 'forex';
+  marketType: 'cex' | 'mexc_futures' | 'dex' | 'forex';
   symbol: string;
   chainId?: string;
   pairAddress?: string;
@@ -119,6 +137,9 @@ interface StoredServerAlert {
   lastTriggeredBarTime?: number;
   triggeredEventKeys?: string[];
   lastSignalSummary?: string;
+  lastDeliverySummary?: string;
+  lastCheckedAt?: number;
+  lastEvalError?: string;
   triggerCount: number;
 }
 
@@ -258,7 +279,13 @@ function sanitizePineBacktestSettings(
 
   return {
     initialCapital: clampNum(src.initialCapital, 10, 100_000_000, 10_000),
+    positionSizeMode: src.positionSizeMode === 'fixed_usd' ? 'fixed_usd' : 'percent',
     positionSizePct: clampNum(src.positionSizePct, 1, 100, 100),
+    positionSizeUsd: clampNum(src.positionSizeUsd, 1, 100_000_000, 1000),
+    compoundProfit: typeof src.compoundProfit === 'boolean' ? src.compoundProfit : true,
+    liquidationEnabled: Boolean(src.liquidationEnabled),
+    leverage: Math.round(clampNum(src.leverage, 1, 125, 10)),
+    marginMode: src.marginMode === 'cross' ? 'cross' : 'isolated',
     commissionPct: clampNum(src.commissionPct, 0, 5, 0.05),
     stopLossPct: clampNum(src.stopLossPct, 0, 99, 0),
     takeProfitPct: clampNum(src.takeProfitPct, 0, 1000, 0),
@@ -282,6 +309,18 @@ function sanitizePineBacktestSettings(
 
 function getTimeframeSeconds(tf: Timeframe): number {
   switch (tf) {
+    case '1s':
+      return 1;
+    case '5s':
+      return 5;
+    case '10s':
+      return 10;
+    case '15s':
+      return 15;
+    case '30s':
+      return 30;
+    case '45s':
+      return 45;
     case '1m':
       return 60;
     case '5m':
@@ -304,6 +343,7 @@ function getTimeframeSeconds(tf: Timeframe): number {
 }
 
 function getCandleCacheTtlMs(tf: Timeframe, hasPineAlerts: boolean): number {
+  if (tf.endsWith('s')) return 2_500;
   if (hasPineAlerts) {
     return tf === '1m' ? 8_000 : 15_000;
   }
@@ -319,12 +359,23 @@ function buildMarketKey(m: AlertMarketDescriptor): string {
   if (m.marketType === 'forex') {
     return `forex:${m.symbol.toUpperCase()}`;
   }
+  if (m.marketType === 'mexc_futures') {
+    return `mexc_futures:${m.symbol.toUpperCase()}`;
+  }
   return `cex:${m.symbol.toUpperCase()}`;
 }
 
-function parseSymbolFromPairId(pairId: string, fallbackSymbol?: string): string {
+function parseSymbolFromPairId(
+  pairId: string,
+  fallbackSymbol?: string,
+  marketType?: 'cex' | 'mexc_futures' | 'dex' | 'forex'
+): string {
   if (fallbackSymbol && SAFE_SYMBOL_RE.test(fallbackSymbol.toUpperCase())) {
     return fallbackSymbol.toUpperCase();
+  }
+  if (marketType === 'mexc_futures' || /^mexc_futures:/i.test(pairId)) {
+    const stripped = pairId.replace(/^mexc_futures:/i, '').replace(/[^A-Z0-9_]/gi, '').toUpperCase();
+    return SAFE_SYMBOL_RE.test(stripped) ? stripped : 'ETH_USDT';
   }
   const stripped = pairId.replace(/^(cex|forex):/i, '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
   return SAFE_SYMBOL_RE.test(stripped) ? stripped : 'ETHUSDT';
@@ -415,6 +466,7 @@ export function registerAlertEngine(
     let deliverySummary = 'ثبت در سرور ۲۴/۷';
     if (alert.channels.telegram || alert.channels.webhook || alert.channels.exchange) {
       const delivery = await deliverAlertNotifications({
+        ownerHash: alert.ownerHash,
         fromServerWorker: true,
         kind: alert.kind,
         pairLabel: alert.pairLabel,
@@ -468,17 +520,27 @@ export function registerAlertEngine(
 
       const parts: string[] = ['سرور ۲۴/۷'];
       if (alert.channels.telegram) {
-        parts.push(delivery.telegram?.ok ? 'تلگرام ✓' : 'تلگرام ✕');
+        parts.push(delivery.telegram?.ok ? 'تلگرام ✓' : `تلگرام ✕${delivery.telegram?.error ? ` (${delivery.telegram.error.slice(0, 70)})` : ''}`);
       }
       if (alert.channels.webhook) {
-        parts.push(delivery.webhook?.ok ? 'وبهوک ✓' : 'وبهوک ✕');
+        parts.push(delivery.webhook?.ok ? 'وبهوک ✓' : `وبهوک ✕${delivery.webhook?.error ? ` (${delivery.webhook.error.slice(0, 70)})` : ''}`);
       }
       if (alert.channels.exchange) {
-        const label = delivery.exchange?.preset || 'صرافی';
-        parts.push(delivery.exchange?.ok ? `${label} ✓` : `${label} ✕`);
+        const label = delivery.exchange?.preset || alert.exchangePresetId?.toUpperCase() || 'صرافی';
+        if (delivery.exchange?.ok) {
+          const detail = delivery.exchange.summaryFa ? ` (${delivery.exchange.summaryFa.slice(0, 120)})` : '';
+          parts.push(`${label} ✓${detail}`);
+        } else {
+          const errDetail = delivery.exchange?.error ? `: ${delivery.exchange.error.slice(0, 140)}` : '';
+          parts.push(`${label} ✕${errDetail}`);
+        }
+        console.log(
+          `[AlertEngine] Fired ${alert.kind} alert=${alert.id} pair=${alert.pairLabel} tf=${alert.timeframe} action=${signalAction || 'auto'} exit=${Boolean(meta?.isExit)} exchange=${label} ok=${Boolean(delivery.exchange?.ok)}${delivery.exchange?.error ? ` err="${delivery.exchange.error}"` : ''}`
+        );
       }
       deliverySummary = parts.join(' · ');
     }
+    alert.lastDeliverySummary = deliverySummary;
 
     const evt: StoredServerEvent = {
       id: `sevt_${now}_${Math.random().toString(36).slice(2, 7)}`,
@@ -593,11 +655,12 @@ export function registerAlertEngine(
         const barBoundaryCrossed =
           cachedLastBar !== undefined && now >= (cachedLastBar.time + tfSec) * 1000 + 1_500;
 
-        if (cached && now - cached.fetchedAt < ttl && !barBoundaryCrossed) {
+        const targetCandleCount = hasPineAlerts ? 1000 : 300;
+        if (cached && cached.candles.length >= Math.min(250, targetCandleCount) && now - cached.fetchedAt < ttl && !barBoundaryCrossed) {
           candles = cached.candles;
         } else {
           try {
-            const fetched = await marketBridge.fetchRecentCandles(market, timeframe, 300);
+            const fetched = await marketBridge.fetchRecentCandles(market, timeframe, targetCandleCount);
             if (fetched.length >= 40) {
               candles = fetched;
               candleCache.set(cacheKey, { fetchedAt: now, candles: fetched });
@@ -651,7 +714,7 @@ export function registerAlertEngine(
                 low: Math.min(lastBar.low, currentLivePrice),
               };
             }
-            effectiveCandles = merged.length > 300 ? merged.slice(-300) : merged;
+            effectiveCandles = merged.length > targetCandleCount ? merged.slice(-targetCandleCount) : merged;
             candleCache.set(cacheKey, {
               fetchedAt: cached?.fetchedAt ?? now,
               candles: effectiveCandles,
@@ -688,6 +751,7 @@ export function registerAlertEngine(
               await fireServerAlert(alert, ev.barClose, ev.signalSummary, ev.barTime, oscAction);
             }
           } else if (alert.kind === 'pine' && alert.pineScript && alert.pineSignal) {
+            alert.lastCheckedAt = now;
             const ev = evaluatePineAlert({
               candles: effectiveCandles,
               pineScript: alert.pineScript,
@@ -697,7 +761,18 @@ export function registerAlertEngine(
               backtestSettings: alert.pineBacktestSettings,
               livePrice: currentLivePrice,
             });
-            if (!ev || ev.error) continue;
+            if (!ev) continue;
+            if (ev.error) {
+              if (alert.lastEvalError !== ev.error) {
+                alert.lastEvalError = ev.error;
+                mutated = true;
+              }
+              continue;
+            }
+            if (alert.lastEvalError) {
+              alert.lastEvalError = undefined;
+              mutated = true;
+            }
 
             const closedBarIdx = alert.confirmOnClose
               ? effectiveCandles.length - 2
@@ -724,14 +799,26 @@ export function registerAlertEngine(
               const alreadyFired = alert.triggeredEventKeys?.includes(sig.eventKey) ?? false;
               if (alreadyFired) continue;
 
-              const isEligible = sig.isIntrabarExit
-                ? sig.barTime >= alert.lastTriggeredBarTime
-                : sig.barTime > alert.lastTriggeredBarTime;
+              // When confirmOnClose=false (live forming bar) or on intrabar exits, allow same-bar signals
+              // because triggeredEventKeys already seeds pre-existing signals and deduplicates every fired event.
+              const isEligible =
+                sig.isIntrabarExit || !alert.confirmOnClose
+                  ? sig.barTime >= alert.lastTriggeredBarTime
+                  : sig.barTime > alert.lastTriggeredBarTime;
               if (!isEligible) continue;
+
+              const activeOrderType =
+                sig.signalType === 'sell'
+                  ? normalizeExchangeOrderType(alert.exchangeSellOrderType)
+                  : normalizeExchangeOrderType(alert.exchangeBuyOrderType);
+              const execPrice =
+                activeOrderType === 'market' && currentLivePrice !== null && currentLivePrice > 0
+                  ? currentLivePrice
+                  : sig.triggerPrice;
 
               await fireServerAlert(
                 alert,
-                sig.triggerPrice,
+                execPrice,
                 sig.signalSummary,
                 sig.barTime,
                 sig.signalType,
@@ -741,7 +828,7 @@ export function registerAlertEngine(
                   closedDirection: sig.closedDirection,
                   isIntrabarExit: sig.isIntrabarExit,
                   eventKey: sig.eventKey,
-                  updateClosedBarTime: !sig.isIntrabarExit,
+                  updateClosedBarTime: !sig.isIntrabarExit && alert.confirmOnClose,
                 }
               );
             }
@@ -816,10 +903,19 @@ export function registerAlertEngine(
         lastTriggeredAt: a.lastTriggeredAt,
         lastTriggeredBarTime: a.lastTriggeredBarTime,
         lastSignalSummary: a.lastSignalSummary,
+        lastDeliverySummary: a.lastDeliverySummary,
+        lastCheckedAt: a.lastCheckedAt,
+        lastEvalError: a.lastEvalError,
         hasTelegram: Boolean(a.channels.telegram && a.telegramChatId),
         hasWebhook: Boolean(a.channels.webhook && a.webhookUrl),
-        hasExchange: Boolean(a.channels.exchange && a.exchangeWebhookUrl),
+        hasExchange: Boolean(
+          a.channels.exchange &&
+            (a.exchangeWebhookUrl || a.exchangePresetId === 'lbank' || a.exchangePresetId === 'mexc')
+        ),
         exchangePresetId: a.exchangePresetId,
+        exchangeOrderSize: a.exchangeOrderSize,
+        exchangeBuyOrderType: a.exchangeBuyOrderType,
+        exchangeSellOrderType: a.exchangeSellOrderType,
       }));
 
     const ownerEvents = events
@@ -894,15 +990,21 @@ export function registerAlertEngine(
       rawAlert.kind === 'oscillator' || rawAlert.kind === 'pine' || rawAlert.kind === 'volume'
         ? rawAlert.kind
         : 'price';
-    const marketType: 'cex' | 'dex' | 'forex' =
-      rawAlert.marketType === 'dex' ? 'dex' : rawAlert.marketType === 'forex' ? 'forex' : 'cex';
+    const marketType: 'cex' | 'mexc_futures' | 'dex' | 'forex' =
+      rawAlert.marketType === 'dex'
+        ? 'dex'
+        : rawAlert.marketType === 'forex'
+          ? 'forex'
+          : rawAlert.marketType === 'mexc_futures'
+            ? 'mexc_futures'
+            : 'cex';
     const pairId = String(rawAlert.pairId || '').trim().slice(0, 140);
     const pairLabel = String(rawAlert.pairLabel || 'ETH / USDT').trim().slice(0, 64);
     const timeframe = (VALID_TIMEFRAMES.has(rawAlert.timeframe as Timeframe)
       ? rawAlert.timeframe
       : '15m') as Timeframe;
 
-    let symbol = 'ETHUSDT';
+    let symbol = marketType === 'mexc_futures' ? 'ETH_USDT' : 'ETHUSDT';
     let chainId: string | undefined;
     let pairAddress: string | undefined;
 
@@ -915,7 +1017,11 @@ export function registerAlertEngine(
       }
       symbol = pairLabel.slice(0, 24);
     } else {
-      symbol = parseSymbolFromPairId(pairId, typeof rawAlert.symbol === 'string' ? rawAlert.symbol : undefined);
+      symbol = parseSymbolFromPairId(
+        pairId,
+        typeof rawAlert.symbol === 'string' ? rawAlert.symbol : undefined,
+        marketType
+      );
     }
 
     // Validate kind-specific parameters
@@ -979,8 +1085,8 @@ export function registerAlertEngine(
       const sig = String(rawAlert.pineSignal || 'buy_or_sell');
       pineSignal = sig === 'buy' || sig === 'sell' ? sig : 'buy_or_sell';
       pineScript = String(rawAlert.pineScript || '').trim();
-      if (!pineScript || pineScript.length > 32_768) {
-        res.status(400).json({ ok: false, error: 'کد پاین اسکریپت خالی یا بزرگ‌تر از ۳۲ کیلوبایت است.' });
+      if (!pineScript || pineScript.length > 131_072) {
+        res.status(400).json({ ok: false, error: 'کد پاین اسکریپت خالی یا بزرگ‌تر از ۱۲۸ کیلوبایت است.' });
         return;
       }
       pineName = String(rawAlert.pineName || 'استراتژی پاین').trim().slice(0, 80);
@@ -1012,7 +1118,7 @@ export function registerAlertEngine(
     let telegramChatId: string | undefined;
     if (tgEnabled) {
       const userToken = typeof body.telegram?.botToken === 'string' ? body.telegram.botToken.trim() : '';
-      const envToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+      const envToken = getApiSecret('telegram');
       const chatId = typeof body.telegram?.chatId === 'string' ? body.telegram.chatId.trim() : '';
 
       if (userToken && !TELEGRAM_TOKEN_REGEX.test(userToken)) {
@@ -1059,38 +1165,52 @@ export function registerAlertEngine(
       const ex = body.exchangeWebhook!;
       const presetId: ExchangeWebhookPresetId =
         typeof ex.presetId === 'string' && isValidExchangePresetId(ex.presetId) ? ex.presetId : 'okx';
-      const rawExUrl = typeof ex.url === 'string' ? ex.url.trim() : '';
-      const urlCheck = await validatePublicWebhookUrl(rawExUrl);
-      if (!urlCheck.ok) {
-        res.status(400).json({ ok: false, error: urlCheck.error });
-        return;
-      }
       const buyType = normalizeExchangeOrderType(ex.buyOrderType);
       const sellType = normalizeExchangeOrderType(ex.sellOrderType);
       const offsetPct = clampLimitOffsetPct(ex.limitOffsetPct ?? 0);
       const tpl = typeof ex.customTemplate === 'string' ? ex.customTemplate.trim() : '';
-      const dryRun = renderExchangeWebhookPayload(presetId, tpl, {
-        action: 'buy',
-        pairLabel,
-        symbol,
-        symbolOverride: typeof ex.symbolOverride === 'string' ? ex.symbolOverride.trim().slice(0, 48) : '',
-        price: 100,
-        timeframe,
-        strategyName: pineName || 'ETHLab',
-        signalToken: 'test_token',
-        botId: typeof ex.botId === 'string' ? ex.botId.trim().slice(0, 64) : '',
-        orderSize: typeof ex.orderSize === 'string' ? ex.orderSize.trim().slice(0, 32) : '10',
-        buyOrderType: buyType,
-        sellOrderType: sellType,
-        limitOffsetPct: offsetPct,
-      });
-      if (!dryRun.ok) {
-        res.status(400).json({ ok: false, error: dryRun.error });
-        return;
-      }
 
-      exchangePresetId = presetId;
-      exchangeWebhookUrl = urlCheck.url.toString();
+      if (presetId === 'lbank' || presetId === 'mexc') {
+        const hasCreds = presetId === 'mexc' ? hasMexcCredentials(ownerHash) : hasLBankCredentials(ownerHash);
+        if (!hasCreds) {
+          const exLabel = presetId === 'mexc' ? 'MEXC' : 'LBank';
+          res.status(400).json({
+            ok: false,
+            error: `ابتدا API Key و API Secret صرافی ${exLabel} را در بخش اتصال مستقیم ${exLabel} روی سرور ذخیره کنید.`,
+          });
+          return;
+        }
+        exchangePresetId = presetId;
+        exchangeWebhookUrl = '';
+      } else {
+        const rawExUrl = typeof ex.url === 'string' ? ex.url.trim() : '';
+        const urlCheck = await validatePublicWebhookUrl(rawExUrl);
+        if (!urlCheck.ok) {
+          res.status(400).json({ ok: false, error: urlCheck.error });
+          return;
+        }
+        const dryRun = renderExchangeWebhookPayload(presetId, tpl, {
+          action: 'buy',
+          pairLabel,
+          symbol,
+          symbolOverride: typeof ex.symbolOverride === 'string' ? ex.symbolOverride.trim().slice(0, 48) : '',
+          price: 100,
+          timeframe,
+          strategyName: pineName || 'ETHLab',
+          signalToken: 'test_token',
+          botId: typeof ex.botId === 'string' ? ex.botId.trim().slice(0, 64) : '',
+          orderSize: typeof ex.orderSize === 'string' ? ex.orderSize.trim().slice(0, 32) : '10',
+          buyOrderType: buyType,
+          sellOrderType: sellType,
+          limitOffsetPct: offsetPct,
+        });
+        if (!dryRun.ok) {
+          res.status(400).json({ ok: false, error: dryRun.error });
+          return;
+        }
+        exchangePresetId = presetId;
+        exchangeWebhookUrl = urlCheck.url.toString();
+      }
       const rawSigToken = typeof ex.signalToken === 'string' ? ex.signalToken.trim().slice(0, 256) : '';
       exchangeSignalTokenEnc = rawSigToken ? encryptSecret(rawSigToken, encKey) : undefined;
       exchangeBotId = typeof ex.botId === 'string' ? ex.botId.trim().slice(0, 64) : '';
@@ -1176,7 +1296,7 @@ export function registerAlertEngine(
     res.json({ ok: true, id: record.id });
   });
 
-  app.patch('/api/alerts/server/:id', (req, res) => {
+  app.patch('/api/alerts/server/:id', async (req, res) => {
     const ownerHash = readOwnerHash(req);
     if (!ownerHash) {
       res.status(401).json({ ok: false, error: 'شناسه مالک هشدار نامعتبر است.' });
@@ -1190,7 +1310,23 @@ export function registerAlertEngine(
       return;
     }
 
-    const body = (req.body || {}) as { active?: boolean; rearm?: boolean };
+    const body = (req.body || {}) as {
+      active?: boolean;
+      rearm?: boolean;
+      exchangeEnabled?: boolean;
+      exchangeWebhook?: {
+        presetId?: string;
+        url?: string;
+        signalToken?: string;
+        botId?: string;
+        symbolOverride?: string;
+        orderSize?: string;
+        buyOrderType?: string;
+        sellOrderType?: string;
+        limitOffsetPct?: number;
+        customTemplate?: string;
+      };
+    };
     if (typeof body.active === 'boolean') {
       found.active = body.active;
     }
@@ -1198,8 +1334,155 @@ export function registerAlertEngine(
       found.active = true;
       found.lastTriggeredAt = undefined;
     }
+    if (typeof body.exchangeEnabled === 'boolean') {
+      if (!body.exchangeEnabled) {
+        found.channels.exchange = false;
+      } else {
+        const ex = body.exchangeWebhook || {};
+        const presetId: ExchangeWebhookPresetId =
+          typeof ex.presetId === 'string' && isValidExchangePresetId(ex.presetId)
+            ? ex.presetId
+            : found.exchangePresetId ?? 'mexc';
+        if (presetId === 'mexc' || presetId === 'lbank') {
+          const hasCreds = presetId === 'mexc' ? hasMexcCredentials(ownerHash) : hasLBankCredentials(ownerHash);
+          if (!hasCreds) {
+            const exLabel = presetId === 'mexc' ? 'MEXC' : 'LBank';
+            res.status(400).json({
+              ok: false,
+              error: `ابتدا کلیدهای API صرافی ${exLabel} را روی سرور ذخیره کنید.`,
+            });
+            return;
+          }
+          found.exchangePresetId = presetId;
+          found.exchangeWebhookUrl = '';
+        } else {
+          const rawExUrl = typeof ex.url === 'string' ? ex.url.trim() : found.exchangeWebhookUrl || '';
+          const check = await validatePublicWebhookUrl(rawExUrl);
+          if (!check.ok) {
+            res.status(400).json({ ok: false, error: check.error });
+            return;
+          }
+          found.exchangePresetId = presetId;
+          found.exchangeWebhookUrl = check.url.toString();
+        }
+        const rawSig = typeof ex.signalToken === 'string' ? ex.signalToken.trim().slice(0, 256) : '';
+        if (rawSig) found.exchangeSignalTokenEnc = encryptSecret(rawSig, encKey);
+        if (typeof ex.botId === 'string') found.exchangeBotId = ex.botId.trim().slice(0, 64);
+        if (typeof ex.symbolOverride === 'string') found.exchangeSymbolOverride = ex.symbolOverride.trim().slice(0, 48);
+        if (typeof ex.orderSize === 'string') found.exchangeOrderSize = ex.orderSize.trim().slice(0, 32);
+        found.exchangeBuyOrderType = normalizeExchangeOrderType(ex.buyOrderType ?? found.exchangeBuyOrderType);
+        found.exchangeSellOrderType = normalizeExchangeOrderType(ex.sellOrderType ?? found.exchangeSellOrderType);
+        if (ex.limitOffsetPct !== undefined) found.exchangeLimitOffsetPct = clampLimitOffsetPct(ex.limitOffsetPct);
+        if (typeof ex.customTemplate === 'string') found.exchangeTemplate = ex.customTemplate.trim().slice(0, 8192);
+        found.channels.exchange = true;
+      }
+    }
     persistStore();
-    res.json({ ok: true, active: found.active });
+    res.json({
+      ok: true,
+      active: found.active,
+      hasExchange: Boolean(
+        found.channels.exchange &&
+          (found.exchangeWebhookUrl || found.exchangePresetId === 'lbank' || found.exchangePresetId === 'mexc')
+      ),
+      exchangePresetId: found.exchangePresetId,
+    });
+  });
+
+  // Trigger a single controlled test execution of an existing stored server alert through the exact same pipeline
+  app.post('/api/alerts/server/:id/test-fire', async (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkMutationRate(ip)) {
+      res.status(429).json({ ok: false, error: 'تعداد درخواست‌ها بیش از حد مجاز است.' });
+      return;
+    }
+    const ownerHash = readOwnerHash(req);
+    if (!ownerHash) {
+      res.status(401).json({ ok: false, error: 'شناسه مالک هشدار نامعتبر است.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    const found = alerts.find((a) => a.ownerHash === ownerHash && a.id === id);
+    if (!found) {
+      res.status(404).json({ ok: false, error: 'هشدار مورد نظر روی سرور یافت نشد.' });
+      return;
+    }
+
+    const body = (req.body || {}) as { action?: string; executeLive?: boolean };
+    const action: 'buy' | 'sell' = body.action === 'sell' ? 'sell' : 'buy';
+    const executeLive = Boolean(body.executeLive);
+
+    if (!found.channels.exchange) {
+      res.status(400).json({
+        ok: false,
+        error: 'ارسال خودکار به صرافی برای این آلارم خاموش است. ابتدا دکمه «صرافی خاموش» را روشن کنید.',
+      });
+      return;
+    }
+
+    const market: AlertMarketDescriptor = {
+      marketType: found.marketType,
+      symbol: found.symbol,
+      chainId: found.chainId,
+      pairAddress: found.pairAddress,
+    };
+    const livePrice =
+      (await marketBridge.fetchLivePrice(market).catch(() => null)) ??
+      (found.lastObservedPrice && found.lastObservedPrice > 0 ? found.lastObservedPrice : found.targetPrice || 100);
+
+    const exchangeSignalToken = decryptSecret(found.exchangeSignalTokenEnc, encKey);
+    const delivery = await deliverAlertNotifications({
+      ownerHash: found.ownerHash,
+      fromServerWorker: true,
+      isTest: !executeLive,
+      kind: found.kind,
+      pairLabel: found.pairLabel,
+      pairId: found.pairId,
+      marketType: found.marketType,
+      symbol: found.symbol,
+      chainId: found.chainId,
+      pairAddress: found.pairAddress,
+      timeframe: found.kind === 'price' ? undefined : found.timeframe,
+      condition: action === 'buy' ? 'crossing_up' : 'crossing_down',
+      targetPrice: found.targetPrice || livePrice,
+      triggeredPrice: livePrice,
+      signalAction: action,
+      isExit: false,
+      strategyName: found.pineName || 'ETHLab Strategy',
+      signalSummary: `${executeLive ? 'تست واقعی' : 'تست آزمایشی'} سیگنال ${action.toUpperCase()} — ${found.pineName || found.pairLabel}`,
+      message: found.message,
+      telegram: { enabled: false },
+      webhook: { enabled: false },
+      exchangeWebhook: {
+        enabled: true,
+        presetId: found.exchangePresetId ?? 'mexc',
+        url: found.exchangeWebhookUrl,
+        signalToken: exchangeSignalToken || undefined,
+        botId: found.exchangeBotId,
+        symbolOverride: found.exchangeSymbolOverride,
+        orderSize: found.exchangeOrderSize,
+        buyOrderType: found.exchangeBuyOrderType ?? 'market',
+        sellOrderType: found.exchangeSellOrderType ?? 'market',
+        limitOffsetPct: found.exchangeLimitOffsetPct ?? 0,
+        customTemplate: found.exchangeTemplate,
+      },
+    });
+
+    const exRes = delivery.exchange;
+    const label = exRes?.preset || found.exchangePresetId?.toUpperCase() || 'صرافی';
+    const summaryText = exRes?.ok
+      ? `${label} ✓${exRes.summaryFa ? ` (${exRes.summaryFa.slice(0, 140)})` : ''}`
+      : `${label} ✕${exRes?.error ? `: ${exRes.error.slice(0, 160)}` : ''}`;
+
+    found.lastDeliverySummary = `${executeLive ? 'تست واقعی' : 'تست'} · ${summaryText}`;
+    persistStore();
+
+    res.status(exRes?.ok ? 200 : 400).json({
+      ok: Boolean(exRes?.ok),
+      summaryFa: exRes?.summaryFa,
+      error: exRes?.error,
+      deliverySummary: found.lastDeliverySummary,
+    });
   });
 
   app.delete('/api/alerts/server/:id', (req, res) => {
@@ -1291,7 +1574,7 @@ export function registerAlertEngine(
         exPreset = ex.presetId;
       }
       const rawExUrl = typeof ex.url === 'string' ? ex.url.trim() : '';
-      if (rawExUrl) {
+      if (rawExUrl && exPreset !== 'lbank' && exPreset !== 'mexc') {
         const check = await validatePublicWebhookUrl(rawExUrl);
         if (!check.ok) {
           res.status(400).json({ ok: false, error: check.error });

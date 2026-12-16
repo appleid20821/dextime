@@ -2,17 +2,37 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { Express, NextFunction, Request, Response } from 'express';
+import {
+  getAuthPolicy,
+  sendAdminResetPasswordEmail,
+  sendPasswordResetOtpEmail,
+  sendRegistrationOtpEmail,
+} from './mailAndSupportStore.ts';
 
 const SESSION_COOKIE_NAME = 'ethlab_sid';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_AUTH_ATTEMPTS_PER_WINDOW = 25;
 const AUTH_RATE_WINDOW_MS = 15 * 60 * 1000;
+const REGISTER_OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const RESET_OTP_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const OTP_MAX_ATTEMPTS = 5;
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_\-]{1,128}$/;
 const SAFE_PAIR_KEY_RE = /^[a-zA-Z0-9_:\-]{1,180}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const GMAIL_RE = /^[a-z0-9](?:[a-z0-9._%+-]{0,62}[a-z0-9])?@gmail\.com$/;
+const OTP_CODE_RE = /^\d{6}$/;
 const VALID_TIMEFRAMES = new Set(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']);
 const VALID_LANGUAGES = new Set(['en', 'fa', 'ar', 'tr', 'ru', 'zh']);
+
+function isStrictGmail(email: string): boolean {
+  const norm = email.trim().toLowerCase();
+  if (!GMAIL_RE.test(norm)) return false;
+  const local = norm.split('@')[0] || '';
+  if (local.includes('..')) return false;
+  return true;
+}
 
 interface StoredUser {
   id: string;
@@ -21,8 +41,25 @@ interface StoredUser {
   language?: string;
   salt: string;
   passwordHash: string;
+  emailVerified?: boolean;
+  passwordUpdatedAtMs?: number;
   createdAtMs: number;
   updatedAtMs: number;
+}
+
+interface StoredOtpChallenge {
+  purpose: 'register' | 'reset';
+  email: string;
+  otpSalt: string;
+  otpHash: string;
+  expiresAtMs: number;
+  lastSentAtMs: number;
+  attempts: number;
+  // Pending registration fields (password is already scrypt-hashed, never plaintext!)
+  pendingDisplayName?: string;
+  pendingLanguage?: string;
+  pendingPasswordSalt?: string;
+  pendingPasswordHash?: string;
 }
 
 interface StoredSession {
@@ -187,7 +224,14 @@ export function resolveServerSessionUser(
 
 export function listRegisteredServerUsers(
   cacheDir: string
-): Array<{ id: string; email: string; displayName: string; createdAtMs: number }> {
+): Array<{
+  id: string;
+  email: string;
+  displayName: string;
+  createdAtMs: number;
+  emailVerified: boolean;
+  passwordUpdatedAtMs: number;
+}> {
   try {
     const usersFile = path.resolve(cacheDir, 'accounts', 'users.json');
     if (!fs.existsSync(usersFile)) return [];
@@ -198,10 +242,227 @@ export function listRegisteredServerUsers(
       email: u.email,
       displayName: u.displayName,
       createdAtMs: u.createdAtMs || Date.now(),
+      emailVerified: Boolean(u.emailVerified),
+      passwordUpdatedAtMs: u.passwordUpdatedAtMs || u.updatedAtMs || u.createdAtMs || Date.now(),
     }));
   } catch {
     return [];
   }
+}
+
+function hashOtpCode(code: string, salt: string): string {
+  return crypto.createHash('sha256').update(`${salt}:${code}`).digest('hex');
+}
+
+function verifyOtpCode(code: string, salt: string, expectedHex: string): boolean {
+  try {
+    const derived = Buffer.from(hashOtpCode(code, salt), 'hex');
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function loadOtpChallengesFile(cacheDir: string): StoredOtpChallenge[] {
+  const otpFile = path.resolve(cacheDir, 'accounts', 'auth-otps.json');
+  try {
+    if (!fs.existsSync(otpFile)) return [];
+    const raw = JSON.parse(fs.readFileSync(otpFile, 'utf8'));
+    const now = Date.now();
+    return Array.isArray(raw)
+      ? (raw as StoredOtpChallenge[]).filter((c) => c && typeof c.expiresAtMs === 'number' && c.expiresAtMs > now)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveOtpChallengesFile(cacheDir: string, list: StoredOtpChallenge[]): void {
+  const accountsDir = path.resolve(cacheDir, 'accounts');
+  if (!fs.existsSync(accountsDir)) fs.mkdirSync(accountsDir, { recursive: true });
+  const otpFile = path.resolve(accountsDir, 'auth-otps.json');
+  const now = Date.now();
+  const active = list.filter((c) => c.expiresAtMs > now).slice(-250);
+  const tmpPath = `${otpFile}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(active, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpPath, otpFile);
+}
+
+function generateStrongTempPassword(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%';
+  const bytes = crypto.randomBytes(12);
+  let out = '';
+  for (let i = 0; i < 12; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+
+/**
+ * Admin-triggered secure password reset:
+ * Generates (or applies) a new temporary password, stores ONLY its scrypt hash,
+ * revokes all active sessions for that account, and emails the temporary password to the user.
+ */
+export async function adminResetServerUserPassword(
+  cacheDir: string,
+  email: string,
+  customPassword?: string,
+  sendEmail = true
+): Promise<{
+  email: string;
+  displayName: string;
+  tempPassword: string;
+  emailed: boolean;
+  emailError: string | null;
+}> {
+  const normEmail = email.trim().toLowerCase();
+  if (!EMAIL_RE.test(normEmail)) {
+    throw new Error('آدرس ایمیل کاربر نامعتبر است.');
+  }
+
+  const nextPass =
+    typeof customPassword === 'string' && customPassword.trim()
+      ? customPassword.trim()
+      : generateStrongTempPassword();
+  if (nextPass.length < 6 || nextPass.length > 128) {
+    throw new Error('رمز عبور جدید باید بین ۶ تا ۱۲۸ کاراکتر باشد.');
+  }
+
+  const accountsDir = path.resolve(cacheDir, 'accounts');
+  const usersFile = path.resolve(accountsDir, 'users.json');
+  const sessionsFile = path.resolve(accountsDir, 'sessions.json');
+  fs.mkdirSync(accountsDir, { recursive: true });
+
+  let users: StoredUser[] = [];
+  if (fs.existsSync(usersFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(usersFile, 'utf8'));
+      if (Array.isArray(parsed)) users = parsed as StoredUser[];
+    } catch {
+      users = [];
+    }
+  }
+
+  const now = Date.now();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPassword(nextPass, salt);
+  let idx = users.findIndex((u) => u && u.email.toLowerCase() === normEmail);
+  let targetUser: StoredUser;
+
+  if (idx >= 0) {
+    targetUser = {
+      ...users[idx],
+      salt,
+      passwordHash,
+      passwordUpdatedAtMs: now,
+      updatedAtMs: now,
+    };
+    users[idx] = targetUser;
+  } else {
+    // Allow resetting password for a Google-only user so they can also sign in with email+password
+    targetUser = {
+      id: `usr_${crypto.randomBytes(12).toString('hex')}`,
+      email: normEmail,
+      displayName: normEmail.split('@')[0] || 'User',
+      language: 'fa',
+      salt,
+      passwordHash,
+      emailVerified: true,
+      passwordUpdatedAtMs: now,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    users.push(targetUser);
+  }
+
+  writeJsonAtomic(usersFile, users);
+
+  // Revoke all active sessions for this user
+  if (fs.existsSync(sessionsFile)) {
+    try {
+      const rawSessions = JSON.parse(fs.readFileSync(sessionsFile, 'utf8'));
+      if (Array.isArray(rawSessions)) {
+        const filtered = (rawSessions as StoredSession[]).filter((s) => s && s.userId !== targetUser.id);
+        writeJsonAtomic(sessionsFile, filtered);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  let emailed = false;
+  let emailError: string | null = null;
+  if (sendEmail) {
+    try {
+      await sendAdminResetPasswordEmail(cacheDir, {
+        to: targetUser.email,
+        displayName: targetUser.displayName,
+        tempPassword: nextPass,
+      });
+      emailed = true;
+    } catch (err) {
+      emailError = err instanceof Error ? err.message : 'ارسال ایمیل به کاربر ناموفق بود.';
+    }
+  }
+
+  return {
+    email: targetUser.email,
+    displayName: targetUser.displayName,
+    tempPassword: nextPass,
+    emailed,
+    emailError,
+  };
+}
+
+export async function adminSendUserPasswordResetCode(
+  cacheDir: string,
+  email: string
+): Promise<{ email: string; expiresInSec: number }> {
+  const normEmail = email.trim().toLowerCase();
+  if (!EMAIL_RE.test(normEmail)) {
+    throw new Error('آدرس ایمیل کاربر نامعتبر است.');
+  }
+
+  const usersFile = path.resolve(cacheDir, 'accounts', 'users.json');
+  let displayName = normEmail.split('@')[0] || 'کاربر';
+  if (fs.existsSync(usersFile)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(usersFile, 'utf8'));
+      if (Array.isArray(raw)) {
+        const found = (raw as StoredUser[]).find((u) => u && u.email.toLowerCase() === normEmail);
+        if (found?.displayName) displayName = found.displayName;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const otpSalt = crypto.randomBytes(16).toString('hex');
+  const now = Date.now();
+  const challenges = loadOtpChallengesFile(cacheDir).filter(
+    (c) => !(c.purpose === 'reset' && c.email === normEmail)
+  );
+  challenges.push({
+    purpose: 'reset',
+    email: normEmail,
+    otpSalt,
+    otpHash: hashOtpCode(code, otpSalt),
+    expiresAtMs: now + RESET_OTP_TTL_MS,
+    lastSentAtMs: now,
+    attempts: 0,
+  });
+  saveOtpChallengesFile(cacheDir, challenges);
+
+  await sendPasswordResetOtpEmail(cacheDir, {
+    to: normEmail,
+    displayName,
+    code,
+  });
+
+  return { email: normEmail, expiresInSec: Math.floor(RESET_OTP_TTL_MS / 1000) };
 }
 
 export function deleteRegisteredServerUserByEmail(cacheDir: string, email: string): boolean {
@@ -483,7 +744,393 @@ export function registerAccountRoutes(app: Express, cacheDir: string): void {
     language: typeof u.language === 'string' && VALID_LANGUAGES.has(u.language) ? u.language : 'en',
   });
 
-  // POST /api/auth/register
+  // GET /api/auth/policy (public auth policy flags for Login/Register UI)
+  app.get('/api/auth/policy', (_req: Request, res: Response) => {
+    res.json(getAuthPolicy(cacheDir));
+  });
+
+  // POST /api/auth/register/request-code (Step 1 of 2FA Gmail registration)
+  app.post('/api/auth/register/request-code', async (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    if (!checkAuthRateLimit(req)) {
+      res.status(429).json({ error: 'تعداد تلاش‌ها زیاد است. چند دقیقه بعد دوباره امتحان کنید.' });
+      return;
+    }
+
+    const policy = getAuthPolicy(cacheDir);
+    if (!policy.registrationEnabled) {
+      res.status(403).json({
+        code: 'REGISTRATION_DISABLED',
+        error: policy.registrationClosedMessage || 'ثبت‌نام کاربر جدید در حال حاضر غیرفعال است.',
+      });
+      return;
+    }
+    const body = req.body as { email?: unknown; password?: unknown; displayName?: unknown; language?: unknown };
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const rawName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
+    const language = typeof body.language === 'string' && VALID_LANGUAGES.has(body.language) ? body.language : 'fa';
+
+    if (!EMAIL_RE.test(email) || email.length > 254) {
+      res.status(400).json({ error: 'لطفاً یک آدرس ایمیل معتبر وارد کنید.' });
+      return;
+    }
+    if (policy.gmailOnlyRegistration && !isStrictGmail(email)) {
+      res.status(400).json({ error: 'ثبت‌نام فقط با آدرس جیمیل (@gmail.com) مجاز است.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'رمز عبور باید بین ۶ تا ۱۲۸ کاراکتر باشد.' });
+      return;
+    }
+
+    const users = loadUsers();
+    if (users.some((u) => u.email === email)) {
+      res.status(409).json({ error: 'این جیمیل قبلاً ثبت شده است. لطفاً از تب «ورود» وارد شوید.' });
+      return;
+    }
+
+    const now = Date.now();
+    const challenges = loadOtpChallengesFile(cacheDir);
+    const existingChallenge = challenges.find((c) => c.purpose === 'register' && c.email === email);
+    if (existingChallenge && now - existingChallenge.lastSentAtMs < OTP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - existingChallenge.lastSentAtMs)) / 1000);
+      res.status(429).json({
+        error: `کد تایید به‌تازگی ارسال شده است. لطفاً ${waitSec} ثانیه صبر کنید.`,
+        retryAfterSec: waitSec,
+      });
+      return;
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const otpSalt = crypto.randomBytes(16).toString('hex');
+    const pwSalt = crypto.randomBytes(16).toString('hex');
+    const displayName = (rawName || email.split('@')[0] || 'User').slice(0, 80);
+
+    try {
+      await sendRegistrationOtpEmail(cacheDir, {
+        to: email,
+        displayName,
+        code,
+      });
+    } catch (err) {
+      res.status(503).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'ارسال ایمیل کد تایید ناموفق بود. لطفاً با مدیر سایت تماس بگیرید.',
+      });
+      return;
+    }
+
+    const filtered = challenges.filter((c) => !(c.purpose === 'register' && c.email === email));
+    filtered.push({
+      purpose: 'register',
+      email,
+      otpSalt,
+      otpHash: hashOtpCode(code, otpSalt),
+      expiresAtMs: now + REGISTER_OTP_TTL_MS,
+      lastSentAtMs: now,
+      attempts: 0,
+      pendingDisplayName: displayName,
+      pendingLanguage: language,
+      pendingPasswordSalt: pwSalt,
+      pendingPasswordHash: hashPassword(password, pwSalt),
+    });
+    saveOtpChallengesFile(cacheDir, filtered);
+
+    res.json({
+      ok: true,
+      email,
+      expiresInSec: Math.floor(REGISTER_OTP_TTL_MS / 1000),
+      cooldownSec: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000),
+    });
+  });
+
+  // POST /api/auth/register/verify-code (Step 2 of 2FA Gmail registration)
+  app.post('/api/auth/register/verify-code', (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    if (!checkAuthRateLimit(req)) {
+      res.status(429).json({ error: 'تعداد تلاش‌ها زیاد است. چند دقیقه بعد دوباره امتحان کنید.' });
+      return;
+    }
+
+    const policy = getAuthPolicy(cacheDir);
+    if (!policy.registrationEnabled) {
+      res.status(403).json({
+        code: 'REGISTRATION_DISABLED',
+        error: policy.registrationClosedMessage || 'ثبت‌نام کاربر جدید در حال حاضر غیرفعال است.',
+      });
+      return;
+    }
+
+    const body = req.body as { email?: unknown; code?: unknown };
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
+
+    if (!EMAIL_RE.test(email) || !OTP_CODE_RE.test(code)) {
+      res.status(400).json({ error: 'لطفاً کد تایید ۶ رقمی ارسال‌شده به جیمیل را به‌درستی وارد کنید.' });
+      return;
+    }
+
+    const challenges = loadOtpChallengesFile(cacheDir);
+    const idx = challenges.findIndex((c) => c.purpose === 'register' && c.email === email);
+    if (idx === -1) {
+      res.status(400).json({ error: 'کد تایید منقضی شده یا یافت نشد. لطفاً دوباره درخواست کد دهید.' });
+      return;
+    }
+
+    const ch = challenges[idx];
+    if (ch.attempts >= OTP_MAX_ATTEMPTS) {
+      challenges.splice(idx, 1);
+      saveOtpChallengesFile(cacheDir, challenges);
+      res.status(429).json({ error: 'تعداد تلاش‌های اشتباه بیش از حد مجاز بود. لطفاً کد جدید درخواست کنید.' });
+      return;
+    }
+
+    if (!verifyOtpCode(code, ch.otpSalt, ch.otpHash)) {
+      ch.attempts += 1;
+      saveOtpChallengesFile(cacheDir, challenges);
+      const left = Math.max(0, OTP_MAX_ATTEMPTS - ch.attempts);
+      res.status(400).json({
+        error: left > 0
+          ? `کد تایید اشتباه است (${left} تلاش باقی‌مانده).`
+          : 'کد تایید اشتباه است. لطفاً کد جدید درخواست کنید.',
+      });
+      return;
+    }
+
+    if (!ch.pendingPasswordSalt || !ch.pendingPasswordHash) {
+      challenges.splice(idx, 1);
+      saveOtpChallengesFile(cacheDir, challenges);
+      res.status(400).json({ error: 'اطلاعات ثبت‌نام ناقص است. لطفاً دوباره تلاش کنید.' });
+      return;
+    }
+
+    const users = loadUsers();
+    if (users.some((u) => u.email === email)) {
+      challenges.splice(idx, 1);
+      saveOtpChallengesFile(cacheDir, challenges);
+      res.status(409).json({ error: 'این جیمیل قبلاً ثبت شده است. لطفاً وارد شوید.' });
+      return;
+    }
+
+    const now = Date.now();
+    const newUser: StoredUser = {
+      id: `usr_${crypto.randomBytes(12).toString('hex')}`,
+      email,
+      displayName: (ch.pendingDisplayName || email.split('@')[0] || 'User').slice(0, 80),
+      language: ch.pendingLanguage && VALID_LANGUAGES.has(ch.pendingLanguage) ? ch.pendingLanguage : 'fa',
+      salt: ch.pendingPasswordSalt,
+      passwordHash: ch.pendingPasswordHash,
+      emailVerified: true,
+      passwordUpdatedAtMs: now,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+
+    users.push(newUser);
+    saveUsers(users);
+
+    challenges.splice(idx, 1);
+    saveOtpChallengesFile(cacheDir, challenges);
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const sessions = loadSessions();
+    sessions.push({
+      tokenHash: hashToken(rawToken),
+      userId: newUser.id,
+      expiresAtMs: now + SESSION_TTL_MS,
+    });
+    saveSessions(sessions);
+    setSessionCookie(req, res, rawToken);
+
+    res.status(201).json({ user: toPublicUser(newUser) });
+  });
+
+  // POST /api/auth/password-reset/request-code
+  app.post('/api/auth/password-reset/request-code', async (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    if (!checkAuthRateLimit(req)) {
+      res.status(429).json({ error: 'تعداد تلاش‌ها زیاد است. چند دقیقه بعد دوباره امتحان کنید.' });
+      return;
+    }
+
+    const body = req.body as { email?: unknown };
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (!EMAIL_RE.test(email) || email.length > 254) {
+      res.status(400).json({ error: 'لطفاً آدرس جیمیل حساب خود را به‌درستی وارد کنید.' });
+      return;
+    }
+
+    const policy = getAuthPolicy(cacheDir);
+    if (!policy.smtpConfigured) {
+      res.status(503).json({
+        error: 'سرویس ارسال ایمیل هنوز فعال نشده است. لطفاً از دکمه «پیام به مدیر» برای بازیابی رمز کمک بگیرید.',
+      });
+      return;
+    }
+
+    const users = loadUsers();
+    const user = users.find((u) => u.email === email);
+    const now = Date.now();
+
+    if (user) {
+      const challenges = loadOtpChallengesFile(cacheDir);
+      const existing = challenges.find((c) => c.purpose === 'reset' && c.email === email);
+      if (existing && now - existing.lastSentAtMs < OTP_RESEND_COOLDOWN_MS) {
+        const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - existing.lastSentAtMs)) / 1000);
+        res.status(429).json({
+          error: `کد بازیابی به‌تازگی ارسال شده است. لطفاً ${waitSec} ثانیه صبر کنید.`,
+          retryAfterSec: waitSec,
+        });
+        return;
+      }
+
+      const code = String(crypto.randomInt(100000, 1000000));
+      const otpSalt = crypto.randomBytes(16).toString('hex');
+      try {
+        await sendPasswordResetOtpEmail(cacheDir, {
+          to: user.email,
+          displayName: user.displayName,
+          code,
+        });
+      } catch (err) {
+        res.status(503).json({
+          error: err instanceof Error ? err.message : 'ارسال ایمیل بازیابی ناموفق بود.',
+        });
+        return;
+      }
+
+      const filtered = challenges.filter((c) => !(c.purpose === 'reset' && c.email === email));
+      filtered.push({
+        purpose: 'reset',
+        email,
+        otpSalt,
+        otpHash: hashOtpCode(code, otpSalt),
+        expiresAtMs: now + RESET_OTP_TTL_MS,
+        lastSentAtMs: now,
+        attempts: 0,
+      });
+      saveOtpChallengesFile(cacheDir, filtered);
+    }
+
+    // Uniform response to prevent account enumeration
+    res.json({
+      ok: true,
+      message: 'اگر این جیمیل در سیستم ثبت شده باشد، کد بازیابی ۶ رقمی به آن ارسال شد.',
+      cooldownSec: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000),
+    });
+  });
+
+  // POST /api/auth/password-reset/confirm
+  app.post('/api/auth/password-reset/confirm', (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    if (!checkAuthRateLimit(req)) {
+      res.status(429).json({ error: 'تعداد تلاش‌ها زیاد است. چند دقیقه بعد دوباره امتحان کنید.' });
+      return;
+    }
+
+    const body = req.body as { email?: unknown; code?: unknown; newPassword?: unknown };
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+    if (!EMAIL_RE.test(email) || !OTP_CODE_RE.test(code)) {
+      res.status(400).json({ error: 'لطفاً جیمیل و کد تایید ۶ رقمی را به‌درستی وارد کنید.' });
+      return;
+    }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      res.status(400).json({ error: 'رمز عبور جدید باید بین ۶ تا ۱۲۸ کاراکتر باشد.' });
+      return;
+    }
+
+    const challenges = loadOtpChallengesFile(cacheDir);
+    const idx = challenges.findIndex((c) => c.purpose === 'reset' && c.email === email);
+    if (idx === -1) {
+      res.status(400).json({ error: 'کد بازیابی نامعتبر یا منقضی شده است.' });
+      return;
+    }
+
+    const ch = challenges[idx];
+    if (ch.attempts >= OTP_MAX_ATTEMPTS) {
+      challenges.splice(idx, 1);
+      saveOtpChallengesFile(cacheDir, challenges);
+      res.status(429).json({ error: 'تعداد تلاش‌های اشتباه زیاد بود. لطفاً کد بازیابی جدید دریافت کنید.' });
+      return;
+    }
+
+    if (!verifyOtpCode(code, ch.otpSalt, ch.otpHash)) {
+      ch.attempts += 1;
+      saveOtpChallengesFile(cacheDir, challenges);
+      res.status(400).json({ error: 'کد بازیابی واردشده اشتباه است.' });
+      return;
+    }
+
+    const users = loadUsers();
+    const userIdx = users.findIndex((u) => u.email === email);
+    const now = Date.now();
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashPassword(newPassword, salt);
+
+    let updatedUser: StoredUser;
+    if (userIdx >= 0) {
+      updatedUser = {
+        ...users[userIdx],
+        salt,
+        passwordHash,
+        emailVerified: true,
+        passwordUpdatedAtMs: now,
+        updatedAtMs: now,
+      };
+      users[userIdx] = updatedUser;
+    } else {
+      updatedUser = {
+        id: `usr_${crypto.randomBytes(12).toString('hex')}`,
+        email,
+        displayName: email.split('@')[0] || 'User',
+        language: 'fa',
+        salt,
+        passwordHash,
+        emailVerified: true,
+        passwordUpdatedAtMs: now,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      users.push(updatedUser);
+    }
+
+    saveUsers(users);
+    challenges.splice(idx, 1);
+    saveOtpChallengesFile(cacheDir, challenges);
+
+    // Revoke old sessions and issue a fresh session
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const sessions = loadSessions().filter((s) => s.userId !== updatedUser.id);
+    sessions.push({
+      tokenHash: hashToken(rawToken),
+      userId: updatedUser.id,
+      expiresAtMs: now + SESSION_TTL_MS,
+    });
+    saveSessions(sessions);
+    setSessionCookie(req, res, rawToken);
+
+    res.json({ ok: true, user: toPublicUser(updatedUser) });
+  });
+
+  // POST /api/auth/register (direct registration when 2FA email verification is disabled by admin)
   app.post('/api/auth/register', (req: Request, res: Response) => {
     if (!verifyMutationCsrf(req)) {
       res.status(403).json({ error: 'درخواست نامعتبر است.' });
@@ -494,6 +1141,22 @@ export function registerAccountRoutes(app: Express, cacheDir: string): void {
       return;
     }
 
+    const policy = getAuthPolicy(cacheDir);
+    if (!policy.registrationEnabled) {
+      res.status(403).json({
+        code: 'REGISTRATION_DISABLED',
+        error: policy.registrationClosedMessage || 'ثبت‌نام کاربر جدید در حال حاضر غیرفعال است.',
+      });
+      return;
+    }
+    if (policy.requireEmailVerification) {
+      res.status(400).json({
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'تایید ۲ مرحله‌ای ایمیل فعال است. لطفاً ابتدا کد تایید ۶ رقمی را به جیمیل خود ارسال و تایید کنید.',
+      });
+      return;
+    }
+
     const body = req.body as { email?: unknown; password?: unknown; displayName?: unknown; language?: unknown };
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const password = typeof body.password === 'string' ? body.password : '';
@@ -501,7 +1164,11 @@ export function registerAccountRoutes(app: Express, cacheDir: string): void {
     const language = typeof body.language === 'string' && VALID_LANGUAGES.has(body.language) ? body.language : 'en';
 
     if (!EMAIL_RE.test(email) || email.length > 254) {
-      res.status(400).json({ error: 'لطفاً یک آدرس جیمیل / ایمیل معتبر وارد کنید.' });
+      res.status(400).json({ error: 'لطفاً یک آدرس جیمیل معتبر وارد کنید.' });
+      return;
+    }
+    if (policy.gmailOnlyRegistration && !isStrictGmail(email)) {
+      res.status(400).json({ error: 'ثبت‌نام فقط با آدرس جیمیل (@gmail.com) مجاز است.' });
       return;
     }
     if (password.length < 6 || password.length > 128) {
@@ -524,6 +1191,8 @@ export function registerAccountRoutes(app: Express, cacheDir: string): void {
       language,
       salt,
       passwordHash: hashPassword(password, salt),
+      emailVerified: false,
+      passwordUpdatedAtMs: now,
       createdAtMs: now,
       updatedAtMs: now,
     };

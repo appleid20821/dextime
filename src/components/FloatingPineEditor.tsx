@@ -19,6 +19,7 @@ import type { LivePineIndicatorSession } from './StrategyPanel';
 import { STRATEGY_PRESETS } from '../lib/presets';
 import { VipBadge } from './VipBadge';
 import type { PineCatalogScript } from '../types/access';
+import { PineCodeEditor } from './PineCodeEditor';
 
 const OPACITY_STORAGE_KEY = 'ethlab_floating_pine_opacity_v1';
 
@@ -105,7 +106,6 @@ export function FloatingPineEditor({
   onSelectCatalogScript,
 }: FloatingPineEditorProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const lineGutterRef = useRef<HTMLDivElement | null>(null);
 
   const [bgOpacity, setBgOpacity] = useState<number>(() => readSavedOpacity());
   const [minimized, setMinimized] = useState(false);
@@ -154,7 +154,7 @@ export function FloatingPineEditor({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.defaultPrevented) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -210,7 +210,6 @@ export function FloatingPineEditor({
 
   const isIndicatorMode = Boolean(editingIndicator);
   const editorCode = editingIndicator ? editingIndicator.code : script;
-  const lineCount = useMemo(() => Math.max(14, editorCode.split('\n').length), [editorCode]);
   const activeError = isIndicatorMode ? editingIndicator?.error ?? null : liveStrategyError;
 
   const activeStrategyLabel = useMemo(() => {
@@ -476,68 +475,27 @@ export function FloatingPineEditor({
             </div>
           )}
 
-          {/* Translucent Monospace Code Editor */}
+          {/* Translucent Smart Pine Script Code Editor (inline error markers + autocomplete) */}
           <div
-            dir="ltr"
             style={{ backgroundColor: editorBg }}
             className="flex flex-1 min-h-0 overflow-hidden"
           >
-            <div
-              ref={lineGutterRef}
-              aria-hidden="true"
-              className="select-none overflow-hidden py-3 px-2.5 text-right font-mono-num text-[11px] leading-5 text-slate-400 dark:text-slate-500 border-r border-slate-200/70 dark:border-[#1E2A40] shrink-0"
-            >
-              {Array.from({ length: lineCount }, (_, idx) => (
-                <div key={idx}>{idx + 1}</div>
-              ))}
-            </div>
-
-            <textarea
+            <PineCodeEditor
               value={editorCode}
-              disabled={!isStrategyEditable}
-              onScroll={(e) => {
-                if (lineGutterRef.current) {
-                  lineGutterRef.current.scrollTop = e.currentTarget.scrollTop;
-                }
-              }}
-              onChange={(e) => {
+              onChange={(nextVal) => {
                 if (isIndicatorMode) {
-                  onChangeIndicatorPineCode(e.target.value);
+                  onChangeIndicatorPineCode(nextVal);
                 } else if (!isGuestLocked) {
-                  onScriptChange(e.target.value);
+                  onScriptChange(nextVal);
                 }
               }}
-              onKeyDown={(e) => {
-                if (!isStrategyEditable) return;
-                if (e.key === 'Tab') {
-                  e.preventDefault();
-                  const el = e.currentTarget;
-                  const start = el.selectionStart;
-                  const end = el.selectionEnd;
-                  const nextVal = editorCode.slice(0, start) + '    ' + editorCode.slice(end);
-                  if (isIndicatorMode) {
-                    onChangeIndicatorPineCode(nextVal);
-                  } else {
-                    onScriptChange(nextVal);
-                  }
-                  window.requestAnimationFrame(() => {
-                    el.selectionStart = el.selectionEnd = start + 4;
-                  });
-                  return;
-                }
-                if (!isIndicatorMode && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                  e.preventDefault();
-                  onRunBacktest();
-                  return;
-                }
-                if (!isIndicatorMode && onSaveQuick && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-                  e.preventDefault();
-                  onSaveQuick();
-                }
-              }}
-              spellCheck={false}
-              aria-label="کد پاین‌اسکریپت در پنجره شناور"
-              className="w-full h-full py-3 px-3 bg-transparent font-mono-num text-xs leading-5 text-slate-900 dark:text-slate-100 focus:outline-none resize-none disabled:opacity-55 disabled:cursor-not-allowed"
+              disabled={!isStrategyEditable}
+              externalError={activeError}
+              compact
+              minHeightClass="min-h-0 h-full"
+              ariaLabel="کد پاین‌اسکریپت در پنجره شناور"
+              onRunShortcut={!isIndicatorMode ? onRunBacktest : undefined}
+              onSaveShortcut={!isIndicatorMode && onSaveQuick ? onSaveQuick : undefined}
             />
           </div>
 

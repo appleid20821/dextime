@@ -4,11 +4,13 @@ import fs from 'fs';
 import type { IncomingMessage, Server as HttpServer } from 'http';
 import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
+import { notifyAdminSupportTelegram } from './mailAndSupportStore.ts';
 import type {
   ChatBootstrapPayload,
   ChatDirectoryUser,
   ChatDmThread,
   ChatFileMeta,
+  ChatGuestSupportThread,
   ChatHistoryEntry,
   ChatMessage,
   ChatModerationState,
@@ -18,12 +20,16 @@ import type {
 } from '../types/chat.ts';
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const MAX_MESSAGE_LEN = 1200;
 const MAX_HISTORY_ENTRIES = 5000;
 const MAX_MESSAGES_PER_CHANNEL = 600;
 const MAX_ADMIN_FILE_BYTES = 10 * 1024 * 1024; // 10 MB max per admin file
 const SAFE_FILE_ID_RE = /^cf_[a-f0-9]{24}$/;
+const SAFE_GUEST_ID_RE = /^g_[a-f0-9]{16}$/;
+const GUEST_SUPPORT_COOKIE_NAME = 'ethlab_guest_sid';
+const GUEST_WS_TICKET_TTL_MS = 5 * 60 * 1000;
 
 const VALID_GIFT_IDS = new Set([
   'crown_gold',
@@ -108,11 +114,22 @@ export interface ChatAccessBridge {
   isEmailOrWalletAdmin: (identifier: string) => boolean;
 }
 
+interface StoredGuestSupportThread {
+  id: string; // support:<guestId>
+  guestId: string;
+  guestName: string;
+  tokenHash: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  unreadForAdmin: number;
+}
+
 interface PersistedChatState {
   version: 1;
   rooms: ChatRoom[];
   messages: ChatMessage[];
   dmThreads: Record<string, { id: string; participants: string[]; isAdminToAdmin: boolean; createdAtMs: number }>;
+  guestSupportThreads: Record<string, StoredGuestSupportThread>;
   moderation: Record<string, ChatModerationState>;
   adminFiles: Record<string, ChatFileMeta>;
   history: ChatHistoryEntry[];
@@ -125,7 +142,68 @@ interface ConnectedChatSocket {
   role: ChatRole;
   isAdmin: boolean;
   stealth: boolean;
+  guestSupportId?: string;
   connectedAtMs: number;
+}
+
+function hashGuestToken(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+function parseCookiesHeader(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function isRequestHttpsChat(req: Request): boolean {
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return req.secure || fwdProto === 'https';
+}
+
+function setGuestSupportCookie(req: Request, res: Response, rawToken: string): void {
+  const maxAgeSec = Math.floor(THIRTY_DAYS_MS / 1000);
+  const parts = [
+    `${GUEST_SUPPORT_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+  ];
+  if (isRequestHttpsChat(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function parseSupportGuestId(channelId: string): string | null {
+  if (!channelId.startsWith('support:')) return null;
+  const gid = channelId.slice('support:'.length).trim();
+  return SAFE_GUEST_ID_RE.test(gid) ? gid : null;
+}
+
+function sanitizeGuestName(raw: unknown, fallbackSuffix: string): string {
+  const clean = typeof raw === 'string'
+    ? raw.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
+    : '';
+  return clean || `کاربر مهمان #${fallbackSuffix}`;
 }
 
 function verifyMutationCsrf(req: Request): boolean {
@@ -213,6 +291,10 @@ export function registerChatSystem(
           rooms: parsedRooms.length > 0 ? parsedRooms : DEFAULT_CHAT_ROOMS.map((r) => ({ ...r })),
           messages: Array.isArray(parsed.messages) ? parsed.messages : [],
           dmThreads: parsed.dmThreads && typeof parsed.dmThreads === 'object' ? parsed.dmThreads : {},
+          guestSupportThreads:
+            parsed.guestSupportThreads && typeof parsed.guestSupportThreads === 'object'
+              ? parsed.guestSupportThreads
+              : {},
           moderation: parsed.moderation && typeof parsed.moderation === 'object' ? parsed.moderation : {},
           adminFiles: parsed.adminFiles && typeof parsed.adminFiles === 'object' ? parsed.adminFiles : {},
           history: Array.isArray(parsed.history) ? parsed.history : [],
@@ -226,6 +308,7 @@ export function registerChatSystem(
       rooms: DEFAULT_CHAT_ROOMS.map((r) => ({ ...r })),
       messages: [],
       dmThreads: {},
+      guestSupportThreads: {},
       moderation: {},
       adminFiles: {},
       history: [],
@@ -295,6 +378,11 @@ export function registerChatSystem(
     if (room) return room.name;
     const dmPair = parseDmParticipants(channelId);
     if (dmPair) return `پیام خصوصی (${dmPair[0]} ↔ ${dmPair[1]})`;
+    const supportGid = parseSupportGuestId(channelId);
+    if (supportGid) {
+      const th = state.guestSupportThreads[supportGid];
+      return `پشتیبانی مهمان (${th?.guestName || supportGid})`;
+    }
     return channelId;
   };
 
@@ -305,7 +393,7 @@ export function registerChatSystem(
     if (!user.authenticated) return false;
     if (!accessBridge.isChatMenuEnabled() && !user.isAdmin) return false;
     if (!user.isAdmin && accessBridge.isFeatureVip('chat_room') && user.role !== 'vip') return false;
-    if (user.isAdmin) return true; // Admins silently access ALL rooms & ALL DMs
+    if (user.isAdmin) return true; // Admins silently access ALL rooms, DMs & guest support threads
     if (isUserKicked(user.email)) return false;
 
     const room = getRoomById(channelId);
@@ -326,7 +414,7 @@ export function registerChatSystem(
   const canUserWriteChannel = (
     user: { authenticated: boolean; email: string; role: ChatRole; isAdmin: boolean },
     channelId: string
-  ): { ok: true; isPermanent: boolean; isAdminToAdmin: boolean; channelType: 'room' | 'dm' } | { ok: false; error: string; status: number } => {
+  ): { ok: true; isPermanent: boolean; isAdminToAdmin: boolean; channelType: 'room' | 'dm' | 'support' } | { ok: false; error: string; status: number } => {
     if (!user.authenticated) {
       return { ok: false, error: 'برای ارسال پیام ابتدا وارد حساب کاربری خود شوید.', status: 401 };
     }
@@ -402,17 +490,109 @@ export function registerChatSystem(
       };
     }
 
+    const supportGuestId = parseSupportGuestId(channelId);
+    if (supportGuestId) {
+      if (!user.isAdmin) {
+        return { ok: false, error: 'فقط مدیران سایت مجاز به پاسخ در اتاق پشتیبانی مهمان‌ها هستند.', status: 403 };
+      }
+      if (!state.guestSupportThreads[supportGuestId]) {
+        return { ok: false, error: 'گفت‌وگوی پشتیبانی مورد نظر یافت نشد.', status: 404 };
+      }
+      return {
+        ok: true,
+        isPermanent: false,
+        isAdminToAdmin: false,
+        channelType: 'support',
+      };
+    }
+
     return { ok: false, error: 'کانال یا اتاق چت مورد نظر یافت نشد.', status: 404 };
   };
 
   // ---------------- WebSocket Real-Time Hub ----------------
   const clients = new Set<ConnectedChatSocket>();
+  const guestWsTickets = new Map<string, { guestId: string; expiresAtMs: number }>();
+  const guestRateBuckets = new Map<string, { count: number; resetAtMs: number }>();
   const wss = new WebSocketServer({ noServer: true });
+
+  const checkGuestRateLimit = (bucketKey: string, maxRequests: number, windowMs: number): boolean => {
+    const now = Date.now();
+    if (guestRateBuckets.size > 2000) {
+      for (const [k, v] of guestRateBuckets.entries()) {
+        if (v.resetAtMs <= now) guestRateBuckets.delete(k);
+      }
+    }
+    const existing = guestRateBuckets.get(bucketKey);
+    if (!existing || existing.resetAtMs <= now) {
+      guestRateBuckets.set(bucketKey, { count: 1, resetAtMs: now + windowMs });
+      return true;
+    }
+    if (existing.count >= maxRequests) return false;
+    existing.count += 1;
+    return true;
+  };
+
+  const issueGuestWsTicket = (guestId: string): string => {
+    const now = Date.now();
+    if (guestWsTickets.size > 1000) {
+      for (const [k, v] of guestWsTickets.entries()) {
+        if (v.expiresAtMs <= now) guestWsTickets.delete(k);
+      }
+    }
+    const ticket = crypto.randomBytes(24).toString('hex');
+    guestWsTickets.set(ticket, { guestId, expiresAtMs: now + GUEST_WS_TICKET_TTL_MS });
+    return ticket;
+  };
+
+  const resolveGuestThreadFromCookieHeader = (cookieHeader: string | undefined): StoredGuestSupportThread | null => {
+    const cookies = parseCookiesHeader(cookieHeader);
+    const rawToken = cookies[GUEST_SUPPORT_COOKIE_NAME];
+    if (!rawToken || rawToken.length < 32) return null;
+    const tokenHash = hashGuestToken(rawToken);
+    for (const th of Object.values(state.guestSupportThreads)) {
+      if (th && th.tokenHash === tokenHash) {
+        return th;
+      }
+    }
+    return null;
+  };
+
+  const isGuestSupportOnline = (guestId: string): boolean => {
+    for (const c of clients) {
+      if (c.ws.readyState === WebSocket.OPEN && c.guestSupportId === guestId) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const buildSupportThreadsList = (): ChatGuestSupportThread[] => {
+    pruneExpiredMessages();
+    const list: ChatGuestSupportThread[] = [];
+    for (const th of Object.values(state.guestSupportThreads)) {
+      const msgs = state.messages.filter((m) => m.channelId === th.id);
+      const last = msgs[msgs.length - 1];
+      list.push({
+        id: th.id,
+        guestId: th.guestId,
+        guestName: th.guestName,
+        createdAtMs: th.createdAtMs,
+        lastMessageAtMs: last?.createdAtMs || th.updatedAtMs || th.createdAtMs,
+        lastMessagePreview: last ? last.text.slice(0, 80) : 'گفت‌وگوی جدید پشتیبانی',
+        messageCount: msgs.length,
+        unreadForAdmin: th.unreadForAdmin || 0,
+        guestOnline: isGuestSupportOnline(th.guestId),
+      });
+    }
+    list.sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs);
+    return list;
+  };
 
   const buildPublicOnlineList = (): ChatOnlineUser[] => {
     const byEmail = new Map<string, ChatOnlineUser>();
     for (const c of clients) {
       if (c.ws.readyState !== WebSocket.OPEN) continue;
+      if (c.guestSupportId) continue; // Guests do not appear in public member online list
       // Admins in stealth mode NEVER appear in public online list!
       if (c.isAdmin && c.stealth) continue;
       byEmail.set(c.email, {
@@ -428,7 +608,7 @@ export function registerChatSystem(
     const onlineUsers = buildPublicOnlineList();
     const payload = JSON.stringify({ type: 'chat:presence', onlineUsers });
     for (const c of clients) {
-      if (c.ws.readyState === WebSocket.OPEN) {
+      if (c.ws.readyState === WebSocket.OPEN && !c.guestSupportId) {
         c.ws.send(payload);
       }
     }
@@ -436,8 +616,20 @@ export function registerChatSystem(
 
   const broadcastMessage = (msg: ChatMessage) => {
     const payload = JSON.stringify({ type: 'chat:message', message: msg });
+    const supportGuestId = parseSupportGuestId(msg.channelId);
+    if (supportGuestId) {
+      // Strictly isolated: only Admins and the exact owning Guest receive this support message
+      for (const c of clients) {
+        if (c.ws.readyState !== WebSocket.OPEN) continue;
+        if (c.isAdmin || c.guestSupportId === supportGuestId) {
+          c.ws.send(payload);
+        }
+      }
+      return;
+    }
+
     for (const c of clients) {
-      if (c.ws.readyState !== WebSocket.OPEN) continue;
+      if (c.ws.readyState !== WebSocket.OPEN || c.guestSupportId) continue;
       if (
         canUserReadChannel(
           { authenticated: true, email: c.email, role: c.role, isAdmin: c.isAdmin },
@@ -458,11 +650,18 @@ export function registerChatSystem(
     }
   };
 
+  const broadcastSupportThreadsUpdated = () => {
+    broadcastToAdmins({
+      type: 'chat:support_threads_updated',
+      supportThreads: buildSupportThreadsList(),
+    });
+  };
+
   const notifyUserSockets = (targetEmail: string, event: Record<string, unknown>) => {
     const norm = targetEmail.toLowerCase();
     const payload = JSON.stringify(event);
     for (const c of clients) {
-      if (c.ws.readyState === WebSocket.OPEN && c.email === norm) {
+      if (c.ws.readyState === WebSocket.OPEN && !c.guestSupportId && c.email === norm) {
         c.ws.send(payload);
       }
     }
@@ -470,7 +669,7 @@ export function registerChatSystem(
 
   const broadcastRoomsUpdated = (deletedRoomId?: string) => {
     for (const c of clients) {
-      if (c.ws.readyState !== WebSocket.OPEN) continue;
+      if (c.ws.readyState !== WebSocket.OPEN || c.guestSupportId) continue;
       c.ws.send(
         JSON.stringify({
           type: 'chat:rooms_updated',
@@ -481,7 +680,8 @@ export function registerChatSystem(
     }
   };
 
-  // Disconnect non-admin chat sockets immediately if Admin switches Chat Room OFF
+  // Disconnect non-admin member chat sockets immediately if Admin switches Chat Room OFF
+  // (Guest support sockets stay connected so users can always contact Admin)
   accessBridge.onChatMenuEnabledChange((enabled) => {
     if (!enabled) {
       const payload = JSON.stringify({
@@ -489,6 +689,7 @@ export function registerChatSystem(
         error: 'چت روم توسط مدیر سایت غیرفعال شد.',
       });
       for (const c of Array.from(clients)) {
+        if (c.guestSupportId) continue;
         if (c.ws.readyState === WebSocket.OPEN) {
           c.ws.send(payload);
           if (!c.isAdmin) {
@@ -531,6 +732,7 @@ export function registerChatSystem(
         const data = JSON.parse(text) as {
           type?: string;
           token?: string;
+          wsTicket?: string;
           walletAddress?: string;
           stealth?: boolean;
         };
@@ -580,6 +782,46 @@ export function registerChatSystem(
             })
           );
           broadcastPresence();
+        } else if (data.type === 'auth_guest') {
+          clearTimeout(authTimeout);
+          let thread: StoredGuestSupportThread | null = null;
+          if (typeof data.wsTicket === 'string' && data.wsTicket.trim()) {
+            const rec = guestWsTickets.get(data.wsTicket.trim());
+            if (rec && rec.expiresAtMs > Date.now()) {
+              thread = state.guestSupportThreads[rec.guestId] || null;
+            }
+          }
+          if (!thread) {
+            thread = resolveGuestThreadFromCookieHeader(req.headers.cookie);
+          }
+          if (!thread) {
+            ws.send(JSON.stringify({ type: 'chat:auth_error', error: 'نشست گفت‌وگوی پشتیبانی یافت نشد.' }));
+            ws.close(4003, 'Guest session not found');
+            return;
+          }
+          if (clientRec) {
+            clients.delete(clientRec);
+          }
+          clientRec = {
+            ws,
+            email: `guest:${thread.guestId}`,
+            displayName: thread.guestName,
+            role: 'guest',
+            isAdmin: false,
+            stealth: true,
+            guestSupportId: thread.guestId,
+            connectedAtMs: Date.now(),
+          };
+          clients.add(clientRec);
+          ws.send(
+            JSON.stringify({
+              type: 'chat:guest_ready',
+              channelId: thread.id,
+              guestId: thread.guestId,
+              guestName: thread.guestName,
+            })
+          );
+          broadcastSupportThreadsUpdated();
         } else if (data.type === 'set_stealth' && clientRec && clientRec.isAdmin) {
           clientRec.stealth = Boolean(data.stealth);
           ws.send(JSON.stringify({ type: 'chat:stealth_updated', stealth: clientRec.stealth }));
@@ -595,16 +837,26 @@ export function registerChatSystem(
     ws.on('close', () => {
       clearTimeout(authTimeout);
       if (clientRec) {
+        const wasGuest = Boolean(clientRec.guestSupportId);
         clients.delete(clientRec);
-        broadcastPresence();
+        if (wasGuest) {
+          broadcastSupportThreadsUpdated();
+        } else {
+          broadcastPresence();
+        }
       }
     });
 
     ws.on('error', () => {
       clearTimeout(authTimeout);
       if (clientRec) {
+        const wasGuest = Boolean(clientRec.guestSupportId);
         clients.delete(clientRec);
-        broadcastPresence();
+        if (wasGuest) {
+          broadcastSupportThreadsUpdated();
+        } else {
+          broadcastPresence();
+        }
       }
     });
 
@@ -804,6 +1056,7 @@ export function registerChatSystem(
       directory: auth.isAdmin || auth.role === 'vip' ? buildDirectory(auth.isAdmin) : [],
       onlineUsers: buildPublicOnlineList(),
       adminFiles,
+      supportThreads: auth.isAdmin ? buildSupportThreadsList() : [],
       retentionDays: 7,
     } satisfies ChatBootstrapPayload);
   });
@@ -830,6 +1083,13 @@ export function registerChatSystem(
     if (!canUserReadChannel(auth, channelId)) {
       res.status(403).json({ error: 'شما مجوز مشاهده این اتاق یا گفت‌وگو را ندارید.' });
       return;
+    }
+
+    const supportGid = parseSupportGuestId(channelId);
+    if (supportGid && auth.isAdmin && state.guestSupportThreads[supportGid]?.unreadForAdmin) {
+      state.guestSupportThreads[supportGid].unreadForAdmin = 0;
+      persistState();
+      broadcastSupportThreadsUpdated();
     }
 
     const messages = state.messages
@@ -973,6 +1233,7 @@ export function registerChatSystem(
     }
 
     const now = Date.now();
+    const isSupportChannel = check.channelType === 'support';
     const msg: ChatMessage = {
       id: `m_${now.toString(36)}_${crypto.randomBytes(5).toString('hex')}`,
       channelId,
@@ -983,10 +1244,23 @@ export function registerChatSystem(
       kind: 'text',
       text: rawText,
       createdAtMs: now,
-      expiresAtMs: check.isPermanent ? null : now + SEVEN_DAYS_MS,
+      expiresAtMs: check.isPermanent
+        ? null
+        : now + (isSupportChannel ? THIRTY_DAYS_MS : SEVEN_DAYS_MS),
     };
 
+    if (isSupportChannel) {
+      const gid = parseSupportGuestId(channelId);
+      if (gid && state.guestSupportThreads[gid]) {
+        state.guestSupportThreads[gid].unreadForAdmin = 0;
+        state.guestSupportThreads[gid].updatedAtMs = now;
+      }
+    }
+
     appendMessageAndBroadcast(msg);
+    if (isSupportChannel) {
+      broadcastSupportThreadsUpdated();
+    }
     res.status(201).json({ ok: true, message: msg });
   });
 
@@ -1610,5 +1884,224 @@ export function registerChatSystem(
     persistState();
     broadcastRoomsUpdated(removed.id);
     res.json({ ok: true, deletedRoomId: removed.id, rooms: state.rooms });
+  });
+
+  // ---------------- Guest Support Chat (No-Login Live Messaging with Admins + Telegram Bot Alert) ----------------
+
+  const ensureOrCreateGuestSupportThread = (
+    req: Request,
+    res: Response,
+    requestedName?: unknown
+  ): StoredGuestSupportThread => {
+    const existing = resolveGuestThreadFromCookieHeader(req.headers.cookie);
+    const now = Date.now();
+    if (existing) {
+      if (typeof requestedName === 'string' && requestedName.trim()) {
+        const nextName = sanitizeGuestName(requestedName, existing.guestId.slice(-4));
+        if (nextName !== existing.guestName) {
+          existing.guestName = nextName;
+          existing.updatedAtMs = now;
+          persistState();
+          broadcastSupportThreadsUpdated();
+        }
+      }
+      return existing;
+    }
+
+    // Bound total stored guest threads to 300 (evict oldest if exceeded)
+    const keys = Object.keys(state.guestSupportThreads);
+    if (keys.length >= 300) {
+      const oldest = Object.values(state.guestSupportThreads).sort((a, b) => a.updatedAtMs - b.updatedAtMs)[0];
+      if (oldest) {
+        delete state.guestSupportThreads[oldest.guestId];
+        state.messages = state.messages.filter((m) => m.channelId !== oldest.id);
+      }
+    }
+
+    const guestId = `g_${crypto.randomBytes(8).toString('hex')}`;
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const thread: StoredGuestSupportThread = {
+      id: `support:${guestId}`,
+      guestId,
+      guestName: sanitizeGuestName(requestedName, guestId.slice(-4)),
+      tokenHash: hashGuestToken(rawToken),
+      createdAtMs: now,
+      updatedAtMs: now,
+      unreadForAdmin: 0,
+    };
+    state.guestSupportThreads[guestId] = thread;
+    persistState();
+    setGuestSupportCookie(req, res, rawToken);
+    return thread;
+  };
+
+  // POST /api/chat/support/session (Initialize or resume isolated guest support thread without login)
+  app.post('/api/chat/support/session', (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkGuestRateLimit(`gsess:${clientIp}`, 30, 10 * 60 * 1000)) {
+      res.status(429).json({ error: 'تعداد درخواست‌ها زیاد است. لطفاً چند دقیقه دیگر تلاش کنید.' });
+      return;
+    }
+    pruneExpiredMessages();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { guestName?: unknown };
+    const thread = ensureOrCreateGuestSupportThread(req, res, body.guestName);
+    const wsTicket = issueGuestWsTicket(thread.guestId);
+    const messages = state.messages.filter((m) => m.channelId === thread.id).slice(-200);
+    res.json({
+      ok: true,
+      channelId: thread.id,
+      guestId: thread.guestId,
+      guestName: thread.guestName,
+      wsTicket,
+      messages,
+    });
+  });
+
+  // GET /api/chat/support/messages (Returns messages strictly for caller's own guest cookie)
+  app.get('/api/chat/support/messages', (req: Request, res: Response) => {
+    pruneExpiredMessages();
+    const thread = resolveGuestThreadFromCookieHeader(req.headers.cookie);
+    if (!thread) {
+      res.json({
+        ok: true,
+        hasSession: false,
+        channelId: null,
+        guestId: null,
+        guestName: '',
+        messages: [],
+      });
+      return;
+    }
+    const messages = state.messages.filter((m) => m.channelId === thread.id).slice(-200);
+    res.json({
+      ok: true,
+      hasSession: true,
+      channelId: thread.id,
+      guestId: thread.guestId,
+      guestName: thread.guestName,
+      messages,
+    });
+  });
+
+  // POST /api/chat/support/messages (Guest sends real-time message to Admins + fires dedicated Support Telegram Bot)
+  app.post('/api/chat/support/messages', (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkGuestRateLimit(`gmsg:${clientIp}`, 25, 2 * 60 * 1000)) {
+      res.status(429).json({ error: 'تعداد پیام‌های ارسالی زیاد است. لطفاً کمی صبر کنید.' });
+      return;
+    }
+    pruneExpiredMessages();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      text?: unknown;
+      guestName?: unknown;
+    };
+    const rawText = typeof body.text === 'string' ? body.text.trim() : '';
+    if (!rawText) {
+      res.status(400).json({ error: 'متن پیام نمی‌تواند خالی باشد.' });
+      return;
+    }
+    if (rawText.length > MAX_MESSAGE_LEN) {
+      res.status(400).json({ error: `حداکثر طول هر پیام ${MAX_MESSAGE_LEN} کاراکتر است.` });
+      return;
+    }
+
+    const thread = ensureOrCreateGuestSupportThread(req, res, body.guestName);
+    const now = Date.now();
+    thread.unreadForAdmin = (thread.unreadForAdmin || 0) + 1;
+    thread.updatedAtMs = now;
+
+    const msg: ChatMessage = {
+      id: `m_${now.toString(36)}_${crypto.randomBytes(5).toString('hex')}`,
+      channelId: thread.id,
+      channelType: 'support',
+      senderEmail: `guest:${thread.guestId}`,
+      senderName: thread.guestName,
+      senderRole: 'guest',
+      kind: 'text',
+      text: rawText,
+      createdAtMs: now,
+      expiresAtMs: now + THIRTY_DAYS_MS,
+    };
+
+    appendMessageAndBroadcast(msg);
+    broadcastSupportThreadsUpdated();
+
+    // Notify Admin via dedicated Support Telegram Bot (non-blocking)
+    void notifyAdminSupportTelegram(cacheDir, {
+      guestName: thread.guestName,
+      guestId: thread.guestId,
+      text: rawText,
+      createdAtMs: now,
+    });
+
+    res.status(201).json({
+      ok: true,
+      channelId: thread.id,
+      guestId: thread.guestId,
+      guestName: thread.guestName,
+      message: msg,
+    });
+  });
+
+  // POST /api/chat/admin/support/:guestId/read (Admin marks guest support thread as read)
+  app.post('/api/chat/admin/support/:guestId/read', async (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    const auth = await accessBridge.resolveRequestChatAuth(req);
+    if (!auth.authenticated || !auth.isAdmin) {
+      res.status(403).json({ error: 'فقط مدیران سایت به این بخش دسترسی دارند.' });
+      return;
+    }
+    const guestId = String(req.params.guestId || '').trim();
+    if (!SAFE_GUEST_ID_RE.test(guestId) || !state.guestSupportThreads[guestId]) {
+      res.status(404).json({ error: 'گفت‌وگوی پشتیبانی یافت نشد.' });
+      return;
+    }
+    state.guestSupportThreads[guestId].unreadForAdmin = 0;
+    persistState();
+    broadcastSupportThreadsUpdated();
+    res.json({ ok: true, supportThreads: buildSupportThreadsList() });
+  });
+
+  // DELETE /api/chat/admin/support/:guestId (Admin deletes a guest support thread)
+  app.delete('/api/chat/admin/support/:guestId', async (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    const auth = await accessBridge.resolveRequestChatAuth(req);
+    if (!auth.authenticated || !auth.isAdmin) {
+      res.status(403).json({ error: 'فقط مدیران سایت مجاز به حذف گفت‌وگوی پشتیبانی هستند.' });
+      return;
+    }
+    const guestId = String(req.params.guestId || '').trim();
+    const thread = SAFE_GUEST_ID_RE.test(guestId) ? state.guestSupportThreads[guestId] : undefined;
+    if (!thread) {
+      res.status(404).json({ error: 'گفت‌وگوی پشتیبانی یافت نشد.' });
+      return;
+    }
+    delete state.guestSupportThreads[guestId];
+    state.messages = state.messages.filter((m) => m.channelId !== thread.id);
+    persistState();
+
+    // Notify connected guest socket if online
+    const closedPayload = JSON.stringify({ type: 'chat:support_closed' });
+    for (const c of clients) {
+      if (c.ws.readyState === WebSocket.OPEN && c.guestSupportId === guestId) {
+        c.ws.send(closedPayload);
+      }
+    }
+    broadcastSupportThreadsUpdated();
+    res.json({ ok: true, supportThreads: buildSupportThreadsList() });
   });
 }

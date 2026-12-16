@@ -1,6 +1,20 @@
-export type Timeframe = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d' | '1w';
+export type Timeframe =
+  | '1s'
+  | '5s'
+  | '10s'
+  | '15s'
+  | '30s'
+  | '45s'
+  | '1m'
+  | '5m'
+  | '15m'
+  | '30m'
+  | '1h'
+  | '4h'
+  | '1d'
+  | '1w';
 
-export type MarketType = 'cex' | 'dex' | 'forex';
+export type MarketType = 'cex' | 'mexc_futures' | 'dex' | 'forex';
 
 export type ForexCategory = 'major' | 'minor' | 'metal' | 'exotic';
 
@@ -94,6 +108,7 @@ export interface Ticker24h {
 export type TrailingStopType = 'percent' | 'atr' | 'swing' | 'step' | 'parabolic';
 export type PositionSizeMode = 'percent' | 'fixed_usd';
 export type TradeDirection = 'both' | 'long_only' | 'short_only';
+export type MarginMode = 'isolated' | 'cross';
 
 export interface BacktestSettings {
   initialCapital: number;
@@ -121,6 +136,10 @@ export interface BacktestSettings {
   trailingSarStep?: number; // acceleration step for parabolic SAR mode (e.g. 0.02)
   trailingSarMax?: number; // max acceleration factor for parabolic SAR mode (e.g. 0.2)
   showRiskLevelsOnChart?: boolean; // draw SL / TP / Trailing Stop overlays & live lines on chart
+  // Leverage & Liquidation Simulation (Isolated / Cross)
+  liquidationEnabled?: boolean;
+  leverage?: number; // 1..125x
+  marginMode?: MarginMode; // 'isolated' | 'cross'
 }
 
 export interface PlotLine {
@@ -156,15 +175,49 @@ export interface TradeRecord {
   pnlPct: number;
   commission: number;
   barsHeld: number;
-  exitReason: 'سیگنال' | 'حد سود' | 'حد ضرر' | 'استاپ تریل' | 'بسته در پایان';
+  exitReason: 'سیگنال' | 'حد سود' | 'حد ضرر' | 'استاپ تریل' | 'لیکویید' | 'بسته در پایان';
+  liquidationPrice?: number;
+  leverage?: number;
+  marginMode?: MarginMode;
+  marginUsed?: number;
+}
+
+export type ChartMarkerKind =
+  | 'longEntry'
+  | 'shortEntry'
+  | 'takeProfit'
+  | 'stopLoss'
+  | 'trailingStop'
+  | 'liquidation'
+  | 'signalExit';
+
+export interface LiquidationEvent {
+  tradeId: number;
+  direction: 'long' | 'short';
+  entryTime: number;
+  time: number; // liquidation candle time (unix sec)
+  entryPrice: number;
+  liquidationPrice: number;
+  leverage: number;
+  marginMode: MarginMode;
+  lossUsd: number;
+  marginUsed: number;
 }
 
 export interface ChartMarker {
   time: number;
   position: 'belowBar' | 'aboveBar';
   color: string;
-  shape: 'arrowUp' | 'arrowDown' | 'circle';
+  shape: 'arrowUp' | 'arrowDown' | 'circle' | 'square';
   text: string;
+  kind?: ChartMarkerKind;
+}
+
+export interface TrailingStopExitPoint {
+  id: number;
+  time: number;
+  price: number;
+  direction: 'long' | 'short';
 }
 
 export interface BacktestMetrics {
@@ -184,6 +237,8 @@ export interface BacktestMetrics {
   avgLoss: number;
   payoffRatio: number;
   buyAndHoldPct: number;
+  liquidationCount?: number;
+  totalLiquidatedLoss?: number;
 }
 
 export interface BacktestResult {
@@ -193,6 +248,7 @@ export interface BacktestResult {
   equityCurve: { time: number; value: number }[];
   plots: PlotLine[];
   markers: ChartMarker[];
+  liquidations?: LiquidationEvent[];
   liveRiskLevels?: LiveRiskLevels | null;
   error?: string;
 }

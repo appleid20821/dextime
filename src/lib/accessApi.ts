@@ -3,7 +3,10 @@ import type {
   AdminApiHealth,
   AdminApiItem,
   AdminDashboardPayload,
+  AdminPasswordResetResult,
   AdminSavedScriptRecord,
+  AuthMailSupportPatch,
+  AuthMailSupportSettingsView,
   DebugConsoleState,
   OptimizerJobStatus,
   OptimizerObjective,
@@ -11,6 +14,7 @@ import type {
   PineCatalogAdminPayload,
   PineCatalogScript,
   PineLibraryRecord,
+  SavedSshConfigView,
   SiteFeatureAccessMode,
   SiteFeatureId,
   SiteFeaturePolicyPayload,
@@ -56,16 +60,36 @@ async function parseJsonSafe<T>(res: Response): Promise<T & { error?: string }> 
 export async function apiGetAccessStatus(walletAddress?: string | null): Promise<UserAccessStatus> {
   const qs = walletAddress ? `?wallet=${encodeURIComponent(walletAddress)}` : '';
   const headers = await buildAuthHeaders(false, walletAddress);
-  const res = await fetch(`/api/access/status${qs}`, {
-    method: 'GET',
-    credentials: 'include',
-    headers,
-  });
-  const data = await parseJsonSafe<UserAccessStatus>(res);
-  if (!res.ok) {
-    throw new Error(data.error || 'خطا در بررسی سطح دسترسی');
+  const retryDelaysMs = [450, 1100];
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      const res = await fetch(`/api/access/status${qs}`, {
+        method: 'GET',
+        credentials: 'include',
+        headers,
+      });
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < retryDelaysMs.length) {
+        await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+        continue;
+      }
+      const data = await parseJsonSafe<UserAccessStatus>(res);
+      if (!res.ok) {
+        throw new Error(data.error || 'خطا در بررسی سطح دسترسی');
+      }
+      return data;
+    } catch (err) {
+      lastErr = err;
+      const isNetworkErr = err instanceof TypeError;
+      if (isNetworkErr && attempt < retryDelaysMs.length) {
+        await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+        continue;
+      }
+      throw err;
+    }
   }
-  return data;
+  throw lastErr instanceof Error ? lastErr : new Error('خطا در بررسی سطح دسترسی');
 }
 
 export async function apiRegisterConnectedWallet(payload: {
@@ -308,7 +332,7 @@ export async function apiAdminGetApis(): Promise<AdminApiItem[]> {
 
 export async function apiAdminUpdateApi(
   id: string,
-  patch: { enabled?: boolean; timeoutMs?: number; cacheTtlSec?: number; note?: string }
+  patch: import('../types/access').AdminApiUpdatePatch
 ): Promise<AdminApiItem[]> {
   const headers = await buildAuthHeaders(true);
   const res = await fetch(`/api/admin/apis/${encodeURIComponent(id)}`, {
@@ -653,9 +677,54 @@ export async function apiAdminUpdateSiteSettings(
   return data.settings;
 }
 
+export async function apiAdminGetSavedSshConfig(): Promise<SavedSshConfigView> {
+  const headers = await buildAuthHeaders(false);
+  const res = await fetch('/api/admin/deploy/saved-config', {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ config?: SavedSshConfigView }>(res);
+  if (!res.ok || !data.config) {
+    throw new Error(data.error || 'خطا در دریافت مشخصات ذخیره‌شده سرور SSH.');
+  }
+  return data.config;
+}
+
+export async function apiAdminSaveSshConfig(
+  config: SshDeployConfigInput
+): Promise<SavedSshConfigView> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/deploy/saved-config', {
+    method: 'PUT',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(config),
+  });
+  const data = await parseJsonSafe<{ config?: SavedSshConfigView }>(res);
+  if (!res.ok || !data.config) {
+    throw new Error(data.error || 'خطا در ذخیره مشخصات سرور SSH.');
+  }
+  return data.config;
+}
+
+export async function apiAdminDeleteSavedSshConfig(): Promise<SavedSshConfigView> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/deploy/saved-config', {
+    method: 'DELETE',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ config?: SavedSshConfigView }>(res);
+  if (!res.ok || !data.config) {
+    throw new Error(data.error || 'خطا در حذف مشخصات ذخیره‌شده سرور SSH.');
+  }
+  return data.config;
+}
+
 export async function apiAdminTestSshDeploy(
   config: SshDeployConfigInput
-): Promise<SshTestResult> {
+): Promise<SshTestResult & { savedConfig?: SavedSshConfigView }> {
   const headers = await buildAuthHeaders(true);
   const res = await fetch('/api/admin/deploy/test-ssh', {
     method: 'POST',
@@ -663,7 +732,7 @@ export async function apiAdminTestSshDeploy(
     headers,
     body: JSON.stringify(config),
   });
-  const data = await parseJsonSafe<SshTestResult>(res);
+  const data = await parseJsonSafe<SshTestResult & { savedConfig?: SavedSshConfigView }>(res);
   if (!res.ok || !data.ok) {
     throw new Error(data.error || 'تست اتصال SSH ناموفق بود.');
   }
@@ -672,7 +741,7 @@ export async function apiAdminTestSshDeploy(
 
 export async function apiAdminStartSshDeploy(
   config: SshDeployConfigInput
-): Promise<SshDeployJobStatus> {
+): Promise<{ job: SshDeployJobStatus; savedConfig?: SavedSshConfigView }> {
   const headers = await buildAuthHeaders(true);
   const res = await fetch('/api/admin/deploy/start', {
     method: 'POST',
@@ -680,11 +749,28 @@ export async function apiAdminStartSshDeploy(
     headers,
     body: JSON.stringify(config),
   });
-  const data = await parseJsonSafe<{ job?: SshDeployJobStatus }>(res);
+  const data = await parseJsonSafe<{ job?: SshDeployJobStatus; savedConfig?: SavedSshConfigView }>(res);
   if (!res.ok || !data.job) {
     throw new Error(data.error || 'خطا در شروع نصب خودکار روی سرور.');
   }
-  return data.job;
+  return { job: data.job, savedConfig: data.savedConfig };
+}
+
+export async function apiAdminStartSshUpdate(
+  config: SshDeployConfigInput
+): Promise<{ job: SshDeployJobStatus; savedConfig?: SavedSshConfigView }> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/deploy/update', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(config),
+  });
+  const data = await parseJsonSafe<{ job?: SshDeployJobStatus; savedConfig?: SavedSshConfigView }>(res);
+  if (!res.ok || !data.job) {
+    throw new Error(data.error || 'خطا در شروع آپدیت سایت اصلی با SSH.');
+  }
+  return { job: data.job, savedConfig: data.savedConfig };
 }
 
 export async function apiAdminGetSshDeployStatus(
@@ -1080,7 +1166,7 @@ export async function apiAdminDeletePineLibrary(id: string): Promise<PineLibrary
 
 export async function apiStartStrategyOptimizer(
   payload: {
-    marketType: 'cex' | 'dex' | 'forex';
+    marketType: 'cex' | 'mexc_futures' | 'dex' | 'forex';
     symbol?: string;
     chainId?: string;
     pairAddress?: string;
@@ -1236,4 +1322,104 @@ export async function apiSyncAccountProfilesBackup(
   } catch {
     return false;
   }
+}
+
+// ---------------- Auth 2FA, SMTP Email, Support Telegram Bot & Admin Password Reset APIs ----------------
+
+export async function apiAdminGetAuthMailSettings(): Promise<AuthMailSupportSettingsView> {
+  const headers = await buildAuthHeaders(false);
+  const res = await fetch('/api/admin/auth-mail-settings', {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ settings?: AuthMailSupportSettingsView }>(res);
+  if (!res.ok || !data.settings) {
+    throw new Error(data.error || 'خطا در دریافت تنظیمات ایمیل و ربات پشتیبانی.');
+  }
+  return data.settings;
+}
+
+export async function apiAdminUpdateAuthMailSettings(
+  patch: AuthMailSupportPatch
+): Promise<AuthMailSupportSettingsView> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/auth-mail-settings', {
+    method: 'PUT',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(patch),
+  });
+  const data = await parseJsonSafe<{ settings?: AuthMailSupportSettingsView }>(res);
+  if (!res.ok || !data.settings) {
+    throw new Error(data.error || 'خطا در ذخیره تنظیمات ایمیل و ربات پشتیبانی.');
+  }
+  return data.settings;
+}
+
+export async function apiAdminTestSmtpEmail(toEmail?: string): Promise<string> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/auth-mail-settings/test-email', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ toEmail }),
+  });
+  const data = await parseJsonSafe<{ message?: string }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'ارسال ایمیل تست ناموفق بود.');
+  }
+  return data.message || 'ایمیل تست با موفقیت ارسال شد.';
+}
+
+export async function apiAdminTestSupportBot(payload?: {
+  botToken?: string;
+  chatId?: string;
+}): Promise<string> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/support-bot/test', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await parseJsonSafe<{ message?: string }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'ارسال پیام تست به ربات پشتیبانی ناموفق بود.');
+  }
+  return data.message || 'پیام تست با موفقیت به ربات پشتیبانی ارسال شد.';
+}
+
+export async function apiAdminResetUserPassword(payload: {
+  email: string;
+  customPassword?: string;
+  sendEmail?: boolean;
+}): Promise<AdminPasswordResetResult> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/users/reset-password', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe<{ result?: AdminPasswordResetResult }>(res);
+  if (!res.ok || !data.result) {
+    throw new Error(data.error || 'بازنشانی رمز عبور کاربر ناموفق بود.');
+  }
+  return data.result;
+}
+
+export async function apiAdminSendUserResetCode(email: string): Promise<string> {
+  const headers = await buildAuthHeaders(true);
+  const res = await fetch('/api/admin/users/send-reset-code', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ email }),
+  });
+  const data = await parseJsonSafe<{ message?: string }>(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'ارسال کد بازیابی به ایمیل کاربر ناموفق بود.');
+  }
+  return data.message || 'کد بازیابی رمز عبور به ایمیل کاربر ارسال شد.';
 }

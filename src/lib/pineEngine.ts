@@ -3,6 +3,8 @@ import type {
   BacktestSettings,
   Candle,
   ChartMarker,
+  LiquidationEvent,
+  MarginMode,
   PlotLine,
   TradeRecord,
 } from '../types/market.ts';
@@ -2239,23 +2241,27 @@ function emptyResult(strategyName: string, error?: string): BacktestResult {
       avgLoss: 0,
       payoffRatio: 0,
       buyAndHoldPct: 0,
+      liquidationCount: 0,
+      totalLiquidatedLoss: 0,
     },
     trades: [],
     equityCurve: [],
     plots: [],
     markers: [],
+    liquidations: [],
     error,
   };
 }
 
 /**
  * Downsamples equity curve to <= maxPoints while preserving start, end,
- * and local peaks/troughs so drawdown visual accuracy stays exact.
+ * liquidation timestamps, and local peaks/troughs so drawdown visual accuracy stays exact.
  */
 function downsampleEquityCurve(
   times: Float64Array,
   values: Float64Array,
-  maxPoints = 2000
+  maxPoints = 2000,
+  mustKeepTimes?: Set<number>
 ): { time: number; value: number }[] {
   const n = values.length;
   if (n <= maxPoints) {
@@ -2280,8 +2286,9 @@ function downsampleEquityCurve(
     let maxIdx = start;
     let minVal = values[start];
     let maxVal = values[start];
+    const extraIdxs: number[] = [];
 
-    for (let i = start + 1; i < end; i++) {
+    for (let i = start; i < end; i++) {
       const v = values[i];
       if (v < minVal) {
         minVal = v;
@@ -2291,18 +2298,19 @@ function downsampleEquityCurve(
         maxVal = v;
         maxIdx = i;
       }
+      if (mustKeepTimes && mustKeepTimes.size > 0 && mustKeepTimes.has(times[i])) {
+        extraIdxs.push(i);
+      }
     }
 
-    const firstIdx = minIdx <= maxIdx ? minIdx : maxIdx;
-    const secondIdx = minIdx <= maxIdx ? maxIdx : minIdx;
-
-    if (times[firstIdx] > lastTime) {
-      out.push({ time: times[firstIdx], value: Math.round(values[firstIdx] * 100) / 100 });
-      lastTime = times[firstIdx];
-    }
-    if (secondIdx !== firstIdx && times[secondIdx] > lastTime) {
-      out.push({ time: times[secondIdx], value: Math.round(values[secondIdx] * 100) / 100 });
-      lastTime = times[secondIdx];
+    const picked = new Set<number>([minIdx, maxIdx, ...extraIdxs]);
+    const sortedPicked = Array.from(picked).sort((a, c) => a - c);
+    for (let p = 0; p < sortedPicked.length; p++) {
+      const idx = sortedPicked[p];
+      if (times[idx] > lastTime) {
+        out.push({ time: times[idx], value: Math.round(values[idx] * 100) / 100 });
+        lastTime = times[idx];
+      }
     }
   }
 
@@ -2634,9 +2642,12 @@ function runPineBacktestCore(
 
   const trades: TradeRecord[] = [];
   const markers: ChartMarker[] = [];
+  const liquidations: LiquidationEvent[] = [];
+  const liquidationTimeSet = new Set<number>();
   const rawEquity = new Float64Array(n);
 
   let equity = settings.initialCapital;
+  let cumulativeRealizedPnl = 0;
   let peakEquity = settings.initialCapital;
   let maxDrawdown = 0;
   let maxDrawdownPct = 0;
@@ -2645,6 +2656,8 @@ function runPineBacktestCore(
   let losingTrades = 0;
   let grossProfit = 0;
   let grossLoss = 0;
+  let liquidationCount = 0;
+  let totalLiquidatedLoss = 0;
 
   interface OpenPosition {
     direction: 'long' | 'short';
@@ -2652,6 +2665,8 @@ function runPineBacktestCore(
     entryTime: number;
     entryBar: number;
     quantity: number;
+    marginUsed: number;
+    liquidationPrice: number | null;
     entryCommission: number;
     highestPrice: number;
     lowestPrice: number;
@@ -2667,6 +2682,14 @@ function runPineBacktestCore(
   const portfolio: { position: OpenPosition | null } = { position: null };
 
   const commRate = Math.max(0, settings.commissionPct) / 100;
+  const liqEnabled = Boolean(settings.liquidationEnabled);
+  const leverage = liqEnabled
+    ? Math.max(1, Math.min(125, Math.round(Number.isFinite(Number(settings.leverage)) ? Number(settings.leverage) : 10)))
+    : 1;
+  const marginMode: MarginMode = settings.marginMode === 'cross' ? 'cross' : 'isolated';
+  // Standard perpetual tier-1 Maintenance Margin Rate (0.5%, scaled safely at >80x)
+  const mmr = liqEnabled ? Math.min(0.005, 0.4 / leverage) : 0;
+
   const fixedSlEnabled =
     settings.stopLossEnabled !== undefined ? settings.stopLossEnabled : settings.stopLossPct > 0;
   const tpEnabled =
@@ -2768,11 +2791,36 @@ function runPineBacktestCore(
         : (pos.entryPrice - exitPrice) * pos.quantity;
 
     const totalCommission = pos.entryCommission + exitCommission;
-    const netPnl = grossPnl - totalCommission;
-    const entryNotional = pos.entryPrice * pos.quantity;
-    const pnlPct = entryNotional > 0 ? (netPnl / entryNotional) * 100 : 0;
+    let netPnl = grossPnl - totalCommission;
+    let pnlPct = 0;
 
-    equity += netPnl;
+    if (reason === 'لیکویید') {
+      const lossUsd =
+        marginMode === 'cross'
+          ? Math.max(0, equity)
+          : Math.min(Math.max(0, equity), pos.marginUsed);
+      netPnl = -lossUsd;
+      pnlPct = pos.marginUsed > 0 ? -(lossUsd / pos.marginUsed) * 100 : -100;
+      equity = Math.max(0, equity - lossUsd);
+      liquidationCount++;
+      totalLiquidatedLoss += lossUsd;
+      liquidationTimeSet.add(exitTime);
+    } else {
+      if (liqEnabled) {
+        const maxLossCap = marginMode === 'cross' ? Math.max(0, equity) : pos.marginUsed;
+        if (netPnl < -maxLossCap) {
+          netPnl = -maxLossCap;
+        }
+        pnlPct = pos.marginUsed > 0 ? (netPnl / pos.marginUsed) * 100 : 0;
+        equity = Math.max(0, equity + netPnl);
+      } else {
+        const entryNotional = pos.entryPrice * pos.quantity;
+        pnlPct = entryNotional > 0 ? (netPnl / entryNotional) * 100 : 0;
+        equity += netPnl;
+      }
+    }
+
+    cumulativeRealizedPnl += netPnl;
     totalTradesCount++;
 
     if (netPnl >= 0) {
@@ -2781,6 +2829,21 @@ function runPineBacktestCore(
     } else {
       grossLoss += Math.abs(netPnl);
       losingTrades++;
+    }
+
+    if (reason === 'لیکویید') {
+      liquidations.push({
+        tradeId: totalTradesCount,
+        direction: pos.direction,
+        entryTime: pos.entryTime,
+        time: exitTime,
+        entryPrice: pos.entryPrice,
+        liquidationPrice: exitPrice,
+        leverage,
+        marginMode,
+        lossUsd: Math.abs(netPnl),
+        marginUsed: pos.marginUsed,
+      });
     }
 
     trades.push({
@@ -2796,32 +2859,58 @@ function runPineBacktestCore(
       commission: totalCommission,
       barsHeld: Math.max(1, exitBar - pos.entryBar),
       exitReason: reason,
+      ...(liqEnabled
+        ? {
+            liquidationPrice: pos.liquidationPrice ?? undefined,
+            leverage,
+            marginMode,
+            marginUsed: pos.marginUsed,
+          }
+        : {}),
     });
 
     if (
       includeMarkers &&
-      (reason === 'حد سود' || reason === 'حد ضرر' || reason === 'استاپ تریل' || reason === 'سیگنال')
+      (reason === 'حد سود' ||
+        reason === 'حد ضرر' ||
+        reason === 'استاپ تریل' ||
+        reason === 'سیگنال' ||
+        reason === 'لیکویید')
     ) {
       markers.push({
         time: exitTime,
         position: pos.direction === 'long' ? 'aboveBar' : 'belowBar',
         color:
-          reason === 'حد سود'
-            ? '#10B981'
-            : reason === 'استاپ تریل'
-              ? '#F59E0B'
-              : reason === 'سیگنال'
-                ? '#38BDF8'
-                : '#F43F5E',
-        shape: 'circle',
+          reason === 'لیکویید'
+            ? '#EF4444'
+            : reason === 'حد سود'
+              ? '#10B981'
+              : reason === 'استاپ تریل'
+                ? '#F59E0B'
+                : reason === 'سیگنال'
+                  ? '#38BDF8'
+                  : '#F43F5E',
+        shape: reason === 'لیکویید' ? 'square' : 'circle',
         text:
-          reason === 'حد سود'
-            ? 'TP'
-            : reason === 'استاپ تریل'
-              ? 'TSL'
-              : reason === 'سیگنال'
-                ? 'Exit'
-                : 'SL',
+          reason === 'لیکویید'
+            ? `LIQ ${leverage}x`
+            : reason === 'حد سود'
+              ? 'TP'
+              : reason === 'استاپ تریل'
+                ? 'TSL'
+                : reason === 'سیگنال'
+                  ? 'Exit'
+                  : 'SL',
+        kind:
+          reason === 'لیکویید'
+            ? 'liquidation'
+            : reason === 'حد سود'
+              ? 'takeProfit'
+              : reason === 'استاپ تریل'
+                ? 'trailingStop'
+                : reason === 'سیگنال'
+                  ? 'signalExit'
+                  : 'stopLoss',
       });
     }
 
@@ -2829,18 +2918,44 @@ function runPineBacktestCore(
   };
 
   const openPosition = (direction: 'long' | 'short', price: number, time: number, barIdx: number) => {
-    if (equity <= 0 || price <= 0) return;
-    let capitalToUse: number;
+    if (price <= 0) return;
+    // When liquidation simulation is active and a previous liquidation wiped account equity to 0,
+    // re-seed working margin from initialCapital so subsequent trades still get tested for all liquidation points
+    // while cumulativeRealizedPnl preserves the full true historical losses.
+    if (equity <= 1) {
+      if (liqEnabled && settings.initialCapital > 0) {
+        equity = settings.initialCapital;
+      } else {
+        return;
+      }
+    }
+
+    let marginToUse: number;
     if (posSizeMode === 'fixed_usd') {
       const baseStake = compoundProfit
         ? posSizeUsd + Math.max(0, equity - settings.initialCapital)
         : posSizeUsd;
-      capitalToUse = Math.min(equity, Math.max(1, baseStake));
+      marginToUse = Math.min(equity, Math.max(1, baseStake));
     } else {
-      capitalToUse = Math.min(equity, Math.max(1, settings.initialCapital * posSizeFraction));
+      marginToUse = Math.min(equity, Math.max(1, settings.initialCapital * posSizeFraction));
     }
-    const quantity = capitalToUse / price;
-    const entryCommission = capitalToUse * commRate;
+
+    const notional = liqEnabled ? marginToUse * leverage : marginToUse;
+    const quantity = notional / price;
+    const entryCommission = notional * commRate;
+
+    let liquidationPrice: number | null = null;
+    if (liqEnabled) {
+      const backingMargin =
+        marginMode === 'cross'
+          ? Math.max(marginToUse * 0.05, equity - entryCommission)
+          : Math.max(marginToUse * 0.05, marginToUse - entryCommission);
+      const liqDistFraction = Math.max(0.0005, backingMargin / notional - mmr);
+      liquidationPrice =
+        direction === 'long'
+          ? Math.max(price * 0.0001, price * (1 - liqDistFraction))
+          : price * (1 + liqDistFraction);
+    }
 
     const fixedStopPrice =
       slRate > 0 ? (direction === 'long' ? price * (1 - slRate) : price * (1 + slRate)) : null;
@@ -2879,6 +2994,8 @@ function runPineBacktestCore(
       entryTime: time,
       entryBar: barIdx,
       quantity,
+      marginUsed: marginToUse,
+      liquidationPrice,
       entryCommission,
       highestPrice: price,
       lowestPrice: price,
@@ -2993,17 +3110,19 @@ function runPineBacktestCore(
 
   for (let i = 0; i < n; i++) {
     const barTime = times[i];
+    const barOpen = open[i];
     const barHigh = high[i];
     const barLow = low[i];
     const barClose = close[i];
 
-    // 1. Intrabar Fixed SL, Trailing Stop & Take Profit evaluation (using prior bar's active stop levels)
+    // 1. Intrabar Liquidation, Fixed SL, Trailing Stop & Take Profit evaluation
     let closedByRiskThisBar = false;
     const activePos = portfolio.position;
     if (activePos && i > activePos.entryBar) {
       const fSl = activePos.fixedStopPrice;
       const tSl = activePos.trailingStopPrice;
       const tp = activePos.takeProfitPrice;
+      const liqP = activePos.liquidationPrice;
 
       if (activePos.direction === 'long') {
         let effectiveStop: number | null = null;
@@ -3024,11 +3143,19 @@ function runPineBacktestCore(
           stopReason = 'حد ضرر';
         }
 
-        if (effectiveStop !== null && barLow <= effectiveStop) {
-          closePosition(effectiveStop, barTime, i, stopReason);
+        const hitStop = effectiveStop !== null && barLow <= effectiveStop;
+        const hitLiq = liqP !== null && barLow <= liqP;
+
+        if (hitLiq && (!hitStop || (effectiveStop !== null && liqP >= effectiveStop))) {
+          closePosition(liqP, barTime, i, 'لیکویید');
+          closedByRiskThisBar = true;
+        } else if (hitStop && effectiveStop !== null) {
+          const fillPrice = Math.min(barOpen, effectiveStop);
+          closePosition(fillPrice, barTime, i, stopReason);
           closedByRiskThisBar = true;
         } else if (tp !== null && barHigh >= tp) {
-          closePosition(tp, barTime, i, 'حد سود');
+          const fillPrice = Math.max(barOpen, tp);
+          closePosition(fillPrice, barTime, i, 'حد سود');
           closedByRiskThisBar = true;
         }
       } else {
@@ -3050,18 +3177,55 @@ function runPineBacktestCore(
           stopReason = 'حد ضرر';
         }
 
-        if (effectiveStop !== null && barHigh >= effectiveStop) {
-          closePosition(effectiveStop, barTime, i, stopReason);
+        const hitStop = effectiveStop !== null && barHigh >= effectiveStop;
+        const hitLiq = liqP !== null && barHigh >= liqP;
+
+        if (hitLiq && (!hitStop || (effectiveStop !== null && liqP <= effectiveStop))) {
+          closePosition(liqP, barTime, i, 'لیکویید');
+          closedByRiskThisBar = true;
+        } else if (hitStop && effectiveStop !== null) {
+          const fillPrice = Math.max(barOpen, effectiveStop);
+          closePosition(fillPrice, barTime, i, stopReason);
           closedByRiskThisBar = true;
         } else if (tp !== null && barLow <= tp) {
-          closePosition(tp, barTime, i, 'حد سود');
+          const fillPrice = Math.min(barOpen, tp);
+          closePosition(fillPrice, barTime, i, 'حد سود');
           closedByRiskThisBar = true;
         }
       }
 
-      // Advance trailing stop based on current bar's favorable price excursion
+      // Advance trailing stop based on current bar's favorable price excursion, then check intrabar pullback
       if (portfolio.position) {
-        advanceTrailingStop(portfolio.position, i, barHigh, barLow);
+        const pos = portfolio.position;
+        advanceTrailingStop(pos, i, barHigh, barLow);
+
+        const newTSl = pos.trailingStopPrice;
+        if (
+          trailEnabled &&
+          newTSl !== null &&
+          trailType !== 'swing' &&
+          trailType !== 'parabolic'
+        ) {
+          if (pos.direction === 'long') {
+            // barClose always occurs after barHigh; on bearish bars (Open -> High -> Low -> Close), barLow also follows barHigh
+            const hitAfterPeak =
+              barClose <= newTSl || (barClose < barOpen && barLow <= newTSl);
+            if (hitAfterPeak) {
+              const fillPrice = Math.min(barHigh, Math.max(barLow, newTSl));
+              closePosition(fillPrice, barTime, i, 'استاپ تریل');
+              closedByRiskThisBar = true;
+            }
+          } else {
+            // barClose always occurs after barLow; on bullish bars (Open -> Low -> High -> Close), barHigh also follows barLow
+            const hitAfterTrough =
+              barClose >= newTSl || (barClose > barOpen && barHigh >= newTSl);
+            if (hitAfterTrough) {
+              const fillPrice = Math.min(barHigh, Math.max(barLow, newTSl));
+              closePosition(fillPrice, barTime, i, 'استاپ تریل');
+              closedByRiskThisBar = true;
+            }
+          }
+        }
       }
     }
 
@@ -3186,7 +3350,7 @@ function runPineBacktestCore(
     });
   }
 
-  const netProfit = equity - settings.initialCapital;
+  const netProfit = cumulativeRealizedPnl;
   const netProfitPct = settings.initialCapital > 0 ? (netProfit / settings.initialCapital) * 100 : 0;
   const winRate = totalTradesCount > 0 ? (winningTrades / totalTradesCount) * 100 : 0;
   const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99.9 : 0;
@@ -3197,9 +3361,19 @@ function runPineBacktestCore(
 
   let sortedMarkers: ChartMarker[] = [];
   if (includeMarkers && markers.length > 0) {
+    const getMarkerPriority = (m: ChartMarker): number => {
+      if (m.kind === 'liquidation') return 4;
+      if (m.shape === 'arrowUp' || m.shape === 'arrowDown') return 3;
+      if (m.kind === 'stopLoss' || m.kind === 'trailingStop' || m.kind === 'takeProfit') return 2;
+      return 1; // signalExit
+    };
     const markerByTime = new Map<number, ChartMarker>();
     for (let i = 0; i < markers.length; i++) {
-      markerByTime.set(markers[i].time, markers[i]);
+      const m = markers[i];
+      const existing = markerByTime.get(m.time);
+      if (!existing || getMarkerPriority(m) >= getMarkerPriority(existing)) {
+        markerByTime.set(m.time, m);
+      }
     }
     sortedMarkers = Array.from(markerByTime.values()).sort((a, b) => a.time - b.time);
   }
@@ -3229,11 +3403,19 @@ function runPineBacktestCore(
       avgLoss,
       payoffRatio,
       buyAndHoldPct,
+      liquidationCount,
+      totalLiquidatedLoss,
     },
     trades: cappedTrades,
-    equityCurve: downsampleEquityCurve(times, rawEquity, 2000),
+    equityCurve: downsampleEquityCurve(
+      times,
+      rawEquity,
+      2000,
+      liquidationTimeSet.size > 0 ? liquidationTimeSet : undefined
+    ),
     plots,
     markers: sortedMarkers,
+    liquidations,
     liveRiskLevels,
   };
 }

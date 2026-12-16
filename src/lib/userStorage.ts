@@ -22,7 +22,7 @@ import {
   type MarketPair,
   type Timeframe,
 } from '../types/market';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { auth, checkFirestoreReachable, db, handleFirestoreError, OperationType } from './firebase';
 import { isValidLanguageCode, sanitizeLanguage, type LanguageCode } from './i18n/languages';
 
 // Blueprint-synchronized validation constants (verbatim from firebase-blueprint.json)
@@ -35,6 +35,12 @@ export const MAX_SCRIPT_DESC_LEN = 300;
 export const MAX_SCRIPT_CODE_LEN = 100000;
 export const VALID_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
 export const VALID_TIMEFRAMES: readonly Timeframe[] = [
+  '1s',
+  '5s',
+  '10s',
+  '15s',
+  '30s',
+  '45s',
   '1m',
   '5m',
   '15m',
@@ -186,6 +192,15 @@ export function sanitizeSettings(raw: Partial<BacktestSettings> | null | undefin
       typeof raw?.showRiskLevelsOnChart === 'boolean'
         ? raw.showRiskLevelsOnChart
         : (fallback.showRiskLevelsOnChart ?? false),
+    liquidationEnabled:
+      typeof raw?.liquidationEnabled === 'boolean'
+        ? raw.liquidationEnabled
+        : (fallback.liquidationEnabled ?? false),
+    leverage: Math.round(clamp(raw?.leverage, fallback.leverage ?? 10, 1, 125)),
+    marginMode:
+      raw?.marginMode === 'cross' || raw?.marginMode === 'isolated'
+        ? raw.marginMode
+        : (fallback.marginMode ?? 'isolated'),
   };
 }
 
@@ -205,14 +220,17 @@ function toCloudBacktestSettings(s: BacktestSettings): Pick<
 
 export function sanitizeActivePair(pair: Partial<MarketPair> | null | undefined): MarketPair {
   const isForexById = typeof pair?.id === 'string' && pair.id.startsWith('forex:');
+  const isMexcFuturesById = typeof pair?.id === 'string' && pair.id.startsWith('mexc_futures:');
   const resolvedType =
     pair?.marketType === 'forex' || isForexById
       ? 'forex'
-      : pair?.marketType === 'dex'
-        ? 'dex'
-        : pair?.marketType === 'cex'
-          ? 'cex'
-          : null;
+      : pair?.marketType === 'mexc_futures' || isMexcFuturesById
+        ? 'mexc_futures'
+        : pair?.marketType === 'dex'
+          ? 'dex'
+          : pair?.marketType === 'cex'
+            ? 'cex'
+            : null;
 
   if (!pair || !pair.id || !pair.displayPair || !resolvedType) {
     return {
@@ -405,6 +423,7 @@ function tsToMs(val: unknown): number {
 
 export async function ensureUserProfile(user: User): Promise<void> {
   if (!user.uid || !user.email || !VALID_ID_REGEX.test(user.uid)) return;
+  if (!(await checkFirestoreReachable())) return;
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   const email = user.email.slice(0, MAX_EMAIL_LEN);
@@ -456,6 +475,7 @@ export async function ensureUserProfile(user: User): Promise<void> {
 
 export async function loadCloudUserLanguage(uid: string): Promise<LanguageCode | null> {
   if (!uid || !VALID_ID_REGEX.test(uid)) return null;
+  if (!(await checkFirestoreReachable())) return null;
   const path = `users/${uid}`;
   try {
     const snap = await getDoc(doc(db, 'users', uid));
@@ -480,6 +500,7 @@ export async function loadCloudUserLanguage(uid: string): Promise<LanguageCode |
 
 export async function saveCloudUserLanguage(uid: string, language: LanguageCode): Promise<void> {
   if (!uid || !VALID_ID_REGEX.test(uid)) return;
+  if (!(await checkFirestoreReachable())) return;
   const path = `users/${uid}`;
   const cleanLang = sanitizeLanguage(language);
   try {
@@ -509,42 +530,63 @@ export function subscribeCloudPineScripts(
   onError?: (err: Error) => void
 ): () => void {
   const path = `users/${uid}/scripts`;
-  const q = query(
-    collection(db, 'users', uid, 'scripts'),
-    where('ownerId', '==', uid),
-    limit(50)
-  );
+  let cancelled = false;
+  let innerUnsub: (() => void) | null = null;
 
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const list: SavedPineScript[] = snapshot.docs.map((docSnap) => {
-        const d = docSnap.data();
-        return {
-          id: docSnap.id,
-          name: sanitizeScriptName(String(d.name || '')),
-          description: sanitizeScriptDescription(String(d.description || '')),
-          code: sanitizeScriptCode(String(d.code || '')),
-          createdAtMs: tsToMs(d.createdAt),
-          updatedAtMs: tsToMs(d.updatedAt),
-          source: 'cloud',
-        };
-      });
-      list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-      onScripts(list);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch (wrapped) {
-        if (onError && wrapped instanceof Error) {
-          onError(wrapped);
-        } else {
-          throw wrapped;
+  void checkFirestoreReachable().then((reachable) => {
+    if (cancelled || !reachable) return;
+
+    const q = query(
+      collection(db, 'users', uid, 'scripts'),
+      where('ownerId', '==', uid),
+      limit(50)
+    );
+
+    innerUnsub = onSnapshot(
+      q,
+      (snapshot) => {
+        const list: SavedPineScript[] = snapshot.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            name: sanitizeScriptName(String(d.name || '')),
+            description: sanitizeScriptDescription(String(d.description || '')),
+            code: sanitizeScriptCode(String(d.code || '')),
+            createdAtMs: tsToMs(d.createdAt),
+            updatedAtMs: tsToMs(d.updatedAt),
+            source: 'cloud',
+          };
+        });
+        list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        onScripts(list);
+      },
+      (error) => {
+        const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: string }).code) : '';
+        const msg = error instanceof Error ? error.message : String(error);
+        if (code === 'unavailable' || msg.includes('offline') || msg.includes('unavailable')) {
+          console.warn('Firestore temporarily unavailable during subscribeCloudPineScripts:', msg);
+          return;
+        }
+        try {
+          handleFirestoreError(error, OperationType.LIST, path);
+        } catch (wrapped) {
+          if (onError && wrapped instanceof Error) {
+            onError(wrapped);
+          } else {
+            throw wrapped;
+          }
         }
       }
+    );
+  });
+
+  return () => {
+    cancelled = true;
+    if (innerUnsub) {
+      innerUnsub();
+      innerUnsub = null;
     }
-  );
+  };
 }
 
 export async function createCloudPineScript(
@@ -630,6 +672,9 @@ export async function loadCloudWorkspace(
   defaultScript: string,
   defaultSettings: BacktestSettings
 ): Promise<{ workspace: PersistedWorkspace | null; exists: boolean }> {
+  if (!(await checkFirestoreReachable())) {
+    return { workspace: null, exists: false };
+  }
   const path = `users/${uid}/workspace/preferences`;
   try {
     const snap = await getDoc(doc(db, 'users', uid, 'workspace', 'preferences'));
@@ -672,6 +717,9 @@ export async function saveCloudWorkspace(
   defaultSettings: BacktestSettings,
   knownExists: boolean
 ): Promise<boolean> {
+  if (!(await checkFirestoreReachable())) {
+    return knownExists;
+  }
   const path = `users/${uid}/workspace/preferences`;
   const ref = doc(db, 'users', uid, 'workspace', 'preferences');
   const sanitizedFull = sanitizeSettings(workspace.settings, defaultSettings);
@@ -727,6 +775,7 @@ export async function saveCloudWorkspace(
 
 export async function loadAllCloudScriptsForAdmin(): Promise<AdminSavedScriptRecord[]> {
   if (!auth.currentUser) return [];
+  if (!(await checkFirestoreReachable())) return [];
   try {
     const [scriptsSnap, usersSnap] = await Promise.all([
       getDocs(query(collectionGroup(db, 'scripts'), limit(200))),

@@ -64,14 +64,19 @@ import {
   EXCHANGE_WEBHOOK_PRESETS,
   TEMPLATE_PLACEHOLDER_CHIPS,
   getExchangeWebhookPreset,
+  isDeprecatedExchangeDefaultUrl,
   renderExchangeWebhookPayload,
   type ExchangeWebhookConfig,
   type ExchangeWebhookPresetId,
 } from '../lib/exchangeWebhooks';
 import { formatAssetPrice } from '../lib/format';
+import { fetchLBankStatus } from '../lib/lbankClient';
+import { LBankDirectApiPanel } from './LBankDirectApiPanel';
+import { fetchMexcStatus } from '../lib/mexcClient';
+import { MexcDirectApiPanel } from './MexcDirectApiPanel';
 
 const ALERT_PANEL_OPACITY_KEY = 'ethlab_floating_alert_opacity_v1';
-const ALERT_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
+const ALERT_TIMEFRAMES: Timeframe[] = ['1s', '5s', '10s', '15s', '30s', '45s', '1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'];
 
 export type FloatingAlertTab = 'create' | 'list' | 'channels';
 
@@ -115,6 +120,7 @@ interface FloatingPriceAlertModalProps {
   initialKind?: AlertKind;
   alerts: PriceAlert[];
   channels: AlertChannelsConfig;
+  alertOwnerKey: string;
   serverTelegramConfigured: boolean;
   serverWorkerActive: boolean;
   activeIndicators: ActiveIndicatorConfig[];
@@ -125,6 +131,7 @@ interface FloatingPriceAlertModalProps {
   savedScripts: SavedPineScript[];
   onAddAlert: (input: CreateAlertInput) => Promise<{ ok: boolean; error?: string }>;
   onToggleAlert: (alertId: string) => void;
+  onToggleAlertExchange?: (alertId: string, nextEnabled: boolean) => Promise<{ ok: boolean; error?: string }>;
   onRearmAlert: (alertId: string) => void;
   onDeleteAlert: (alertId: string) => void;
   onUpdateChannels: (next: AlertChannelsConfig) => void;
@@ -175,6 +182,7 @@ export function FloatingPriceAlertModal({
   initialKind = 'price',
   alerts,
   channels,
+  alertOwnerKey,
   serverTelegramConfigured,
   serverWorkerActive,
   activeIndicators,
@@ -185,6 +193,7 @@ export function FloatingPriceAlertModal({
   savedScripts,
   onAddAlert,
   onToggleAlert,
+  onToggleAlertExchange,
   onRearmAlert,
   onDeleteAlert,
   onUpdateChannels,
@@ -236,6 +245,8 @@ export function FloatingPriceAlertModal({
 
   // List filter state
   const [showAllPairs, setShowAllPairs] = useState<boolean>(false);
+  const [listFeedback, setListFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const userTouchedExchangeRef = useRef(false);
 
   // Channels tab UI state
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(() =>
@@ -251,6 +262,7 @@ export function FloatingPriceAlertModal({
   const [testingWebhook, setTestingWebhook] = useState<boolean>(false);
   const [webhookTestFeedback, setWebhookTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [testingExchange, setTestingExchange] = useState<'buy' | 'sell' | null>(null);
+  const [executeRealTestOrder, setExecuteRealTestOrder] = useState<boolean>(false);
   const [exchangeTestFeedback, setExchangeTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const exchangeTemplateRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -316,13 +328,21 @@ export function FloatingPriceAlertModal({
 
     setFormError(null);
     setCreatedNotice(null);
+    setListFeedback(null);
     setMessageInput('');
+    userTouchedExchangeRef.current = false;
     setUseBrowser(channels.browserEnabled);
     setUseSound(channels.soundEnabled);
     setUseTelegram(channels.telegramEnabled);
     setUseWebhook(channels.webhookEnabled);
     setUseExchange(channels.exchangeWebhook.enabled);
   }, [open, draftPrice, draftNonce, activePair.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Keep Create-tab exchange toggle synced if enabled/disabled inside the Channels tab
+  useEffect(() => {
+    if (!open) return;
+    setUseExchange(channels.exchangeWebhook.enabled);
+  }, [open, channels.exchangeWebhook.enabled]);
 
   useEffect(() => {
     try {
@@ -386,6 +406,58 @@ export function FloatingPriceAlertModal({
   const selectedOscSpec = useMemo(() => getAlertOscillatorSpec(oscillatorId), [oscillatorId]);
   const selectedOscDef = useMemo(() => getIndicatorDefinition(oscillatorId), [oscillatorId]);
 
+  const [lbankConfigured, setLbankConfigured] = useState(false);
+  const [mexcConfigured, setMexcConfigured] = useState(false);
+
+  useEffect(() => {
+    if (!open || !alertOwnerKey) return;
+    let mounted = true;
+    void Promise.all([fetchMexcStatus(alertOwnerKey), fetchLBankStatus(alertOwnerKey)]).then(
+      ([mexcSt, lbankSt]) => {
+        if (!mounted) return;
+        const hasMexc = Boolean(mexcSt?.configured);
+        const hasLbank = Boolean(lbankSt?.configured);
+        setMexcConfigured(hasMexc);
+        setLbankConfigured(hasLbank);
+
+        if (userTouchedExchangeRef.current) return;
+
+        const curPreset = channels.exchangeWebhook.presetId;
+        const curReady =
+          curPreset === 'mexc'
+            ? hasMexc
+            : curPreset === 'lbank'
+              ? hasLbank
+              : Boolean(channels.exchangeWebhook.webhookUrl.trim());
+
+        if (curReady && (curPreset === 'mexc' || curPreset === 'lbank')) {
+          setUseExchange(true);
+          if (!channels.exchangeWebhook.enabled) {
+            onUpdateChannels({
+              ...channels,
+              exchangeWebhook: { ...channels.exchangeWebhook, enabled: true },
+            });
+          }
+        } else if (!curReady && (hasMexc || hasLbank)) {
+          const autoPreset: ExchangeWebhookPresetId = hasMexc ? 'mexc' : 'lbank';
+          setUseExchange(true);
+          onUpdateChannels({
+            ...channels,
+            exchangeWebhook: {
+              ...channels.exchangeWebhook,
+              presetId: autoPreset,
+              enabled: true,
+              webhookUrl: '',
+            },
+          });
+        }
+      }
+    );
+    return () => {
+      mounted = false;
+    };
+  }, [open, alertOwnerKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const telegramReady = Boolean(
     channels.telegramChatId.trim() && (channels.telegramBotToken.trim() || serverTelegramConfigured)
   );
@@ -394,7 +466,14 @@ export function FloatingPriceAlertModal({
     () => getExchangeWebhookPreset(channels.exchangeWebhook.presetId),
     [channels.exchangeWebhook.presetId]
   );
-  const exchangeReady = Boolean(channels.exchangeWebhook.webhookUrl.trim());
+  const isDirectLBank = channels.exchangeWebhook.presetId === 'lbank';
+  const isDirectMexc = channels.exchangeWebhook.presetId === 'mexc';
+  const isDirectExchange = isDirectLBank || isDirectMexc;
+  const exchangeReady = isDirectLBank
+    ? lbankConfigured
+    : isDirectMexc
+      ? mexcConfigured
+      : Boolean(channels.exchangeWebhook.webhookUrl.trim());
 
   const parsedTargetPrice = useMemo(() => {
     const cleaned = priceInput.replace(/,/g, '').trim();
@@ -558,11 +637,20 @@ export function FloatingPriceAlertModal({
     const nextPreset = getExchangeWebhookPreset(nextPresetId);
     const currentUrl = channels.exchangeWebhook.webhookUrl.trim();
     const matchesAnyDefault =
-      !currentUrl || EXCHANGE_WEBHOOK_PRESETS.some((p) => p.defaultUrl && p.defaultUrl === currentUrl);
+      !currentUrl ||
+      isDeprecatedExchangeDefaultUrl(currentUrl) ||
+      EXCHANGE_WEBHOOK_PRESETS.some((p) => p.defaultUrl && p.defaultUrl === currentUrl);
+    const shouldAutoEnable =
+      (nextPresetId === 'mexc' && mexcConfigured) ||
+      (nextPresetId === 'lbank' && lbankConfigured);
+    if (shouldAutoEnable) {
+      setUseExchange(true);
+    }
     updateExchangeConfig({
       presetId: nextPresetId,
       webhookUrl: matchesAnyDefault ? nextPreset.defaultUrl : channels.exchangeWebhook.webhookUrl,
       customTemplate: '',
+      ...(shouldAutoEnable ? { enabled: true } : {}),
     });
     setExchangeTestFeedback(null);
   };
@@ -607,11 +695,13 @@ export function FloatingPriceAlertModal({
     if (useExchange) {
       if (!exchangeReady) {
         setFormError(
-          `برای ارسال سیگنال به صرافی ${selectedExchangePreset.shortName}، ابتدا آدرس Webhook API را در تب «تنظیمات کانال‌ها» وارد کنید.`
+          isDirectExchange
+            ? `برای اتصال مستقیم ${isDirectMexc ? 'MEXC' : 'LBank'}، ابتدا API Key و API Secret را در تب «تنظیمات کانال‌ها» روی سرور ذخیره کنید.`
+            : `برای ارسال سیگنال به صرافی ${selectedExchangePreset.shortName}، ابتدا آدرس Webhook API را در تب «تنظیمات کانال‌ها» وارد کنید.`
         );
         return;
       }
-      if (!exchangeTemplatePreview.ok) {
+      if (!isDirectExchange && !exchangeTemplatePreview.ok) {
         setFormError(exchangeTemplatePreview.error);
         return;
       }
@@ -731,20 +821,23 @@ export function FloatingPriceAlertModal({
       return;
     }
 
+    const exSuffix = useExchange
+      ? ` + ارسال خودکار به ${selectedExchangePreset.shortName}`
+      : '';
     if (alertKind === 'price') {
       setCreatedNotice(
-        `هشدار قیمت روی $${formatAssetPrice(finalPrice)} ثبت شد${serverEnabled ? ' و روی سرور ۲۴/۷ فعال گردید.' : '.'}`
+        `هشدار قیمت روی $${formatAssetPrice(finalPrice)} ثبت شد${serverEnabled ? ' (سرور ۲۴/۷)' : ''}${exSuffix}.`
       );
     } else if (alertKind === 'oscillator') {
       setCreatedNotice(
-        `هشدار اسیلاتور ${selectedOscSpec?.shortName ?? oscillatorId} (${alertTimeframe}) روی سرور ۲۴/۷ فعال شد.`
+        `هشدار اسیلاتور ${selectedOscSpec?.shortName ?? oscillatorId} (${alertTimeframe}) روی سرور ۲۴/۷${exSuffix} فعال شد.`
       );
     } else if (alertKind === 'volume') {
       setCreatedNotice(
-        `هشدار حجم ${volumeMaType.toUpperCase()}(${volumeMaLength}) روی تایم‌فریم ${alertTimeframe} در سرور ۲۴/۷ فعال شد.`
+        `هشدار حجم ${volumeMaType.toUpperCase()}(${volumeMaLength}) روی تایم‌فریم ${alertTimeframe} در سرور ۲۴/۷${exSuffix} فعال شد.`
       );
     } else {
-      setCreatedNotice(`هشدار بای/سل پاین‌اسکریپت (${alertTimeframe}) روی سرور ۲۴/۷ فعال شد.`);
+      setCreatedNotice(`هشدار بای/سل پاین‌اسکریپت (${alertTimeframe}) روی سرور ۲۴/۷${exSuffix} فعال شد.`);
     }
     setMessageInput('');
   };
@@ -839,13 +932,25 @@ export function FloatingPriceAlertModal({
 
   const handleTestExchange = async (testAction: 'buy' | 'sell') => {
     setExchangeTestFeedback(null);
-    if (!channels.exchangeWebhook.webhookUrl.trim()) {
-      setExchangeTestFeedback({ ok: false, text: 'ابتدا آدرس Webhook API صرافی را وارد کنید.' });
-      return;
-    }
-    if (!exchangeTemplatePreview.ok) {
-      setExchangeTestFeedback({ ok: false, text: exchangeTemplatePreview.error });
-      return;
+    if (isDirectExchange) {
+      const configured = isDirectMexc ? mexcConfigured : lbankConfigured;
+      const exLabel = isDirectMexc ? 'MEXC' : 'LBank';
+      if (!configured) {
+        setExchangeTestFeedback({
+          ok: false,
+          text: `ابتدا API Key و API Secret صرافی ${exLabel} را با دکمه «ذخیره امن روی سرور» ثبت کنید.`,
+        });
+        return;
+      }
+    } else {
+      if (!channels.exchangeWebhook.webhookUrl.trim()) {
+        setExchangeTestFeedback({ ok: false, text: 'ابتدا آدرس Webhook API صرافی را وارد کنید.' });
+        return;
+      }
+      if (!exchangeTemplatePreview.ok) {
+        setExchangeTestFeedback({ ok: false, text: exchangeTemplatePreview.error });
+        return;
+      }
     }
 
     setTestingExchange(testAction);
@@ -855,7 +960,8 @@ export function FloatingPriceAlertModal({
         ? pineNameDraft.trim() || activePineName || 'ETHLab Pine'
         : activePineName || 'ETHLab Strategy';
     const result = await dispatchRemoteAlertChannels({
-      isTest: true,
+      ownerKey: alertOwnerKey,
+      isTest: !(isDirectExchange && executeRealTestOrder),
       kind: alertKind,
       signalAction: testAction,
       pairLabel: activePair.displayPair,
@@ -883,7 +989,9 @@ export function FloatingPriceAlertModal({
     } else if (result.exchange?.ok) {
       setExchangeTestFeedback({
         ok: true,
-        text: `سیگنال تست ${testAction.toUpperCase()} با موفقیت به ${selectedExchangePreset.shortName} ارسال شد (HTTP ${result.exchange.status ?? 200}).`,
+        text:
+          result.exchange.summaryFa ||
+          `سیگنال تست ${testAction.toUpperCase()} با موفقیت به ${selectedExchangePreset.shortName} ارسال شد (HTTP ${result.exchange.status ?? 200}).`,
       });
     } else {
       setExchangeTestFeedback({
@@ -1936,12 +2044,17 @@ export function FloatingPriceAlertModal({
                     <input
                       type="checkbox"
                       checked={useExchange}
-                      onChange={(e) => setUseExchange(e.target.checked)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        userTouchedExchangeRef.current = true;
+                        setUseExchange(checked);
+                        updateExchangeConfig({ enabled: checked });
+                      }}
                       className="accent-amber-500"
                     />
                     <Zap className="w-3.5 h-3.5 shrink-0 text-amber-400" />
                     <span className="truncate font-semibold">
-                      وبهوک اختصاصی صرافی ({selectedExchangePreset.shortName})
+                      ارسال خودکار به صرافی ({selectedExchangePreset.shortName})
                     </span>
                   </span>
                   <span
@@ -2194,20 +2307,87 @@ export function FloatingPriceAlertModal({
                               </span>
                             )}
                             {item.channels.exchange && (
-                              <span title="وبهوک اختصاصی صرافی">
-                                <Zap className="w-3 h-3 text-amber-400" />
+                              <span
+                                title={`ارسال خودکار به صرافی (${(item.exchangePresetId || selectedExchangePreset.shortName).toUpperCase()})`}
+                                className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] font-bold ${
+                                  isDark
+                                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                    : 'bg-amber-100 text-amber-800 border border-amber-300'
+                                }`}
+                              >
+                                <Zap className="w-2.5 h-2.5" />
+                                {(item.exchangePresetId || selectedExchangePreset.shortName).toUpperCase()}
                               </span>
                             )}
                           </span>
                         </div>
+                        {item.lastEvalError && (
+                          <p className={`text-[10px] break-words ${isDark ? 'text-rose-400' : 'text-rose-600'}`}>
+                            خطای ارزیابی سرور: {item.lastEvalError}
+                          </p>
+                        )}
                         {item.lastSignalSummary && (
                           <p className={`text-[10px] truncate ${isDark ? 'text-amber-300/90' : 'text-amber-700'}`}>
                             آخرین سیگنال: {item.lastSignalSummary}
                           </p>
                         )}
+                        {item.lastDeliverySummary && (
+                          <p
+                            className={`text-[10px] break-words ${
+                              item.lastDeliverySummary.includes('✕') || item.lastDeliverySummary.includes('خطا')
+                                ? isDark
+                                  ? 'text-rose-400'
+                                  : 'text-rose-600'
+                                : isDark
+                                  ? 'text-emerald-400/90'
+                                  : 'text-emerald-700'
+                            }`}
+                          >
+                            نتیجه ارسال: {item.lastDeliverySummary}
+                          </p>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        {onToggleAlertExchange && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setListFeedback(null);
+                              const nextEnabled = !Boolean(item.channels.exchange);
+                              const res = await onToggleAlertExchange(item.id, nextEnabled);
+                              if (!res.ok) {
+                                setListFeedback({
+                                  ok: false,
+                                  text: res.error || 'تغییر وضعیت اتصال به صرافی ناموفق بود.',
+                                });
+                              } else {
+                                setListFeedback({
+                                  ok: true,
+                                  text: nextEnabled
+                                    ? `ارسال خودکار به ${selectedExchangePreset.shortName} برای این هشدار فعال شد.`
+                                    : 'ارسال خودکار به صرافی برای این هشدار غیرفعال شد.',
+                                });
+                              }
+                            }}
+                            title={
+                              item.channels.exchange
+                                ? `غیرفعال کردن ارسال خودکار به ${(item.exchangePresetId || selectedExchangePreset.shortName).toUpperCase()}`
+                                : `فعال کردن ارسال خودکار سفارش به ${selectedExchangePreset.shortName}`
+                            }
+                            className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+                              item.channels.exchange
+                                ? isDark
+                                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                                  : 'border-amber-500 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                : isDark
+                                  ? 'border-slate-700 text-slate-500 hover:text-amber-300 hover:border-amber-500/50'
+                                  : 'border-slate-300 text-slate-400 hover:text-amber-700 hover:border-amber-400'
+                            }`}
+                          >
+                            <Zap className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         {!item.active && item.triggerCount > 0 ? (
                           <button
                             type="button"
@@ -2252,6 +2432,21 @@ export function FloatingPriceAlertModal({
                   );
                 })}
               </div>
+            )}
+            {listFeedback && (
+              <p
+                className={`text-[10.5px] font-medium ${
+                  listFeedback.ok
+                    ? isDark
+                      ? 'text-emerald-400'
+                      : 'text-emerald-700'
+                    : isDark
+                      ? 'text-rose-400'
+                      : 'text-rose-600'
+                }`}
+              >
+                {listFeedback.text}
+              </p>
             )}
           </div>
         )}
@@ -2305,83 +2500,107 @@ export function FloatingPriceAlertModal({
                 {selectedExchangePreset.guideFa}
               </p>
 
-              {/* Webhook API URL */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label className={`text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
-                    آدرس Webhook API صرافی ({selectedExchangePreset.shortName})
-                  </label>
-                  {selectedExchangePreset.defaultUrl && (
-                    <button
-                      type="button"
-                      onClick={() => updateExchangeConfig({ webhookUrl: selectedExchangePreset.defaultUrl })}
-                      className={`text-[10px] font-semibold underline underline-offset-2 cursor-pointer ${
-                        isDark ? 'text-amber-400 hover:text-amber-300' : 'text-amber-700 hover:text-amber-800'
-                      }`}
-                    >
-                      پرکردن آدرس رسمی
-                    </button>
-                  )}
-                </div>
-                <input
-                  type="url"
-                  dir="ltr"
-                  value={channels.exchangeWebhook.webhookUrl}
-                  onChange={(e) => updateExchangeConfig({ webhookUrl: e.target.value })}
-                  placeholder={selectedExchangePreset.urlPlaceholder}
-                  className={`w-full px-2.5 py-1.5 rounded-lg border text-[11.5px] font-mono-num outline-none ${inputBaseClass}`}
+              {isDirectLBank ? (
+                <LBankDirectApiPanel
+                  ownerKey={alertOwnerKey}
+                  isDark={isDark}
+                  onConfiguredChange={setLbankConfigured}
+                  onSavedCredentials={() => {
+                    setUseExchange(true);
+                    updateExchangeConfig({ enabled: true });
+                  }}
                 />
-              </div>
+              ) : isDirectMexc ? (
+                <MexcDirectApiPanel
+                  ownerKey={alertOwnerKey}
+                  isDark={isDark}
+                  onConfiguredChange={setMexcConfigured}
+                  onSavedCredentials={() => {
+                    setUseExchange(true);
+                    updateExchangeConfig({ enabled: true });
+                  }}
+                />
+              ) : (
+                <>
+                  {/* Webhook API URL */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className={`text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                        آدرس Webhook API صرافی ({selectedExchangePreset.shortName})
+                      </label>
+                      {selectedExchangePreset.defaultUrl && (
+                        <button
+                          type="button"
+                          onClick={() => updateExchangeConfig({ webhookUrl: selectedExchangePreset.defaultUrl })}
+                          className={`text-[10px] font-semibold underline underline-offset-2 cursor-pointer ${
+                            isDark ? 'text-amber-400 hover:text-amber-300' : 'text-amber-700 hover:text-amber-800'
+                          }`}
+                        >
+                          پرکردن آدرس رسمی
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="url"
+                      dir="ltr"
+                      value={channels.exchangeWebhook.webhookUrl}
+                      onChange={(e) => updateExchangeConfig({ webhookUrl: e.target.value })}
+                      placeholder={selectedExchangePreset.urlPlaceholder}
+                      className={`w-full px-2.5 py-1.5 rounded-lg border text-[11.5px] font-mono-num outline-none ${inputBaseClass}`}
+                    />
+                  </div>
 
-              {/* Signal Token / Passphrase */}
-              <div className="space-y-1">
-                <label className={`block text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
-                  {selectedExchangePreset.tokenLabel}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showExchangeToken ? 'text' : 'password'}
-                    dir="ltr"
-                    value={channels.exchangeWebhook.signalToken}
-                    onChange={(e) => updateExchangeConfig({ signalToken: e.target.value })}
-                    placeholder={selectedExchangePreset.tokenPlaceholder}
-                    className={`w-full pl-8 pr-2.5 py-1.5 rounded-lg border text-[11.5px] font-mono-num outline-none ${inputBaseClass}`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowExchangeToken((v) => !v)}
-                    aria-label="نمایش یا مخفی کردن توکن صرافی"
-                    className={`absolute left-2 top-1/2 -translate-y-1/2 p-0.5 cursor-pointer ${
-                      isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                  >
-                    {showExchangeToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-              </div>
+                  {/* Signal Token / Passphrase */}
+                  <div className="space-y-1">
+                    <label className={`block text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                      {selectedExchangePreset.tokenLabel}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showExchangeToken ? 'text' : 'password'}
+                        dir="ltr"
+                        value={channels.exchangeWebhook.signalToken}
+                        onChange={(e) => updateExchangeConfig({ signalToken: e.target.value })}
+                        placeholder={selectedExchangePreset.tokenPlaceholder}
+                        className={`w-full pl-8 pr-2.5 py-1.5 rounded-lg border text-[11.5px] font-mono-num outline-none ${inputBaseClass}`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowExchangeToken((v) => !v)}
+                        aria-label="نمایش یا مخفی کردن توکن صرافی"
+                        className={`absolute left-2 top-1/2 -translate-y-1/2 p-0.5 cursor-pointer ${
+                          isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        {showExchangeToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
 
-              {/* Optional Bot ID (3Commas / Custom) */}
-              {(selectedExchangePreset.needsBotId || selectedExchangePreset.id === 'custom') && (
-                <div className="space-y-1">
-                  <label className={`block text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
-                    شناسه ربات (Bot ID — متغیر {'{{bot_id}}'})
-                  </label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={channels.exchangeWebhook.botId}
-                    onChange={(e) => updateExchangeConfig({ botId: e.target.value })}
-                    placeholder="مثلاً 12345678"
-                    className={`w-full px-2.5 py-1.5 rounded-lg border text-[11.5px] font-mono-num outline-none ${inputBaseClass}`}
-                  />
-                </div>
+                  {/* Optional Bot ID (3Commas / Custom) */}
+                  {(selectedExchangePreset.needsBotId || selectedExchangePreset.id === 'custom') && (
+                    <div className="space-y-1">
+                      <label className={`block text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                        شناسه ربات (Bot ID — متغیر {'{{bot_id}}'})
+                      </label>
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={channels.exchangeWebhook.botId}
+                        onChange={(e) => updateExchangeConfig({ botId: e.target.value })}
+                        placeholder="مثلاً 12345678"
+                        className={`w-full px-2.5 py-1.5 rounded-lg border text-[11.5px] font-mono-num outline-none ${inputBaseClass}`}
+                      />
+                    </div>
+                  )}
+                </>
               )}
 
               {/* Order Size + Symbol Override */}
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
                   <label className={`block text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
-                    حجم / درصد سفارش ({'{{order_size}}'})
+                    {isDirectExchange ? 'حجم سفارش (دلار یا مقدار ارز)' : `حجم / درصد سفارش ({{order_size}})`}
                   </label>
                   <input
                     type="text"
@@ -2402,11 +2621,13 @@ export function FloatingPriceAlertModal({
                     value={channels.exchangeWebhook.symbolOverride}
                     onChange={(e) => updateExchangeConfig({ symbolOverride: e.target.value })}
                     placeholder={
-                      selectedExchangePreset.id === 'okx'
-                        ? 'خودکار: ETH-USDT-SWAP'
-                        : selectedExchangePreset.id === 'mexc'
-                          ? 'خودکار: ETH_USDT'
-                          : 'خودکار: ETHUSDT'
+                      selectedExchangePreset.id === 'lbank'
+                        ? 'خودکار: eth_usdt'
+                        : selectedExchangePreset.id === 'okx'
+                          ? 'خودکار: ETH-USDT-SWAP'
+                          : selectedExchangePreset.id === 'mexc'
+                            ? 'خودکار: ETH_USDT'
+                            : 'خودکار: ETHUSDT'
                     }
                     className={`w-full px-2.5 py-1.5 rounded-lg border text-[11.5px] font-mono-num outline-none ${inputBaseClass}`}
                   />
@@ -2511,7 +2732,8 @@ export function FloatingPriceAlertModal({
                 </div>
               )}
 
-              {/* Editable Strategy JSON Template */}
+              {/* Editable Strategy JSON Template (for webhook-based exchanges only) */}
+              {!isDirectExchange && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label className={`text-[10.5px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
@@ -2626,10 +2848,36 @@ export function FloatingPriceAlertModal({
                   </div>
                 )}
               </div>
+              )}
 
               <p className={`text-[10px] leading-relaxed ${isDark ? 'text-slate-500' : 'text-slate-500'}`}>
                 توکن سیگنال شما روی سرور به‌صورت رمزنگاری‌شده ذخیره می‌شود و در سیگنال‌های Buy/Sell پاین‌اسکریپت، اسیلاتورها و قیمت به‌صورت ۲۴ ساعته ارسال می‌گردد.
               </p>
+
+              {/* Real Order Toggle for Direct API Exchanges (MEXC / LBank) */}
+              {isDirectExchange && (
+                <label
+                  className={`flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-[10.5px] cursor-pointer select-none ${
+                    executeRealTestOrder
+                      ? isDark
+                        ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                        : 'border-amber-400 bg-amber-50 text-amber-900'
+                      : isDark
+                        ? 'border-slate-800 bg-slate-950/60 text-slate-400'
+                        : 'border-slate-200 bg-slate-50 text-slate-600'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={executeRealTestOrder}
+                    onChange={(e) => setExecuteRealTestOrder(e.target.checked)}
+                    className="rounded accent-amber-500 cursor-pointer"
+                  />
+                  <span>
+                    <strong>اجرای واقعی سفارش روی {isDirectMexc ? 'MEXC' : 'LBank'}</strong> (در صورت فعال بودن، دکمه‌های زیر سفارش واقعی با موجودی حساب ثبت می‌کنند؛ در غیر این صورت فقط موجودی و پیش‌نمایش تست می‌شود)
+                  </span>
+                </label>
+              )}
 
               {/* Live Buy / Sell Test Buttons */}
               <div className="flex items-center gap-2 pt-0.5 flex-wrap">
@@ -2645,7 +2893,7 @@ export function FloatingPriceAlertModal({
                 >
                   {testingExchange === 'buy'
                     ? 'در حال ارسال...'
-                    : `ارسال تست Buy (${channels.exchangeWebhook.buyOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
+                    : `${isDirectExchange && executeRealTestOrder ? 'اجرای واقعی Buy' : 'ارسال تست Buy'} (${channels.exchangeWebhook.buyOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
                 </button>
                 <button
                   type="button"
@@ -2659,7 +2907,7 @@ export function FloatingPriceAlertModal({
                 >
                   {testingExchange === 'sell'
                     ? 'در حال ارسال...'
-                    : `ارسال تست Sell (${channels.exchangeWebhook.sellOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
+                    : `${isDirectExchange && executeRealTestOrder ? 'اجرای واقعی Sell' : 'ارسال تست Sell'} (${channels.exchangeWebhook.sellOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
                 </button>
               </div>
 

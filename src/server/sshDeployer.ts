@@ -7,6 +7,7 @@ import path from 'node:path';
 import { Client as SshClient, type SFTPWrapper } from 'ssh2';
 import * as tar from 'tar';
 import type {
+  SavedSshConfigView,
   SshDeployConfigInput,
   SshDeployJobStatus,
   SshDeployStepId,
@@ -27,6 +28,235 @@ interface ValidatedSshInput {
   enableSsl: boolean;
   sslEmail: string;
   includeCurrentData: boolean;
+  mode: 'install' | 'update';
+  backupToRoot: boolean;
+}
+
+interface StoredSshConfigRecord {
+  version: 1;
+  domain: string;
+  includeWww: boolean;
+  host: string;
+  port: number;
+  username: string;
+  passwordEnc?: string;
+  appPort: number;
+  installDir: string;
+  enableSsl: boolean;
+  sslEmail: string;
+  updatedAtMs: number;
+}
+
+const SSH_CACHE_DIR = path.resolve(process.cwd(), '.cache');
+const SSH_CONFIG_PATH = path.resolve(SSH_CACHE_DIR, 'ssh-deploy-config.json');
+const SSH_KEY_PATH = path.resolve(SSH_CACHE_DIR, '.ssh-deploy-key');
+
+function getOrCreateSshEncKey(): Buffer {
+  const envKey = (process.env.SSH_CONFIG_ENC_KEY || '').trim();
+  if (envKey) {
+    return crypto.createHash('sha256').update(envKey).digest();
+  }
+  if (!fs.existsSync(SSH_CACHE_DIR)) {
+    fs.mkdirSync(SSH_CACHE_DIR, { recursive: true });
+  }
+  try {
+    if (fs.existsSync(SSH_KEY_PATH)) {
+      const hex = fs.readFileSync(SSH_KEY_PATH, 'utf8').trim();
+      if (/^[a-f0-9]{64}$/i.test(hex)) {
+        return Buffer.from(hex, 'hex');
+      }
+    }
+  } catch {
+    // regenerate below
+  }
+  const key = crypto.randomBytes(32);
+  try {
+    fs.writeFileSync(SSH_KEY_PATH, key.toString('hex'), { mode: 0o600 });
+  } catch {
+    // fallback in-memory key if filesystem read-only
+  }
+  return key;
+}
+
+function encryptSshSecret(plain: string): string {
+  if (!plain) return '';
+  const key = getOrCreateSshEncKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+}
+
+function decryptSshSecret(payload: string | undefined): string {
+  if (!payload) return '';
+  const parts = payload.split(':');
+  if (parts.length !== 3) return '';
+  try {
+    const key = getOrCreateSshEncKey();
+    const iv = Buffer.from(parts[0], 'hex');
+    const tag = Buffer.from(parts[1], 'hex');
+    const data = Buffer.from(parts[2], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function readStoredSshConfig(): StoredSshConfigRecord | null {
+  try {
+    if (!fs.existsSync(SSH_CONFIG_PATH)) return null;
+    const parsed = JSON.parse(fs.readFileSync(SSH_CONFIG_PATH, 'utf8')) as Partial<StoredSshConfigRecord>;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.host !== 'string' || !parsed.host.trim()) {
+      return null;
+    }
+    return {
+      version: 1,
+      domain: typeof parsed.domain === 'string' ? parsed.domain : '',
+      includeWww: parsed.includeWww === true,
+      host: parsed.host.trim(),
+      port: Number.isInteger(parsed.port) ? (parsed.port as number) : 22,
+      username: typeof parsed.username === 'string' && parsed.username.trim() ? parsed.username.trim() : 'root',
+      passwordEnc: typeof parsed.passwordEnc === 'string' ? parsed.passwordEnc : undefined,
+      appPort: Number.isInteger(parsed.appPort) ? (parsed.appPort as number) : 3000,
+      installDir: typeof parsed.installDir === 'string' ? parsed.installDir : '',
+      enableSsl: parsed.enableSsl !== false,
+      sslEmail: typeof parsed.sslEmail === 'string' ? parsed.sslEmail : '',
+      updatedAtMs: typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function toSavedSshConfigView(rec: StoredSshConfigRecord | null): SavedSshConfigView {
+  if (!rec) {
+    return {
+      configured: false,
+      domain: '',
+      includeWww: true,
+      host: '',
+      port: 22,
+      username: 'root',
+      hasSavedPassword: false,
+      appPort: 3000,
+      installDir: '',
+      enableSsl: true,
+      sslEmail: '',
+      updatedAtMs: null,
+    };
+  }
+  return {
+    configured: true,
+    domain: rec.domain,
+    includeWww: rec.includeWww,
+    host: rec.host,
+    port: rec.port,
+    username: rec.username,
+    hasSavedPassword: Boolean(rec.passwordEnc && decryptSshSecret(rec.passwordEnc)),
+    appPort: rec.appPort,
+    installDir: rec.installDir,
+    enableSsl: rec.enableSsl,
+    sslEmail: rec.sslEmail,
+    updatedAtMs: rec.updatedAtMs,
+  };
+}
+
+export function getSavedSshConfigView(): SavedSshConfigView {
+  return toSavedSshConfigView(readStoredSshConfig());
+}
+
+export function clearSavedSshConfig(): SavedSshConfigView {
+  try {
+    if (fs.existsSync(SSH_CONFIG_PATH)) {
+      fs.unlinkSync(SSH_CONFIG_PATH);
+    }
+  } catch {
+    // ignore
+  }
+  return toSavedSshConfigView(null);
+}
+
+export async function saveSshConfig(raw: SshDeployConfigInput): Promise<SavedSshConfigView> {
+  const existing = readStoredSshConfig();
+  const cleanDomain = typeof raw.domain === 'string'
+    ? raw.domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+    : '';
+  if (cleanDomain && (cleanDomain.length > 253 || !DOMAIN_RE.test(cleanDomain))) {
+    throw new Error('فرمت نام دامنه نامعتبر است.');
+  }
+
+  const host = typeof raw.host === 'string' ? raw.host.trim() : '';
+  if (!host || host.length > 253) {
+    throw new Error('لطفاً آی‌پی یا آدرس سرور لینوکس را وارد کنید.');
+  }
+  await assertPublicHost(host);
+
+  const port = Number(raw.port ?? 22);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('پورت SSH باید عددی بین ۱ تا ۶۵۵۳۵ باشد.');
+  }
+
+  const username = typeof raw.username === 'string' ? raw.username.trim() : '';
+  if (!username || !USERNAME_RE.test(username)) {
+    throw new Error('نام کاربری SSH نامعتبر است (فقط حروف کوچک انگلیسی، عدد، _ و - مجاز است).');
+  }
+
+  const appPort = Number(raw.appPort ?? 3000);
+  if (!Number.isInteger(appPort) || appPort < 1024 || appPort > 65535) {
+    throw new Error('پورت داخلی برنامه باید بین ۱۰۲۴ تا ۶۵۵۳۵ باشد.');
+  }
+
+  const rawInstallDir =
+    typeof raw.installDir === 'string' && raw.installDir.trim()
+      ? raw.installDir.trim().replace(/\/+$/, '')
+      : '';
+  if (rawInstallDir && (!INSTALL_DIR_RE.test(rawInstallDir) || rawInstallDir.includes('..'))) {
+    throw new Error('مسیر نصب نامعتبر است. باید زیر /var/www/ یا /opt/ یا /srv/ باشد (مثلاً /var/www/mysite).');
+  }
+
+  const sslEmail = typeof raw.sslEmail === 'string' ? raw.sslEmail.trim() : '';
+  if (sslEmail && (sslEmail.length > 160 || !EMAIL_RE.test(sslEmail))) {
+    throw new Error('ایمیل SSL واردشده معتبر نیست.');
+  }
+
+  const typedPassword = typeof raw.password === 'string' ? raw.password : '';
+  if (typedPassword.length > 512) {
+    throw new Error('طول رمز عبور SSH بیش از حد مجاز است.');
+  }
+
+  let passwordEnc: string | undefined;
+  if (typedPassword) {
+    passwordEnc = encryptSshSecret(typedPassword);
+  } else if (raw.useSavedPassword !== false && existing?.passwordEnc) {
+    passwordEnc = existing.passwordEnc;
+  }
+
+  const nextRecord: StoredSshConfigRecord = {
+    version: 1,
+    domain: cleanDomain,
+    includeWww: raw.includeWww === true,
+    host,
+    port,
+    username,
+    passwordEnc,
+    appPort,
+    installDir: rawInstallDir,
+    enableSsl: raw.enableSsl !== false,
+    sslEmail,
+    updatedAtMs: Date.now(),
+  };
+
+  if (!fs.existsSync(SSH_CACHE_DIR)) {
+    fs.mkdirSync(SSH_CACHE_DIR, { recursive: true });
+  }
+  const tmpPath = `${SSH_CONFIG_PATH}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(nextRecord, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpPath, SSH_CONFIG_PATH);
+
+  return toSavedSshConfigView(nextRecord);
 }
 
 interface ActiveDeployJob {
@@ -147,9 +377,15 @@ export async function validateSshInput(raw: SshDeployConfigInput, requireDomain:
     throw new Error('نام کاربری SSH نامعتبر است (فقط حروف کوچک انگلیسی، عدد، _ و - مجاز است).');
   }
 
-  const password = typeof raw.password === 'string' ? raw.password : '';
+  let password = typeof raw.password === 'string' ? raw.password : '';
+  if (!password && raw.useSavedPassword) {
+    const saved = readStoredSshConfig();
+    if (saved?.passwordEnc) {
+      password = decryptSshSecret(saved.passwordEnc);
+    }
+  }
   if (!password || password.length > 512) {
-    throw new Error('لطفاً رمز عبور SSH را وارد کنید.');
+    throw new Error('لطفاً رمز عبور SSH را وارد کنید (یا ابتدا مشخصات سرور را ذخیره نمایید).');
   }
 
   const appPort = Number(raw.appPort ?? 3000);
@@ -171,6 +407,8 @@ export async function validateSshInput(raw: SshDeployConfigInput, requireDomain:
     throw new Error('ایمیل SSL واردشده معتبر نیست.');
   }
 
+  const mode: 'install' | 'update' = raw.mode === 'update' ? 'update' : 'install';
+
   return {
     domain: cleanDomain,
     includeWww: raw.includeWww === true && cleanDomain.split('.').length === 2,
@@ -183,7 +421,9 @@ export async function validateSshInput(raw: SshDeployConfigInput, requireDomain:
     installDir: rawInstallDir,
     enableSsl: raw.enableSsl !== false,
     sslEmail,
-    includeCurrentData: raw.includeCurrentData !== false,
+    includeCurrentData: mode === 'update' ? false : raw.includeCurrentData !== false,
+    mode,
+    backupToRoot: mode === 'update' ? raw.backupToRoot !== false : false,
   };
 }
 
@@ -481,6 +721,7 @@ async function buildProjectArchive(includeCurrentData: boolean): Promise<{ archi
       '.cache/admin-api-config.json',
       '.cache/accounts',
       '.cache/server-alerts.json',
+      '.cache/workspace-profiles.json',
     ];
     for (const rel of safeCacheFiles) {
       if (fs.existsSync(path.resolve(rootDir, rel))) {
@@ -751,6 +992,126 @@ echo "::DEPLOY_COMPLETE::"
 `;
 }
 
+function buildRemoteUpdateScript(cfg: ValidatedSshInput, remoteTarPath: string): string {
+  const slug = (cfg.domain || 'site').replace(/[^a-z0-9.-]/g, '-').slice(0, 48);
+  const pm2AppName = `app-${cfg.domain.replace(/[^a-z0-9]+/g, '-').slice(0, 42)}`;
+
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+DOMAIN="${cfg.domain}"
+SLUG="${slug}"
+INSTALL_DIR="${cfg.installDir}"
+APP_PORT="${cfg.appPort}"
+PM2_APP_NAME="${pm2AppName}"
+TAR_PATH="${remoteTarPath}"
+BACKUP_TO_ROOT="${cfg.backupToRoot ? '1' : '0'}"
+
+if [ "$BACKUP_TO_ROOT" = "1" ]; then
+  echo "::STEP::backup::running::ساخت بکاپ محلی از سرور اصلی در پوشه /root..."
+  mkdir -p /root
+  STAMP=$(date +"%Y%m%d-%H%M%S")
+  BACKUP_FILE="/root/backup-\${SLUG}-\${STAMP}.tar.gz"
+  if [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
+    tar -czf "$BACKUP_FILE" \
+      --exclude='node_modules' \
+      --exclude='dist' \
+      --exclude='.vite' \
+      -C "$(dirname "$INSTALL_DIR")" "$(basename "$INSTALL_DIR")"
+    if [ ! -s "$BACKUP_FILE" ]; then
+      echo "ERROR: ساخت فایل بکاپ در /root ناموفق بود. عملیات آپدیت برای حفظ امنیت متوقف شد." >&2
+      exit 1
+    fi
+    chmod 600 "$BACKUP_FILE" || true
+    BACKUP_SIZE=$(du -h "$BACKUP_FILE" | awk '{print $1}')
+    echo "::BACKUP_PATH::$BACKUP_FILE"
+    echo "::BACKUP_SIZE::$BACKUP_SIZE"
+    echo "::STEP::backup::done::بکاپ محلی در $BACKUP_FILE ذخیره شد ($BACKUP_SIZE)"
+  else
+    echo "::STEP::backup::warning::پوشه $INSTALL_DIR خالی یا جدید بود؛ بکاپ قبلی وجود نداشت و نصب ادامه یافت"
+  fi
+else
+  echo "::STEP::backup::skipped::بکاپ قبل از آپدیت غیرفعال انتخاب شده بود"
+fi
+
+echo "::STEP::upload::running::استخراج فایل‌های جدید بدون تغییر در اطلاعات و دیتابیس فعلی (.cache)..."
+mkdir -p "$INSTALL_DIR"
+tar -xzf "$TAR_PATH" -C "$INSTALL_DIR"
+rm -f "$TAR_PATH"
+echo "::STEP::upload::done::سورس جدید در $INSTALL_DIR جایگزین شد (دیتای کاربران و تنظیمات حفظ شد)"
+
+echo "::STEP::build::running::نصب وابستگی‌ها و بیلد نسخه جدید پروداکشن..."
+cd "$INSTALL_DIR"
+if ! command -v node >/dev/null 2>&1; then
+  echo "ERROR: Node.js روی سرور یافت نشد. ابتدا یک‌بار از حالت نصب اولیه استفاده کنید." >&2
+  exit 1
+fi
+if ! command -v pm2 >/dev/null 2>&1; then
+  npm install -g pm2
+fi
+npm install --include=dev --legacy-peer-deps --no-audit --no-fund
+NODE_OPTIONS="--max-old-space-size=1536" ./node_modules/.bin/vite build
+echo "::STEP::build::done::بیلد نسخه جدید با موفقیت انجام شد"
+
+echo "::STEP::pm2::running::راه‌اندازی مجدد سرویس سایت ($PM2_APP_NAME) و بررسی سلامت..."
+if [ ! -f "$INSTALL_DIR/ecosystem.config.cjs" ]; then
+  cat > "$INSTALL_DIR/ecosystem.config.cjs" <<'EOFPM2'
+module.exports = {
+  apps: [
+    {
+      name: "${pm2AppName}",
+      cwd: "${cfg.installDir}",
+      script: "./node_modules/.bin/tsx",
+      args: "server.ts",
+      interpreter: "none",
+      instances: 1,
+      autorestart: true,
+      watch: false,
+      max_memory_restart: "900M",
+      env: {
+        NODE_ENV: "production",
+        PORT: "${cfg.appPort}",
+        APP_URL: "https://${cfg.domain}"
+      }
+    }
+  ]
+};
+EOFPM2
+fi
+
+if pm2 describe "$PM2_APP_NAME" >/dev/null 2>&1; then
+  pm2 restart "$PM2_APP_NAME" --update-env
+else
+  pm2 start "$INSTALL_DIR/ecosystem.config.cjs"
+fi
+pm2 save
+
+OK_HEALTH=0
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if curl -fsS "http://127.0.0.1:$APP_PORT/api/site-settings" >/dev/null 2>&1; then
+    OK_HEALTH=1
+    break
+  fi
+  sleep 1
+done
+if [ "$OK_HEALTH" != "1" ]; then
+  echo "هشدار: بررسی سلامت اولیه سرور طول کشید. لاگ PM2:"
+  pm2 logs "$PM2_APP_NAME" --lines 25 --nostream || true
+fi
+
+if [ -d "/etc/letsencrypt/live/$DOMAIN" ] || grep -Rqs "listen 443" "/etc/nginx/sites-enabled/$DOMAIN" "/etc/nginx/conf.d/$DOMAIN.conf" 2>/dev/null; then
+  echo "::SSL_ACTIVE::1"
+else
+  echo "::SSL_ACTIVE::0"
+fi
+
+echo "::STEP::pm2::done::سایت با موفقیت آپدیت و ری‌استارت شد (پورت $APP_PORT)"
+echo "::DEPLOY_COMPLETE::"
+`;
+}
+
 const jobs = new Map<string, ActiveDeployJob>();
 const MAX_JOBS = 12;
 const MAX_LOG_LINES = 400;
@@ -766,7 +1127,21 @@ function pruneOldJobs() {
   }
 }
 
-function createInitialSteps(enableSsl: boolean): SshDeployStepState[] {
+function createInitialSteps(mode: 'install' | 'update', enableSsl: boolean, backupToRoot: boolean): SshDeployStepState[] {
+  if (mode === 'update') {
+    return [
+      { id: 'package', label: 'بسته‌بندی سورس جدید سایت', status: 'pending' },
+      { id: 'connect', label: 'اتصال به سرور اصلی (SSH)', status: 'pending' },
+      {
+        id: 'backup',
+        label: 'بکاپ محلی سرور در /root',
+        status: backupToRoot ? 'pending' : 'skipped',
+      },
+      { id: 'upload', label: 'آپلود و جایگزینی فایل‌های جدید', status: 'pending' },
+      { id: 'build', label: 'نصب پکیج‌ها و بیلد نسخه جدید', status: 'pending' },
+      { id: 'pm2', label: 'ری‌استارت PM2 و بررسی سلامت', status: 'pending' },
+    ];
+  }
   return [
     { id: 'package', label: 'بسته‌بندی فایل‌های پروژه', status: 'pending' },
     { id: 'connect', label: 'اتصال به سرور لینوکس (SSH)', status: 'pending' },
@@ -808,17 +1183,25 @@ function appendLog(job: ActiveDeployJob, line: string) {
 
 export async function startSshDeployJob(rawInput: SshDeployConfigInput): Promise<SshDeployJobStatus> {
   const cfg = await validateSshInput(rawInput, true);
+  if (rawInput.saveConfig) {
+    await saveSshConfig({
+      ...rawInput,
+      password: rawInput.password || undefined,
+      useSavedPassword: true,
+    });
+  }
   // Prevent concurrent deployments to the exact same host
   for (const existing of jobs.values()) {
     if (existing.state.status === 'running' && existing.state.host === cfg.host) {
-      throw new Error('یک عملیات نصب هم‌اکنون روی این سرور در حال اجراست. لطفاً تا پایان آن صبر کنید.');
+      throw new Error('یک عملیات نصب یا آپدیت هم‌اکنون روی این سرور در حال اجراست. لطفاً تا پایان آن صبر کنید.');
     }
   }
 
-  const jobId = `deploy_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  const jobId = `${cfg.mode === 'update' ? 'update' : 'deploy'}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
   const activeJob: ActiveDeployJob = {
     state: {
       jobId,
+      mode: cfg.mode,
       status: 'running',
       domain: cfg.domain,
       host: cfg.host,
@@ -830,8 +1213,10 @@ export async function startSshDeployJob(rawInput: SshDeployConfigInput): Promise
       finishedAtMs: null,
       siteUrl: null,
       sslActive: false,
+      backupPath: null,
+      backupSizeText: null,
       error: null,
-      steps: createInitialSteps(cfg.enableSsl),
+      steps: createInitialSteps(cfg.mode, cfg.enableSsl, cfg.backupToRoot),
       logs: [],
     },
     sshClient: null,
@@ -845,16 +1230,31 @@ export async function startSshDeployJob(rawInput: SshDeployConfigInput): Promise
   return cloneJobState(activeJob.state);
 }
 
+export async function startSshUpdateJob(rawInput: SshDeployConfigInput): Promise<SshDeployJobStatus> {
+  return startSshDeployJob({
+    ...rawInput,
+    mode: 'update',
+    backupToRoot: rawInput.backupToRoot !== false,
+    includeCurrentData: false,
+    saveConfig: rawInput.saveConfig !== false,
+  });
+}
+
 async function runDeployPipeline(job: ActiveDeployJob, cfg: ValidatedSshInput): Promise<void> {
   let localTarPath: string | null = null;
   const remoteId = crypto.randomBytes(5).toString('hex');
   const remoteTarPath = `/tmp/ethlab-bundle-${remoteId}.tar.gz`;
-  const remoteScriptPath = `/tmp/ethlab-install-${remoteId}.sh`;
+  const remoteScriptPath = `/tmp/ethlab-${cfg.mode === 'update' ? 'update' : 'install'}-${remoteId}.sh`;
 
   try {
     // 1. Package project files
     updateStep(job, 'package', 'running', 'در حال فشرده‌سازی فایل‌های پروژه...');
-    appendLog(job, 'شروع بسته‌بندی فایل‌های سورس پروژه...');
+    appendLog(
+      job,
+      cfg.mode === 'update'
+        ? 'شروع بسته‌بندی فایل‌های سورس جدید (بدون تغییر در دیتابیس و .cache سرور اصلی)...'
+        : 'شروع بسته‌بندی فایل‌های سورس پروژه...'
+    );
     const packed = await buildProjectArchive(cfg.includeCurrentData);
     localTarPath = packed.archivePath;
     const sizeMb = (packed.sizeBytes / (1024 * 1024)).toFixed(2);
@@ -873,7 +1273,7 @@ async function runDeployPipeline(job: ActiveDeployJob, cfg: ValidatedSshInput): 
 
     if (job.cancelled) throw new Error('عملیات توسط مدیر لغو شد.');
 
-    // 3. Upload bundle & install script via SFTP
+    // 3. Upload bundle & remote script via SFTP
     updateStep(job, 'upload', 'running', 'در حال آپلود فایل‌های پروژه به سرور...');
     appendLog(job, `شروع آپلود بسته پروژه (${sizeMb} MB) از طریق SFTP...`);
     const sftp = await getSftp(conn);
@@ -881,14 +1281,22 @@ async function runDeployPipeline(job: ActiveDeployJob, cfg: ValidatedSshInput): 
       updateStep(job, 'upload', 'running', `آپلود ${pct}%`);
       appendLog(job, `پیشرفت آپلود: ${pct}%`);
     });
-    const scriptContent = buildRemoteInstallScript(cfg, remoteTarPath);
+    const scriptContent =
+      cfg.mode === 'update'
+        ? buildRemoteUpdateScript(cfg, remoteTarPath)
+        : buildRemoteInstallScript(cfg, remoteTarPath);
     await writeTextViaSftp(sftp, scriptContent, remoteScriptPath, 0o700);
     sftp.end();
-    appendLog(job, 'آپلود بسته پروژه و اسکریپت نصب با موفقیت تمام شد.');
+    appendLog(
+      job,
+      cfg.mode === 'update'
+        ? 'آپلود بسته آپدیت تمام شد؛ شروع بکاپ در /root و به‌روزرسانی...'
+        : 'آپلود بسته پروژه و اسکریپت نصب با موفقیت تمام شد.'
+    );
 
     if (job.cancelled) throw new Error('عملیات توسط مدیر لغو شد.');
 
-    // 4. Execute remote installation script (root or sudo -S)
+    // 4. Execute remote script (root or sudo -S)
     const isRoot = cfg.username === 'root';
     const cmd = isRoot
       ? `bash ${remoteScriptPath}; EXIT_CODE=$?; rm -f ${remoteScriptPath} ${remoteTarPath}; exit $EXIT_CODE`
@@ -898,7 +1306,7 @@ async function runDeployPipeline(job: ActiveDeployJob, cfg: ValidatedSshInput): 
     const result = await execRemote(conn, cmd, {
       stdinData: isRoot ? undefined : `${cfg.password}\n`,
       secretToScrub: cfg.password,
-      timeoutMs: 12 * 60 * 1000, // 12 minutes max for full VPS provisioning + npm install + vite build
+      timeoutMs: 12 * 60 * 1000, // 12 minutes max
       onLine: (line) => {
         if (line.startsWith('::STEP::')) {
           const parts = line.split('::');
@@ -908,6 +1316,14 @@ async function runDeployPipeline(job: ActiveDeployJob, cfg: ValidatedSshInput): 
           const detail = parts.slice(4).join('::');
           updateStep(job, stepId, status, detail);
           if (detail) appendLog(job, detail);
+          return;
+        }
+        if (line.startsWith('::BACKUP_PATH::')) {
+          job.state.backupPath = line.slice('::BACKUP_PATH::'.length).trim() || null;
+          return;
+        }
+        if (line.startsWith('::BACKUP_SIZE::')) {
+          job.state.backupSizeText = line.slice('::BACKUP_SIZE::'.length).trim() || null;
           return;
         }
         if (line.startsWith('::SSL_ACTIVE::')) {
@@ -928,16 +1344,21 @@ async function runDeployPipeline(job: ActiveDeployJob, cfg: ValidatedSshInput): 
 
     if (result.code !== 0 || !sawComplete) {
       throw new Error(
-        `اجرای اسکریپت نصب روی سرور با کد خطای ${result.code} متوقف شد. جزئیات را در لاگ بالا بررسی کنید.`
+        `اجرای اسکریپت روی سرور با کد خطای ${result.code} متوقف شد. جزئیات را در لاگ بالا بررسی کنید.`
       );
     }
 
     job.state.status = 'completed';
     job.state.finishedAtMs = Date.now();
     job.state.siteUrl = `${job.state.sslActive ? 'https' : 'http'}://${cfg.domain}`;
-    appendLog(job, `نصب با موفقیت کامل شد! آدرس سایت: ${job.state.siteUrl}`);
+    appendLog(
+      job,
+      cfg.mode === 'update'
+        ? `آپدیت سایت اصلی با موفقیت کامل شد! آدرس سایت: ${job.state.siteUrl}${job.state.backupPath ? ` | بکاپ: ${job.state.backupPath}` : ''}`
+        : `نصب با موفقیت کامل شد! آدرس سایت: ${job.state.siteUrl}`
+    );
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'خطای نامشخص در نصب روی سرور';
+    const message = err instanceof Error ? err.message : 'خطای نامشخص در عملیات SSH';
     job.state.status = job.cancelled ? 'cancelled' : 'failed';
     job.state.finishedAtMs = Date.now();
     job.state.error = scrubSecret(message, cfg.password);

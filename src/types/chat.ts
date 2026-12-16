@@ -25,6 +25,18 @@ export interface ChatDmThread {
   messageCount: number;
 }
 
+export interface ChatGuestSupportThread {
+  id: string; // support:<guestId>
+  guestId: string;
+  guestName: string;
+  createdAtMs: number;
+  lastMessageAtMs: number;
+  lastMessagePreview: string;
+  messageCount: number;
+  unreadForAdmin: number;
+  guestOnline: boolean;
+}
+
 export type ChatMessageKind = 'text' | 'gift' | 'file' | 'system';
 
 export interface ChatFileMeta {
@@ -41,7 +53,7 @@ export interface ChatFileMeta {
 export interface ChatMessage {
   id: string;
   channelId: string;
-  channelType: 'room' | 'dm';
+  channelType: 'room' | 'dm' | 'support';
   senderEmail: string;
   senderName: string;
   senderRole: ChatRole;
@@ -127,5 +139,6 @@ export interface ChatBootstrapPayload {
   directory: ChatDirectoryUser[];
   onlineUsers: ChatOnlineUser[];
   adminFiles: ChatFileMeta[];
+  supportThreads?: ChatGuestSupportThread[];
   retentionDays: number;
 }

@@ -45,6 +45,7 @@ import {
 import { EquityChart } from './EquityChart';
 import { VipBadge } from './VipBadge';
 import type { PineCatalogScript } from '../types/access';
+import { PineCodeEditor } from './PineCodeEditor';
 
 export type PanelTab = 'editor' | 'metrics' | 'trades';
 export type BacktestMode = 'chart' | 'range';
@@ -230,7 +231,7 @@ export function StrategyPanel({
   onOpenScriptCatalog,
   catalogScripts = [],
 }: StrategyPanelProps) {
-  const [directionFilter, setDirectionFilter] = useState<'all' | 'long' | 'short'>('all');
+  const [directionFilter, setDirectionFilter] = useState<'all' | 'long' | 'short' | 'liquidated'>('all');
   const [page, setPage] = useState(1);
 
   // Save / Save-As / Rename / Delete inline UI state
@@ -296,11 +297,13 @@ export function StrategyPanel({
 
   const todayIso = useMemo(() => getTodayIso(), []);
   const editorCode = editingIndicator ? editingIndicator.code : script;
-  const lineCount = useMemo(() => Math.max(12, editorCode.split('\n').length), [editorCode]);
 
   const filteredTrades = useMemo<TradeRecord[]>(() => {
     if (!result) return [];
     if (directionFilter === 'all') return result.trades;
+    if (directionFilter === 'liquidated') {
+      return result.trades.filter((t) => t.exitReason === 'لیکویید');
+    }
     return result.trades.filter((t) => t.direction === directionFilter);
   }, [result, directionFilter]);
 
@@ -1114,8 +1117,7 @@ export function StrategyPanel({
             )}
 
             <div
-              dir="ltr"
-              className={`flex rounded-lg border bg-white dark:bg-[#0D121D] overflow-hidden transition-colors ${
+              className={`rounded-lg border bg-white dark:bg-[#0D121D] overflow-hidden transition-colors ${
                 editingIndicator
                   ? editingIndicator.error
                     ? 'border-rose-500/60 focus-within:border-rose-500'
@@ -1125,39 +1127,30 @@ export function StrategyPanel({
                   : 'border-slate-200 dark:border-[#1E2636] focus-within:border-blue-500/60'
               }`}
             >
-              <div
-                aria-hidden="true"
-                className="select-none py-3.5 px-3 text-right font-mono-num text-xs leading-6 text-slate-400 dark:text-slate-600 bg-slate-50 dark:bg-[#0A0E17] border-r border-slate-200 dark:border-[#1E2636]"
-              >
-                {Array.from({ length: lineCount }, (_, idx) => (
-                  <div key={idx}>{idx + 1}</div>
-                ))}
-              </div>
-              <textarea
+              <PineCodeEditor
                 value={editorCode}
-                disabled={isGuestLocked && !editingIndicator}
-                onChange={(e) => {
+                onChange={(nextVal) => {
                   if (editingIndicator && onChangeIndicatorPineCode) {
-                    onChangeIndicatorPineCode(e.target.value);
+                    onChangeIndicatorPineCode(nextVal);
                   } else if (!isGuestLocked) {
-                    onScriptChange(e.target.value);
+                    onScriptChange(nextVal);
                   }
                 }}
-                onKeyDown={(e) => {
-                  if (editingIndicator || isGuestLocked) return;
-                  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-                    e.preventDefault();
-                    void handleQuickSave();
-                  }
-                }}
-                spellCheck={false}
-                rows={Math.min(22, Math.max(15, lineCount))}
-                aria-label={
+                disabled={isGuestLocked && !editingIndicator}
+                externalError={editingIndicator ? editingIndicator.error : liveStrategyError}
+                minHeightClass="h-[380px]"
+                ariaLabel={
                   editingIndicator
                     ? `ویرایشگر زنده Pine Script اندیکاتور ${editingIndicator.shortName}`
                     : 'ویرایشگر کد Pine Script v5'
                 }
-                className="w-full py-3.5 px-4 bg-transparent font-mono-num text-xs leading-6 text-slate-800 dark:text-slate-100 focus:outline-none resize-y disabled:opacity-60 disabled:cursor-not-allowed"
+                onSaveShortcut={
+                  !editingIndicator && !isGuestLocked
+                    ? () => {
+                        void handleQuickSave();
+                      }
+                    : undefined
+                }
               />
             </div>
 
@@ -1474,6 +1467,20 @@ export function StrategyPanel({
                   <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono-num">
                     معادل {formatUsd(result.metrics.maxDrawdown)}
                   </p>
+                  {settings.liquidationEnabled && (
+                    <p
+                      className={`mt-1 text-[11px] font-semibold ${
+                        (result.metrics.liquidationCount ?? 0) > 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      لیکویید ({settings.leverage ?? 10}x {settings.marginMode === 'cross' ? 'کراس' : 'ایزوله'}):{' '}
+                      {(result.metrics.liquidationCount ?? 0) > 0
+                        ? `${(result.metrics.liquidationCount ?? 0).toLocaleString('en-US')} بار`
+                        : '۰ بار (امن)'}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1537,6 +1544,16 @@ export function StrategyPanel({
                   initialCapital={settings.initialCapital}
                   isDark={isDark}
                   onSelectTime={onFocusTrade}
+                  liquidationEnabled={Boolean(settings.liquidationEnabled)}
+                  leverage={settings.leverage ?? 10}
+                  marginMode={settings.marginMode ?? 'isolated'}
+                  liquidations={result.liquidations ?? []}
+                  onLiquidationChange={(patch) => {
+                    onSettingsChange({
+                      ...settings,
+                      ...patch,
+                    });
+                  }}
                 />
               </div>
             </>
@@ -1571,6 +1588,20 @@ export function StrategyPanel({
                   {isGuestLocked && <VipBadge compact />}
                 </button>
               ))}
+              {(result?.metrics.liquidationCount ?? 0) > 0 && (
+                <button
+                  type="button"
+                  disabled={isGuestLocked}
+                  onClick={() => setDirectionFilter('liquidated')}
+                  className={`inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-md disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
+                    directionFilter === 'liquidated'
+                      ? 'bg-rose-600 text-white shadow-xs'
+                      : 'text-rose-600 dark:text-rose-400 hover:bg-rose-500/10'
+                  }`}
+                >
+                  <span>لیکوییدها ({result?.metrics.liquidationCount})</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -1599,11 +1630,17 @@ export function StrategyPanel({
                       <tr
                         key={t.id}
                         onClick={() => {
-                          if (!isGuestLocked && backtestMode === 'chart') onFocusTrade(t.entryTime);
+                          if (!isGuestLocked && backtestMode === 'chart') {
+                            onFocusTrade(t.exitReason === 'لیکویید' ? t.exitTime : t.entryTime);
+                          }
                         }}
                         className={`${
                           !isGuestLocked && backtestMode === 'chart' ? 'cursor-pointer' : ''
-                        } hover:bg-slate-50 dark:hover:bg-[#161D2C] transition-colors`}
+                        } ${
+                          t.exitReason === 'لیکویید'
+                            ? 'bg-rose-500/[0.06] hover:bg-rose-500/[0.12]'
+                            : 'hover:bg-slate-50 dark:hover:bg-[#161D2C]'
+                        } transition-colors`}
                       >
                         <td className="py-2.5 px-3 font-mono-num text-slate-500">{t.id}</td>
                         <td className="py-2.5 px-3">
@@ -1637,16 +1674,22 @@ export function StrategyPanel({
                         <td className="py-2.5 px-3">
                           <span
                             className={`font-medium ${
-                              t.exitReason === 'استاپ تریل'
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : t.exitReason === 'حد ضرر'
-                                  ? 'text-rose-600 dark:text-rose-400'
-                                  : t.exitReason === 'حد سود'
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : 'text-slate-600 dark:text-slate-400'
+                              t.exitReason === 'لیکویید'
+                                ? 'inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-600 text-white font-semibold'
+                                : t.exitReason === 'استاپ تریل'
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : t.exitReason === 'حد ضرر'
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : t.exitReason === 'حد سود'
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : 'text-slate-600 dark:text-slate-400'
                             }`}
                           >
-                            {t.exitReason}
+                            {t.exitReason === 'لیکویید'
+                              ? `لیکویید (${t.leverage ?? settings.leverage ?? 10}x ${
+                                  t.marginMode === 'cross' ? 'کراس' : 'ایزوله'
+                                })`
+                              : t.exitReason}
                           </span>
                         </td>
                         <td className="py-2.5 px-3 font-mono-num font-semibold" dir="ltr">

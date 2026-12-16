@@ -4,6 +4,7 @@ import type {
   ChatDirectoryUser,
   ChatDmThread,
   ChatFileMeta,
+  ChatGuestSupportThread,
   ChatHistoryEntry,
   ChatMessage,
   ChatModerationState,
@@ -489,6 +490,104 @@ export async function apiChatAdminDeleteRoom(
   return data;
 }
 
+export async function apiChatGuestInitSupport(guestName?: string): Promise<{
+  ok: true;
+  channelId: string;
+  guestId: string;
+  guestName: string;
+  wsTicket: string;
+  messages: ChatMessage[];
+}> {
+  const res = await fetch('/api/chat/support/session', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ETHLab',
+    },
+    body: JSON.stringify({ guestName }),
+  });
+  const data = await parseJsonSafe<{
+    ok: true;
+    channelId: string;
+    guestId: string;
+    guestName: string;
+    wsTicket: string;
+    messages: ChatMessage[];
+  }>(res);
+  if (!res.ok) {
+    throw new ChatApiError(data.error || 'خطا در شروع گفت‌وگوی پشتیبانی', res.status, data);
+  }
+  return data;
+}
+
+export async function apiChatGuestSendMessage(
+  text: string,
+  guestName?: string
+): Promise<{
+  ok: true;
+  channelId: string;
+  guestId: string;
+  guestName: string;
+  message: ChatMessage;
+}> {
+  const res = await fetch('/api/chat/support/messages', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ETHLab',
+    },
+    body: JSON.stringify({ text, guestName }),
+  });
+  const data = await parseJsonSafe<{
+    ok: true;
+    channelId: string;
+    guestId: string;
+    guestName: string;
+    message: ChatMessage;
+  }>(res);
+  if (!res.ok) {
+    throw new ChatApiError(data.error || 'خطا در ارسال پیام به مدیر', res.status, data);
+  }
+  return data;
+}
+
+export async function apiChatAdminMarkSupportRead(
+  guestId: string,
+  walletAddress?: string | null
+): Promise<{ ok: true; supportThreads: ChatGuestSupportThread[] }> {
+  const headers = await buildChatHeaders(true, walletAddress);
+  const res = await fetch(`/api/chat/admin/support/${encodeURIComponent(guestId)}/read`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({}),
+  });
+  const data = await parseJsonSafe<{ ok: true; supportThreads: ChatGuestSupportThread[] }>(res);
+  if (!res.ok) {
+    throw new ChatApiError(data.error || 'خطا در به‌روزرسانی وضعیت پیام پشتیبانی', res.status, data);
+  }
+  return data;
+}
+
+export async function apiChatAdminDeleteSupportThread(
+  guestId: string,
+  walletAddress?: string | null
+): Promise<{ ok: true; supportThreads: ChatGuestSupportThread[] }> {
+  const headers = await buildChatHeaders(true, walletAddress);
+  const res = await fetch(`/api/chat/admin/support/${encodeURIComponent(guestId)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers,
+  });
+  const data = await parseJsonSafe<{ ok: true; supportThreads: ChatGuestSupportThread[] }>(res);
+  if (!res.ok) {
+    throw new ChatApiError(data.error || 'خطا در حذف گفت‌وگوی پشتیبانی', res.status, data);
+  }
+  return data;
+}
+
 export interface ChatWsCallbacks {
   walletAddress?: string | null;
   initialStealth: boolean;
@@ -497,6 +596,7 @@ export interface ChatWsCallbacks {
   onMessage?: (msg: ChatMessage) => void;
   onMessageDeleted?: (messageId: string, channelId: string) => void;
   onRoomsUpdated?: (rooms: ChatRoom[], deletedRoomId: string | null) => void;
+  onSupportThreadsUpdated?: (threads: ChatGuestSupportThread[]) => void;
   onChatDisabled?: (error: string) => void;
   onKicked?: (moderation: ChatModerationState) => void;
   onUnkicked?: (moderation: ChatModerationState) => void;
@@ -600,6 +700,11 @@ export function connectChatWebSocket(callbacks: ChatWsCallbacks): ChatWsControll
               );
             }
             break;
+          case 'chat:support_threads_updated':
+            if (Array.isArray(data.supportThreads)) {
+              callbacks.onSupportThreadsUpdated?.(data.supportThreads as ChatGuestSupportThread[]);
+            }
+            break;
           case 'chat:disabled':
             callbacks.onChatDisabled?.(
               typeof data.error === 'string' ? data.error : 'چت روم توسط مدیر سایت غیرفعال شد.'
@@ -678,6 +783,129 @@ export function connectChatWebSocket(callbacks: ChatWsCallbacks): ChatWsControll
       if (ws) {
         try {
           ws.close(1000, 'Client closed');
+        } catch {
+          // ignore
+        }
+        ws = null;
+      }
+    },
+  };
+}
+
+export interface GuestSupportWsCallbacks {
+  wsTicket: string;
+  onReady?: (payload: { channelId: string; guestId: string; guestName: string }) => void;
+  onMessage?: (msg: ChatMessage) => void;
+  onMessageDeleted?: (messageId: string, channelId: string) => void;
+  onSupportClosed?: () => void;
+  onConnectionChange?: (connected: boolean) => void;
+}
+
+export function connectGuestSupportWebSocket(callbacks: GuestSupportWsCallbacks): { close: () => void } {
+  let ws: WebSocket | null = null;
+  let closedByClient = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let attempt = 0;
+
+  const cleanupTimers = () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (closedByClient) return;
+    attempt = Math.min(attempt + 1, 5);
+    const delayMs = Math.min(12_000, 1500 * attempt);
+    reconnectTimer = setTimeout(() => {
+      openSocket();
+    }, delayMs);
+  };
+
+  const openSocket = () => {
+    if (closedByClient) return;
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws/chat`;
+
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+
+    ws.onopen = () => {
+      attempt = 0;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'auth_guest', wsTicket: callbacks.wsTicket }));
+      }
+      pingTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        }
+      }, 25_000);
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const data = JSON.parse(String(event.data || '{}')) as Record<string, unknown>;
+        switch (data.type) {
+          case 'chat:guest_ready':
+            callbacks.onConnectionChange?.(true);
+            callbacks.onReady?.({
+              channelId: String(data.channelId || ''),
+              guestId: String(data.guestId || ''),
+              guestName: String(data.guestName || ''),
+            });
+            break;
+          case 'chat:message':
+            if (data.message && typeof data.message === 'object') {
+              callbacks.onMessage?.(data.message as ChatMessage);
+            }
+            break;
+          case 'chat:message_deleted':
+            if (typeof data.messageId === 'string' && typeof data.channelId === 'string') {
+              callbacks.onMessageDeleted?.(data.messageId, data.channelId);
+            }
+            break;
+          case 'chat:support_closed':
+            callbacks.onSupportClosed?.();
+            break;
+          default:
+            break;
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    ws.onclose = (ev) => {
+      cleanupTimers();
+      callbacks.onConnectionChange?.(false);
+      if (ev.code === 4003) return;
+      scheduleReconnect();
+    };
+
+    ws.onerror = () => {
+      // onclose handles reconnect
+    };
+  };
+
+  openSocket();
+
+  return {
+    close: () => {
+      closedByClient = true;
+      cleanupTimers();
+      if (ws) {
+        try {
+          ws.close(1000, 'Guest closed');
         } catch {
           // ignore
         }

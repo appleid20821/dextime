@@ -23,6 +23,7 @@ import {
   Shield,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   TrendingUp,
   Volume2,
   Webhook,
@@ -50,6 +51,7 @@ import {
   computeExchangeOrderPrice,
   EXCHANGE_WEBHOOK_PRESETS,
   getExchangeWebhookPreset,
+  isDeprecatedExchangeDefaultUrl,
   renderExchangeWebhookPayload,
   type ExchangeOrderType,
   type ExchangeWebhookConfig,
@@ -58,16 +60,22 @@ import {
 import {
   dispatchRemoteAlertChannels,
   requestBrowserNotificationPermission,
+  syncTestFireServerAlert,
   type AlertChannelsConfig,
   type AlertFrequency,
+  type PriceAlert,
 } from '../lib/priceAlerts';
 import { getPineSignalLabelFa, type PineSignalFilter } from '../lib/alertEvaluators';
 import type { CreateAlertInput } from './FloatingPriceAlertModal';
 import { formatAssetPrice } from '../lib/format';
+import { fetchLBankStatus } from '../lib/lbankClient';
+import { LBankDirectApiPanel } from './LBankDirectApiPanel';
+import { fetchMexcStatus, type MexcStatusResponse } from '../lib/mexcClient';
+import { MexcDirectApiPanel } from './MexcDirectApiPanel';
 import { StrategyOptimizerTab } from './StrategyOptimizerTab';
 
 const OPACITY_KEY = 'ethlab_floating_pine_settings_opacity_v1';
-const ALERT_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
+const ALERT_TIMEFRAMES: Timeframe[] = ['1s', '5s', '10s', '15s', '30s', '45s', '1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'];
 
 type StrategyFloatTab = 'params' | 'optimizer' | 'alerts';
 
@@ -105,10 +113,15 @@ interface FloatingPineStrategyModalProps {
   liveStrategyError: string | null;
   onRunBacktest: () => void;
   // Alerts & Exchange channels
+  alerts?: PriceAlert[];
   channels: AlertChannelsConfig;
+  alertOwnerKey: string;
   serverTelegramConfigured: boolean;
   onUpdateChannels: (next: AlertChannelsConfig) => void;
   onAddAlert: (input: CreateAlertInput) => Promise<{ ok: boolean; error?: string }>;
+  onToggleAlert?: (alertId: string) => void;
+  onToggleAlertExchange?: (alertId: string, nextEnabled: boolean) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteAlert?: (alertId: string) => void;
   onTestBrowserAlert: () => void;
   onOpenFullAlertChannels: () => void;
   // Server-side Strategy Optimizer access control
@@ -163,10 +176,15 @@ export function FloatingPineStrategyModal({
   isRangeRunning,
   liveStrategyError,
   onRunBacktest,
+  alerts = [],
   channels,
+  alertOwnerKey,
   serverTelegramConfigured,
   onUpdateChannels,
   onAddAlert,
+  onToggleAlert,
+  onToggleAlertExchange,
+  onDeleteAlert,
   onTestBrowserAlert,
   onOpenFullAlertChannels,
   walletAddress = null,
@@ -204,6 +222,7 @@ export function FloatingPineStrategyModal({
   // Quick exchange & test state
   const [showExToken, setShowExToken] = useState<boolean>(false);
   const [testingMode, setTestingMode] = useState<'telegram' | 'buy' | 'sell' | null>(null);
+  const [executeRealTestOrder, setExecuteRealTestOrder] = useState<boolean>(false);
   const [testFeedback, setTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const dragRef = useRef<{
@@ -213,15 +232,18 @@ export function FloatingPineStrategyModal({
     startY: number;
   } | null>(null);
 
+  const userTouchedExchangeRef = useRef(false);
+
   // Position cleanly near left/center-left so right price axis stays open
   useEffect(() => {
     if (!open) return;
+    userTouchedExchangeRef.current = false;
     setBaselineScript(script);
     setTempSavedNotice(null);
     setPermSavedNotice(null);
     setAlertFeedback(null);
     setTestFeedback(null);
-    setAlertTf(activeTimeframe);
+    setAlertTf(ALERT_TIMEFRAMES.includes(activeTimeframe) ? activeTimeframe : '15m');
     setUseBrowser(channels.browserEnabled);
     setUseSound(channels.soundEnabled);
     setUseTelegram(channels.telegramEnabled);
@@ -288,6 +310,67 @@ export function FloatingPineStrategyModal({
     [detectedParams]
   );
 
+  const [lbankConfigured, setLbankConfigured] = useState(false);
+  const [mexcConfigured, setMexcConfigured] = useState(false);
+  const [mexcStatus, setMexcStatus] = useState<MexcStatusResponse | null>(null);
+  const [testingStoredAlertId, setTestingStoredAlertId] = useState<string | null>(null);
+  const [storedAlertFeedback, setStoredAlertFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const strategyAlerts = useMemo(
+    () => alerts.filter((a) => a.kind === 'pine'),
+    [alerts]
+  );
+
+  useEffect(() => {
+    if (!open || !alertOwnerKey) return;
+    let mounted = true;
+    void Promise.all([fetchMexcStatus(alertOwnerKey), fetchLBankStatus(alertOwnerKey)]).then(
+      ([mexcSt, lbankSt]) => {
+        if (!mounted) return;
+        const hasMexc = Boolean(mexcSt?.configured);
+        const hasLbank = Boolean(lbankSt?.configured);
+        setMexcConfigured(hasMexc);
+        setMexcStatus(mexcSt ?? null);
+        setLbankConfigured(hasLbank);
+
+        if (userTouchedExchangeRef.current) return;
+
+        const curPreset = channels.exchangeWebhook.presetId;
+        const curReady =
+          curPreset === 'mexc'
+            ? hasMexc
+            : curPreset === 'lbank'
+              ? hasLbank
+              : Boolean(channels.exchangeWebhook.webhookUrl.trim());
+
+        if (curReady && (curPreset === 'mexc' || curPreset === 'lbank')) {
+          setUseExchange(true);
+          if (!channels.exchangeWebhook.enabled) {
+            onUpdateChannels({
+              ...channels,
+              exchangeWebhook: { ...channels.exchangeWebhook, enabled: true },
+            });
+          }
+        } else if (!curReady && (hasMexc || hasLbank)) {
+          const autoPreset: ExchangeWebhookPresetId = hasMexc ? 'mexc' : 'lbank';
+          setUseExchange(true);
+          onUpdateChannels({
+            ...channels,
+            exchangeWebhook: {
+              ...channels.exchangeWebhook,
+              presetId: autoPreset,
+              enabled: true,
+              webhookUrl: '',
+            },
+          });
+        }
+      }
+    );
+    return () => {
+      mounted = false;
+    };
+  }, [open, alertOwnerKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const selectedExchangePreset = useMemo(
     () => getExchangeWebhookPreset(channels.exchangeWebhook.presetId),
     [channels.exchangeWebhook.presetId]
@@ -297,7 +380,14 @@ export function FloatingPineStrategyModal({
     channels.telegramChatId.trim() && (channels.telegramBotToken.trim() || serverTelegramConfigured)
   );
   const webhookReady = Boolean(channels.webhookUrl.trim());
-  const exchangeReady = Boolean(channels.exchangeWebhook.webhookUrl.trim());
+  const isDirectLBank = channels.exchangeWebhook.presetId === 'lbank';
+  const isDirectMexc = channels.exchangeWebhook.presetId === 'mexc';
+  const isDirectExchange = isDirectLBank || isDirectMexc;
+  const exchangeReady = isDirectLBank
+    ? lbankConfigured
+    : isDirectMexc
+      ? mexcConfigured
+      : Boolean(channels.exchangeWebhook.webhookUrl.trim());
   const hasUnsavedDraftChanges = script !== baselineScript;
 
   const samplePrice = currentPrice && currentPrice > 0 ? currentPrice : 2500;
@@ -380,11 +470,20 @@ export function FloatingPineStrategyModal({
     const nextPreset = getExchangeWebhookPreset(nextPresetId);
     const currentUrl = channels.exchangeWebhook.webhookUrl.trim();
     const matchesAnyDefault =
-      !currentUrl || EXCHANGE_WEBHOOK_PRESETS.some((p) => p.defaultUrl && p.defaultUrl === currentUrl);
+      !currentUrl ||
+      isDeprecatedExchangeDefaultUrl(currentUrl) ||
+      EXCHANGE_WEBHOOK_PRESETS.some((p) => p.defaultUrl && p.defaultUrl === currentUrl);
+    const shouldAutoEnable =
+      (nextPresetId === 'mexc' && mexcConfigured) ||
+      (nextPresetId === 'lbank' && lbankConfigured);
+    if (shouldAutoEnable) {
+      setUseExchange(true);
+    }
     updateExchangeConfig({
       presetId: nextPresetId,
       webhookUrl: matchesAnyDefault ? nextPreset.defaultUrl : channels.exchangeWebhook.webhookUrl,
       customTemplate: '',
+      ...(shouldAutoEnable ? { enabled: true } : {}),
     });
     setTestFeedback(null);
   };
@@ -408,32 +507,36 @@ export function FloatingPineStrategyModal({
       if (!exchangeReady) {
         setAlertFeedback({
           ok: false,
-          text: `ابتدا آدرس Webhook API صرافی ${selectedExchangePreset.shortName} را وارد کنید.`,
+          text: isDirectExchange
+            ? `ابتدا API Key و API Secret صرافی ${isDirectMexc ? 'MEXC' : 'LBank'} را در بخش پایین روی سرور ذخیره کنید.`
+            : `ابتدا آدرس Webhook API صرافی ${selectedExchangePreset.shortName} را وارد کنید.`,
         });
         return;
       }
-      const dryRun = renderExchangeWebhookPayload(
-        channels.exchangeWebhook.presetId,
-        channels.exchangeWebhook.customTemplate,
-        {
-          action: 'buy',
-          pairLabel: activePair.displayPair,
-          symbol: activePair.symbol,
-          symbolOverride: channels.exchangeWebhook.symbolOverride,
-          price: samplePrice,
-          timeframe: alertTf,
-          strategyName,
-          signalToken: channels.exchangeWebhook.signalToken || 'tok',
-          botId: channels.exchangeWebhook.botId,
-          orderSize: channels.exchangeWebhook.orderSize,
-          buyOrderType: channels.exchangeWebhook.buyOrderType,
-          sellOrderType: channels.exchangeWebhook.sellOrderType,
-          limitOffsetPct: channels.exchangeWebhook.limitOffsetPct,
+      if (!isDirectExchange) {
+        const dryRun = renderExchangeWebhookPayload(
+          channels.exchangeWebhook.presetId,
+          channels.exchangeWebhook.customTemplate,
+          {
+            action: 'buy',
+            pairLabel: activePair.displayPair,
+            symbol: activePair.symbol,
+            symbolOverride: channels.exchangeWebhook.symbolOverride,
+            price: samplePrice,
+            timeframe: alertTf,
+            strategyName,
+            signalToken: channels.exchangeWebhook.signalToken || 'tok',
+            botId: channels.exchangeWebhook.botId,
+            orderSize: channels.exchangeWebhook.orderSize,
+            buyOrderType: channels.exchangeWebhook.buyOrderType,
+            sellOrderType: channels.exchangeWebhook.sellOrderType,
+            limitOffsetPct: channels.exchangeWebhook.limitOffsetPct,
+          }
+        );
+        if (!dryRun.ok) {
+          setAlertFeedback({ ok: false, text: dryRun.error });
+          return;
         }
-      );
-      if (!dryRun.ok) {
-        setAlertFeedback({ ok: false, text: dryRun.error });
-        return;
       }
     }
 
@@ -476,7 +579,9 @@ export function FloatingPineStrategyModal({
 
     setAlertFeedback({
       ok: true,
-      text: `آلارم ۲۴/۷ استراتژی «${strategyName}» روی تایم‌فریم ${alertTf} فعال شد.`,
+      text: useExchange
+        ? `آلارم ۲۴/۷ استراتژی «${strategyName}» (${alertTf}) + ارسال خودکار سفارش به ${selectedExchangePreset.shortName} فعال شد.`
+        : `آلارم ۲۴/۷ استراتژی «${strategyName}» (${alertTf}) فعال شد (بدون ارسال به صرافی — برای باز کردن خودکار پوزیشن تیک «ارسال خودکار به صرافی» را بزنید).`,
     });
     setAlertMessage('');
   };
@@ -491,7 +596,9 @@ export function FloatingPineStrategyModal({
     if ((mode === 'buy' || mode === 'sell') && !exchangeReady) {
       setTestFeedback({
         ok: false,
-        text: `ابتدا آدرس Webhook API صرافی ${selectedExchangePreset.shortName} را وارد کنید.`,
+        text: isDirectExchange
+          ? `ابتدا API Key و API Secret صرافی ${isDirectMexc ? 'MEXC' : 'LBank'} را روی سرور ذخیره کنید.`
+          : `ابتدا آدرس Webhook API صرافی ${selectedExchangePreset.shortName} را وارد کنید.`,
       });
       return;
     }
@@ -502,7 +609,8 @@ export function FloatingPineStrategyModal({
       action === 'sell' ? channels.exchangeWebhook.sellOrderType : channels.exchangeWebhook.buyOrderType;
 
     const res = await dispatchRemoteAlertChannels({
-      isTest: true,
+      ownerKey: alertOwnerKey,
+      isTest: !(mode !== 'telegram' && isDirectExchange && executeRealTestOrder),
       kind: 'pine',
       signalAction: action,
       pairLabel: activePair.displayPair,
@@ -542,7 +650,9 @@ export function FloatingPineStrategyModal({
         res.exchange?.ok
           ? {
               ok: true,
-              text: `سیگنال تست ${action.toUpperCase()} (${typeFa}) با موفقیت به ${selectedExchangePreset.shortName} ارسال شد (HTTP ${res.exchange.status ?? 200}).`,
+              text:
+                res.exchange.summaryFa ||
+                `سیگنال تست ${action.toUpperCase()} (${typeFa}) با موفقیت به ${selectedExchangePreset.shortName} ارسال شد (HTTP ${res.exchange.status ?? 200}).`,
             }
           : {
               ok: false,
@@ -2057,7 +2167,17 @@ export function FloatingPineStrategyModal({
                     : isDark ? 'border-slate-800 bg-slate-950/50 text-slate-400' : 'border-slate-200 bg-white text-slate-600'
                 }`}>
                   <span className="flex items-center gap-2">
-                    <input type="checkbox" checked={useExchange} onChange={(e) => setUseExchange(e.target.checked)} className="accent-amber-500" />
+                    <input
+                      type="checkbox"
+                      checked={useExchange}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        userTouchedExchangeRef.current = true;
+                        setUseExchange(checked);
+                        updateExchangeConfig({ enabled: checked });
+                      }}
+                      className="accent-amber-500"
+                    />
                     <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                     <span className="font-semibold">ارسال خودکار به صرافی ({selectedExchangePreset.shortName})</span>
                   </span>
@@ -2187,65 +2307,114 @@ export function FloatingPineStrategyModal({
                 </div>
               )}
 
-              {/* Quick Webhook URL + Token + Size */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label className={`text-[10px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
-                    آدرس Webhook API ({selectedExchangePreset.shortName})
-                  </label>
-                  {selectedExchangePreset.defaultUrl && (
-                    <button
-                      type="button"
-                      onClick={() => updateExchangeConfig({ webhookUrl: selectedExchangePreset.defaultUrl })}
-                      className={`text-[10px] font-semibold underline underline-offset-2 cursor-pointer ${
-                        isDark ? 'text-amber-400 hover:text-amber-300' : 'text-amber-700 hover:text-amber-800'
-                      }`}
-                    >
-                      آدرس رسمی
-                    </button>
-                  )}
-                </div>
-                <input
-                  type="url"
-                  dir="ltr"
-                  value={channels.exchangeWebhook.webhookUrl}
-                  onChange={(e) => updateExchangeConfig({ webhookUrl: e.target.value })}
-                  placeholder={selectedExchangePreset.urlPlaceholder}
-                  className={`w-full px-2.5 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
-                />
-
-                <div className="grid grid-cols-3 gap-1.5">
-                  <div className="col-span-2 relative">
-                    <input
-                      type={showExToken ? 'text' : 'password'}
-                      dir="ltr"
-                      value={channels.exchangeWebhook.signalToken}
-                      onChange={(e) => updateExchangeConfig({ signalToken: e.target.value })}
-                      placeholder={selectedExchangePreset.tokenPlaceholder}
-                      className={`w-full pl-7 pr-2 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
+              {/* Direct API Setup (LBank / MEXC) vs Standard Webhook URL + Token + Size */}
+              {isDirectExchange ? (
+                <div className="space-y-2">
+                  {isDirectMexc ? (
+                    <MexcDirectApiPanel
+                      ownerKey={alertOwnerKey}
+                      isDark={isDark}
+                      compact
+                      onConfiguredChange={setMexcConfigured}
+                      onStatusChange={setMexcStatus}
+                      onSavedCredentials={() => {
+                        setUseExchange(true);
+                        updateExchangeConfig({ enabled: true, presetId: 'mexc' });
+                      }}
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowExToken((v) => !v)}
-                      aria-label="نمایش یا مخفی کردن توکن"
-                      className={`absolute left-1.5 top-1/2 -translate-y-1/2 p-0.5 cursor-pointer ${
-                        isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      {showExToken ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                    </button>
+                  ) : (
+                    <LBankDirectApiPanel
+                      ownerKey={alertOwnerKey}
+                      isDark={isDark}
+                      compact
+                      onConfiguredChange={setLbankConfigured}
+                      onSavedCredentials={() => {
+                        setUseExchange(true);
+                        updateExchangeConfig({ enabled: true });
+                      }}
+                    />
+                  )}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={channels.exchangeWebhook.orderSize}
+                      onChange={(e) => updateExchangeConfig({ orderSize: e.target.value })}
+                      placeholder="حجم سفارش: 10"
+                      title={`حجم سفارش (دلار USDT یا تعداد ارز مطابق تنظیم ${isDirectMexc ? 'MEXC' : 'LBank'})`}
+                      className={`w-full px-2 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
+                    />
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={channels.exchangeWebhook.symbolOverride}
+                      onChange={(e) => updateExchangeConfig({ symbolOverride: e.target.value })}
+                      placeholder={isDirectMexc ? 'نماد (اختیاری: ETHUSDT)' : 'نماد (اختیاری: eth_usdt)'}
+                      title={`نماد اختصاصی در ${isDirectMexc ? 'MEXC' : 'LBank'} (اگر خالی بماند خودکار تشخیص داده می‌شود)`}
+                      className={`w-full px-2 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className={`text-[10px] font-semibold ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                      آدرس Webhook API ({selectedExchangePreset.shortName})
+                    </label>
+                    {selectedExchangePreset.defaultUrl && (
+                      <button
+                        type="button"
+                        onClick={() => updateExchangeConfig({ webhookUrl: selectedExchangePreset.defaultUrl })}
+                        className={`text-[10px] font-semibold underline underline-offset-2 cursor-pointer ${
+                          isDark ? 'text-amber-400 hover:text-amber-300' : 'text-amber-700 hover:text-amber-800'
+                        }`}
+                      >
+                        آدرس رسمی
+                      </button>
+                    )}
                   </div>
                   <input
-                    type="text"
+                    type="url"
                     dir="ltr"
-                    value={channels.exchangeWebhook.orderSize}
-                    onChange={(e) => updateExchangeConfig({ orderSize: e.target.value })}
-                    placeholder="حجم: 10"
-                    title="حجم / درصد سفارش"
-                    className={`w-full px-2 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
+                    value={channels.exchangeWebhook.webhookUrl}
+                    onChange={(e) => updateExchangeConfig({ webhookUrl: e.target.value })}
+                    placeholder={selectedExchangePreset.urlPlaceholder}
+                    className={`w-full px-2.5 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
                   />
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <div className="col-span-2 relative">
+                      <input
+                        type={showExToken ? 'text' : 'password'}
+                        dir="ltr"
+                        value={channels.exchangeWebhook.signalToken}
+                        onChange={(e) => updateExchangeConfig({ signalToken: e.target.value })}
+                        placeholder={selectedExchangePreset.tokenPlaceholder}
+                        className={`w-full pl-7 pr-2 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowExToken((v) => !v)}
+                        aria-label="نمایش یا مخفی کردن توکن"
+                        className={`absolute left-1.5 top-1/2 -translate-y-1/2 p-0.5 cursor-pointer ${
+                          isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        {showExToken ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={channels.exchangeWebhook.orderSize}
+                      onChange={(e) => updateExchangeConfig({ orderSize: e.target.value })}
+                      placeholder="حجم: 10"
+                      title="حجم / درصد سفارش"
+                      className={`w-full px-2 py-1.5 rounded-md border text-[11px] font-mono-num outline-none ${inputBaseClass}`}
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
 
             {/* Optional Custom Message */}
@@ -2274,6 +2443,38 @@ export function FloatingPineStrategyModal({
               </p>
             )}
 
+            {/* Live Pre-Registration Execution Summary */}
+            <div
+              className={`rounded-lg border px-2.5 py-1.5 text-[10.5px] leading-relaxed ${
+                useExchange && exchangeReady
+                  ? isDark
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                    : 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                  : isDark
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                    : 'border-amber-300 bg-amber-50 text-amber-900'
+              }`}
+            >
+              {useExchange && exchangeReady ? (
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-bold inline-flex items-center gap-1">
+                    <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    اجرای خودکار روی {selectedExchangePreset.shortName}:
+                  </span>
+                  <span dir="ltr" className="font-mono-num font-bold">
+                    {isDirectMexc && mexcStatus
+                      ? `${mexcStatus.marketMode === 'futures' ? `Futures ${mexcStatus.leverage}x ${mexcStatus.marginMode === 'cross' ? 'Cross' : 'Iso'}` : 'Spot V3'} · ${channels.exchangeWebhook.orderSize || '10'} ${mexcStatus.orderSizeUnit === 'usdt' ? 'USDT' : 'Base'} · Buy:${channels.exchangeWebhook.buyOrderType} / Sell:${channels.exchangeWebhook.sellOrderType}`
+                      : `${channels.exchangeWebhook.orderSize || '10'} · Buy:${channels.exchangeWebhook.buyOrderType} / Sell:${channels.exchangeWebhook.sellOrderType}`}
+                  </span>
+                </div>
+              ) : (
+                <span>
+                  توجه: ارسال خودکار به صرافی در این آلارم{' '}
+                  <strong>{!useExchange ? 'خاموش است' : 'هنوز کلید/آدرس ندارد'}</strong> — در صورت ثبت، فقط اعلان ارسال می‌شود و پوزیشن باز نخواهد شد.
+                </span>
+              )}
+            </div>
+
             <button
               type="button"
               disabled={submittingAlert}
@@ -2293,6 +2494,29 @@ export function FloatingPineStrategyModal({
               <div className={`text-[10.5px] font-bold ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
                 تست زنده آلارم و سفارش صرافی
               </div>
+              {isDirectExchange && (
+                <label
+                  className={`flex items-center gap-2 rounded-md border px-2 py-1 text-[10px] cursor-pointer select-none ${
+                    executeRealTestOrder
+                      ? isDark
+                        ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                        : 'border-amber-400 bg-amber-50 text-amber-900'
+                      : isDark
+                        ? 'border-slate-800 bg-slate-950/60 text-slate-400'
+                        : 'border-slate-200 bg-slate-50 text-slate-600'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={executeRealTestOrder}
+                    onChange={(e) => setExecuteRealTestOrder(e.target.checked)}
+                    className="rounded accent-amber-500 cursor-pointer"
+                  />
+                  <span>
+                    <strong>اجرای واقعی سفارش روی {isDirectMexc ? 'MEXC' : 'LBank'}</strong> (تیک نخورده = فقط چک موجودی و پیش‌نمایش)
+                  </span>
+                </label>
+              )}
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
@@ -2331,7 +2555,7 @@ export function FloatingPineStrategyModal({
                 >
                   {testingMode === 'buy'
                     ? 'در حال ارسال...'
-                    : `تست Buy (${channels.exchangeWebhook.buyOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
+                    : `${isDirectExchange && executeRealTestOrder ? 'اجرای واقعی Buy' : 'تست Buy'} (${channels.exchangeWebhook.buyOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
                 </button>
                 <button
                   type="button"
@@ -2345,7 +2569,7 @@ export function FloatingPineStrategyModal({
                 >
                   {testingMode === 'sell'
                     ? 'در حال ارسال...'
-                    : `تست Sell (${channels.exchangeWebhook.sellOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
+                    : `${isDirectExchange && executeRealTestOrder ? 'اجرای واقعی Sell' : 'تست Sell'} (${channels.exchangeWebhook.sellOrderType === 'limit' ? 'لیمیت' : 'مارکت'})`}
                 </button>
               </div>
               {testFeedback && (
@@ -2362,6 +2586,213 @@ export function FloatingPineStrategyModal({
                 >
                   {testFeedback.text}
                 </p>
+              )}
+            </div>
+
+            {/* Live Active Strategy Alerts & Server Execution Diagnostics */}
+            <div className={`rounded-lg border p-2.5 space-y-2 ${subtleCardClass}`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className={`text-[11px] font-bold flex items-center gap-1.5 ${isDark ? 'text-slate-200' : 'text-slate-800'}`}>
+                  <Server className="w-3.5 h-3.5 text-sky-400" />
+                  آلارم‌های استراتژی ثبت‌شده روی سرور ({strategyAlerts.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenFullAlertChannels}
+                  className={`text-[10px] font-semibold underline underline-offset-2 cursor-pointer ${
+                    isDark ? 'text-sky-400 hover:text-sky-300' : 'text-sky-700 hover:text-sky-800'
+                  }`}
+                >
+                  مدیریت همه
+                </button>
+              </div>
+
+              {storedAlertFeedback && (
+                <p
+                  className={`text-[10.5px] font-medium ${
+                    storedAlertFeedback.ok
+                      ? isDark ? 'text-emerald-400' : 'text-emerald-700'
+                      : isDark ? 'text-rose-400' : 'text-rose-600'
+                  }`}
+                >
+                  {storedAlertFeedback.text}
+                </p>
+              )}
+
+              {strategyAlerts.length === 0 ? (
+                <p className={`text-[10.5px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                  هنوز آلارم استراتژی ثبت نشده است. با دکمه زرد بالا آلارم ۲۴/۷ را ثبت کنید تا وضعیت پایش و نتیجه سفارش MEXC اینجا نمایش داده شود.
+                </p>
+              ) : (
+                <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                  {strategyAlerts.map((item) => {
+                    const hasEx = Boolean(item.channels.exchange);
+                    const exTag = (item.exchangePresetId || selectedExchangePreset.shortName).toUpperCase();
+                    const hasDeliveryErr = Boolean(item.lastDeliverySummary && (item.lastDeliverySummary.includes('✕') || item.lastDeliverySummary.includes('خطا')));
+                    return (
+                      <div
+                        key={item.id}
+                        className={`rounded-md border px-2 py-1.5 space-y-1 ${
+                          isDark ? 'border-slate-800 bg-slate-950/70' : 'border-slate-200 bg-white'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[11px] font-bold truncate">
+                              {item.pineName || 'استراتژی'}
+                            </span>
+                            <span dir="ltr" className={`text-[10px] font-mono-num ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                              {item.pairLabel} ({item.timeframe || '15m'})
+                            </span>
+                            <span
+                              className={`text-[9.5px] font-bold ${
+                                item.active ? 'text-emerald-400' : 'text-slate-400'
+                              }`}
+                            >
+                              {item.active ? '● فعال' : '○ متوقف'}
+                            </span>
+                            {item.triggerCount > 0 && (
+                              <span className={`text-[9.5px] font-mono-num ${isDark ? 'text-amber-300' : 'text-amber-700'}`}>
+                                ({item.triggerCount} اجرا)
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            {onToggleAlertExchange && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setStoredAlertFeedback(null);
+                                  const next = !hasEx;
+                                  const res = await onToggleAlertExchange(item.id, next);
+                                  setStoredAlertFeedback(
+                                    res.ok
+                                      ? {
+                                          ok: true,
+                                          text: next
+                                            ? `ارسال خودکار به ${selectedExchangePreset.shortName} برای این آلارم روشن شد.`
+                                            : 'ارسال خودکار به صرافی برای این آلارم خاموش شد.',
+                                        }
+                                      : { ok: false, text: res.error || 'تغییر وضعیت صرافی ناموفق بود.' }
+                                  );
+                                }}
+                                title={hasEx ? `ارسال خودکار به ${exTag} روشن است (کلیک برای خاموش)` : 'روشن کردن ارسال خودکار به صرافی'}
+                                className={`px-1.5 py-0.5 rounded border text-[9.5px] font-bold inline-flex items-center gap-0.5 cursor-pointer ${
+                                  hasEx
+                                    ? isDark
+                                      ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                                      : 'border-amber-500 bg-amber-50 text-amber-800'
+                                    : isDark
+                                      ? 'border-slate-700 text-slate-500 hover:text-amber-300'
+                                      : 'border-slate-300 text-slate-500 hover:text-amber-700'
+                                }`}
+                              >
+                                <Zap className="w-2.5 h-2.5" />
+                                {hasEx ? exTag : 'صرافی خاموش'}
+                              </button>
+                            )}
+                            {hasEx && item.serverEnabled && (
+                              <button
+                                type="button"
+                                disabled={testingStoredAlertId === item.id}
+                                onClick={async () => {
+                                  setStoredAlertFeedback(null);
+                                  setTestingStoredAlertId(item.id);
+                                  const res = await syncTestFireServerAlert({
+                                    ownerKey: alertOwnerKey,
+                                    alertId: item.id,
+                                    action: item.pineSignal === 'sell' ? 'sell' : 'buy',
+                                    executeLive: executeRealTestOrder,
+                                  });
+                                  setTestingStoredAlertId(null);
+                                  setStoredAlertFeedback(
+                                    res.ok
+                                      ? { ok: true, text: res.summaryFa || res.deliverySummary || 'تست این آلارم موفق بود.' }
+                                      : { ok: false, text: res.error || res.deliverySummary || 'تست این آلارم ناموفق بود.' }
+                                  );
+                                }}
+                                title={
+                                  executeRealTestOrder
+                                    ? 'ارسال یک سفارش واقعی تست دقیقاً با تنظیمات همین آلارم ذخیره‌شده روی سرور'
+                                    : 'تست آزمایشی بدون معامله روی همین آلارم (برای اجرای واقعی تیک بالا را بزنید)'
+                                }
+                                className={`px-1.5 py-0.5 rounded border text-[9.5px] font-bold cursor-pointer disabled:opacity-50 ${
+                                  isDark
+                                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
+                                    : 'border-sky-400 bg-sky-50 text-sky-700 hover:bg-sky-100'
+                                }`}
+                              >
+                                {testingStoredAlertId === item.id ? '...' : executeRealTestOrder ? 'اجرای تست' : 'تست'}
+                              </button>
+                            )}
+                            {onToggleAlert && (
+                              <button
+                                type="button"
+                                onClick={() => onToggleAlert(item.id)}
+                                className={`px-1.5 py-0.5 rounded border text-[9.5px] cursor-pointer ${
+                                  isDark
+                                    ? 'border-slate-700 text-slate-300 hover:bg-slate-800'
+                                    : 'border-slate-300 text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                {item.active ? 'توقف' : 'شروع'}
+                              </button>
+                            )}
+                            {onDeleteAlert && (
+                              <button
+                                type="button"
+                                onClick={() => onDeleteAlert(item.id)}
+                                aria-label="حذف آلارم"
+                                className={`p-1 rounded border cursor-pointer ${
+                                  isDark
+                                    ? 'border-slate-700 text-slate-400 hover:text-rose-400 hover:border-rose-500/50'
+                                    : 'border-slate-300 text-slate-500 hover:text-rose-600'
+                                }`}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className={`text-[9.5px] flex items-center gap-2 flex-wrap ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                          <span>{item.confirmOnClose !== false ? 'در بسته شدن کندل' : 'لحظه‌ای روی کندل جاری'}</span>
+                          {item.exchangeOrderSize && hasEx && (
+                            <span dir="ltr" className="font-mono-num">
+                              حجم: {item.exchangeOrderSize} ({item.exchangeBuyOrderType || 'market'}/{item.exchangeSellOrderType || 'market'})
+                            </span>
+                          )}
+                          {item.lastCheckedAt && item.active && (
+                            <span className="text-sky-400">پایش سرور فعال ✓</span>
+                          )}
+                        </div>
+
+                        {item.lastEvalError && (
+                          <p className={`text-[10px] break-words ${isDark ? 'text-rose-400' : 'text-rose-600'}`}>
+                            خطای اجرای استراتژی روی سرور: {item.lastEvalError}
+                          </p>
+                        )}
+                        {item.lastSignalSummary && (
+                          <p className={`text-[10px] truncate ${isDark ? 'text-amber-300/90' : 'text-amber-700'}`}>
+                            آخرین سیگنال: {item.lastSignalSummary}
+                          </p>
+                        )}
+                        {item.lastDeliverySummary && (
+                          <p
+                            className={`text-[10px] break-words font-medium ${
+                              hasDeliveryErr
+                                ? isDark ? 'text-rose-400' : 'text-rose-600'
+                                : isDark ? 'text-emerald-400' : 'text-emerald-700'
+                            }`}
+                          >
+                            نتیجه ارسال: {item.lastDeliverySummary}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           </div>

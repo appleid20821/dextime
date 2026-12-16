@@ -5,6 +5,8 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import {
+  adminResetServerUserPassword,
+  adminSendUserPasswordResetCode,
   deleteRegisteredServerUserByEmail,
   deleteServerScriptByAdmin,
   listAllSavedServerScripts,
@@ -12,6 +14,12 @@ import {
   resolveServerSessionUser,
   verifyMutationCsrf,
 } from './accountStore.ts';
+import {
+  getAuthMailSupportSettingsView,
+  sendSupportTelegramTest,
+  sendTestSmtpEmail,
+  updateAuthMailSupportSettings,
+} from './mailAndSupportStore.ts';
 import {
   initApiRegistry,
   isValidManagedApiId,
@@ -47,9 +55,13 @@ import {
 } from './siteSettingsStore.ts';
 import {
   cancelDeployJob,
+  clearSavedSshConfig,
   getDeployJobStatus,
+  getSavedSshConfigView,
   listRecentDeployJobs,
+  saveSshConfig,
   startSshDeployJob,
+  startSshUpdateJob,
   testSshConnection,
 } from './sshDeployer.ts';
 import type {
@@ -264,6 +276,13 @@ const SITE_FEATURE_CATALOG: SiteFeatureDefinition[] = [
     description: 'در صورت VIP شدن این گزینه، فقط کاربران VIP و مدیران می‌توانند وارد چت روم شوند',
     category: 'community',
     defaultAccess: 'free',
+  },
+  {
+    id: 'multi_chart_pro',
+    label: 'چیدمان چندچارته پیشرفته (۴، ۸ و ۱۶ چارت همزمان)',
+    description: 'نمایش همزمان ۴، ۸ یا ۱۶ چارت مستقل در یک صفحه (چیدمان ۱ و ۲ چارته رایگان است)',
+    category: 'chart',
+    defaultAccess: 'vip',
   },
 ];
 
@@ -1325,6 +1344,10 @@ export function registerAccessControlRoutes(
       (a, b) => b.lastSeenAtMs - a.lastSeenAtMs
     );
 
+    const serverUserByEmail = new Map(
+      listRegisteredServerUsers(cacheDir).map((su) => [su.email.toLowerCase(), su])
+    );
+
     const usersList: AdminUserRecord[] = Object.values(state.users)
       .map((u) => {
         const linkedWallets = walletsList
@@ -1335,6 +1358,7 @@ export function registerAccessControlRoutes(
           u.trialEndsAtMs > now
             ? Math.max(1, Math.ceil((u.trialEndsAtMs - now) / (24 * 60 * 60 * 1000)))
             : 0;
+        const srvInfo = serverUserByEmail.get(u.email.toLowerCase());
         return {
           email: u.email,
           displayName: u.displayName,
@@ -1350,6 +1374,9 @@ export function registerAccessControlRoutes(
           linkedWallets,
           walletMeetsTokenGate: eff.walletMeetsTokenGate,
           note: u.note || '',
+          hasServerPassword: Boolean(srvInfo),
+          emailVerified: srvInfo ? srvInfo.emailVerified : u.source === 'firebase',
+          passwordUpdatedAtMs: srvInfo ? srvInfo.passwordUpdatedAtMs : null,
         };
       })
       .sort((a, b) => {
@@ -1728,28 +1755,48 @@ export function registerAccessControlRoutes(
     res.json({ apis: listManagedApis(cacheDir) });
   });
 
-  // PUT /api/admin/apis/:id (toggle enabled state or tune non-secret operational settings)
+  // PUT /api/admin/apis/:id (update enabled state, custom Base URL, encrypted API key, or operational settings)
   app.put('/api/admin/apis/:id', (req, res, next) => {
     void requireAdmin(req, res, next);
-  }, (req: Request, res: Response) => {
+  }, async (req: Request, res: Response) => {
     const apiId = String(req.params.id || '').trim();
     if (!isValidManagedApiId(apiId)) {
       res.status(400).json({ error: 'شناسه API انتخاب‌شده معتبر نیست.' });
       return;
     }
-    const body = req.body as {
+    const body = (req.body || {}) as {
       enabled?: unknown;
       timeoutMs?: unknown;
       cacheTtlSec?: unknown;
       note?: unknown;
+      customBaseUrl?: unknown;
+      resetBaseUrl?: unknown;
+      apiKey?: unknown;
+      clearApiKey?: unknown;
+      accountId?: unknown;
+      envMode?: unknown;
+      authHeaderName?: unknown;
     };
-    const apis = updateManagedApi(cacheDir, apiId, {
-      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
-      timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
-      cacheTtlSec: typeof body.cacheTtlSec === 'number' ? body.cacheTtlSec : undefined,
-      note: typeof body.note === 'string' ? body.note : undefined,
-    });
-    res.json({ ok: true, apis });
+    try {
+      const apis = await updateManagedApi(cacheDir, apiId, {
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+        cacheTtlSec: typeof body.cacheTtlSec === 'number' ? body.cacheTtlSec : undefined,
+        note: typeof body.note === 'string' ? body.note : undefined,
+        customBaseUrl: typeof body.customBaseUrl === 'string' ? body.customBaseUrl : undefined,
+        resetBaseUrl: body.resetBaseUrl === true,
+        apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+        clearApiKey: body.clearApiKey === true,
+        accountId: typeof body.accountId === 'string' ? body.accountId : undefined,
+        envMode: body.envMode === 'live' || body.envMode === 'practice' ? body.envMode : undefined,
+        authHeaderName: typeof body.authHeaderName === 'string' ? body.authHeaderName : undefined,
+      });
+      res.json({ ok: true, apis });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'خطا در ذخیره تنظیمات API.',
+      });
+    }
   });
 
   // POST /api/admin/apis/test-all (run real allowlisted health checks against all connected APIs)
@@ -2211,6 +2258,47 @@ export function registerAccessControlRoutes(
     }
   );
 
+  // GET /api/admin/deploy/saved-config (Admin-only get saved SSH server profile; never exposes password)
+  app.get(
+    '/api/admin/deploy/saved-config',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    (_req: Request, res: Response) => {
+      res.json({ ok: true, config: getSavedSshConfigView() });
+    }
+  );
+
+  // PUT /api/admin/deploy/saved-config (Admin-only save encrypted SSH server profile)
+  app.put(
+    '/api/admin/deploy/saved-config',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    async (req: Request, res: Response) => {
+      try {
+        const config = await saveSshConfig(req.body as SshDeployConfigInput);
+        res.json({ ok: true, config });
+      } catch (err) {
+        res.status(400).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'خطا در ذخیره مشخصات سرور SSH',
+        });
+      }
+    }
+  );
+
+  // DELETE /api/admin/deploy/saved-config (Admin-only delete saved SSH server profile)
+  app.delete(
+    '/api/admin/deploy/saved-config',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    (_req: Request, res: Response) => {
+      res.json({ ok: true, config: clearSavedSshConfig() });
+    }
+  );
+
   // POST /api/admin/deploy/test-ssh (Admin-only test Linux SSH connectivity & DNS)
   app.post(
     '/api/admin/deploy/test-ssh',
@@ -2219,8 +2307,13 @@ export function registerAccessControlRoutes(
     },
     async (req: Request, res: Response) => {
       try {
-        const result = await testSshConnection(req.body as SshDeployConfigInput);
-        res.json(result);
+        const body = req.body as SshDeployConfigInput;
+        const result = await testSshConnection(body);
+        let savedConfig = undefined;
+        if (body?.saveConfig) {
+          savedConfig = await saveSshConfig({ ...body, useSavedPassword: true }).catch(() => undefined);
+        }
+        res.json({ ...result, savedConfig });
       } catch (err) {
         res.status(400).json({
           ok: false,
@@ -2239,11 +2332,30 @@ export function registerAccessControlRoutes(
     async (req: Request, res: Response) => {
       try {
         const job = await startSshDeployJob(req.body as SshDeployConfigInput);
-        res.json({ ok: true, job });
+        res.json({ ok: true, job, savedConfig: getSavedSshConfigView() });
       } catch (err) {
         res.status(400).json({
           ok: false,
           error: err instanceof Error ? err.message : 'خطا در شروع نصب خودکار روی سرور',
+        });
+      }
+    }
+  );
+
+  // POST /api/admin/deploy/update (Admin-only update main site via SSH with local /root backup)
+  app.post(
+    '/api/admin/deploy/update',
+    (req, res, next) => {
+      void requireAdmin(req, res, next);
+    },
+    async (req: Request, res: Response) => {
+      try {
+        const job = await startSshUpdateJob(req.body as SshDeployConfigInput);
+        res.json({ ok: true, job, savedConfig: getSavedSshConfigView() });
+      } catch (err) {
+        res.status(400).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'خطا در شروع آپدیت سایت اصلی با SSH',
         });
       }
     }
@@ -2301,6 +2413,147 @@ export function registerAccessControlRoutes(
     const actor = (req as Request & { adminActor?: ResolvedAdminActor }).adminActor!;
     await recheckAllConnectedWallets();
     res.json(buildAdminOverview(actor.actorLabel));
+  });
+
+  // --- AUTH 2FA, SMTP EMAIL & SUPPORT TELEGRAM BOT ADMIN ROUTES ---
+
+  // GET /api/admin/auth-mail-settings
+  app.get('/api/admin/auth-mail-settings', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, (_req: Request, res: Response) => {
+    res.json({ ok: true, settings: getAuthMailSupportSettingsView(cacheDir) });
+  });
+
+  // PUT /api/admin/auth-mail-settings
+  app.put('/api/admin/auth-mail-settings', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const settings = await updateAuthMailSupportSettings(cacheDir, {
+        registrationEnabled:
+          typeof body.registrationEnabled === 'boolean' ? body.registrationEnabled : undefined,
+        registrationClosedMessage:
+          typeof body.registrationClosedMessage === 'string' ? body.registrationClosedMessage : undefined,
+        requireEmailVerification:
+          typeof body.requireEmailVerification === 'boolean' ? body.requireEmailVerification : undefined,
+        gmailOnlyRegistration:
+          typeof body.gmailOnlyRegistration === 'boolean' ? body.gmailOnlyRegistration : undefined,
+        smtpHost: typeof body.smtpHost === 'string' ? body.smtpHost : undefined,
+        smtpPort: typeof body.smtpPort === 'number' ? body.smtpPort : undefined,
+        smtpSecure: typeof body.smtpSecure === 'boolean' ? body.smtpSecure : undefined,
+        smtpUser: typeof body.smtpUser === 'string' ? body.smtpUser : undefined,
+        smtpPassword: typeof body.smtpPassword === 'string' ? body.smtpPassword : undefined,
+        clearSmtpPassword: body.clearSmtpPassword === true,
+        smtpFrom: typeof body.smtpFrom === 'string' ? body.smtpFrom : undefined,
+        supportBotEnabled: typeof body.supportBotEnabled === 'boolean' ? body.supportBotEnabled : undefined,
+        supportBotToken: typeof body.supportBotToken === 'string' ? body.supportBotToken : undefined,
+        clearSupportBotToken: body.clearSupportBotToken === true,
+        supportBotChatId: typeof body.supportBotChatId === 'string' ? body.supportBotChatId : undefined,
+      });
+      res.json({ ok: true, settings });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'خطا در ذخیره تنظیمات ایمیل و ربات پشتیبانی.',
+      });
+    }
+  });
+
+  // POST /api/admin/auth-mail-settings/test-email
+  app.post('/api/admin/auth-mail-settings/test-email', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, async (req: Request, res: Response) => {
+    const actor = (req as Request & { adminActor?: ResolvedAdminActor }).adminActor;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { toEmail?: unknown };
+    const requested = typeof body.toEmail === 'string' ? body.toEmail.trim().toLowerCase() : '';
+    const fallback = actor?.actorLabel && EMAIL_RE.test(actor.actorLabel) ? actor.actorLabel : OWNER_ADMIN_EMAIL;
+    const toEmail = requested || fallback;
+    if (!EMAIL_RE.test(toEmail)) {
+      res.status(400).json({ error: 'لطفاً یک آدرس ایمیل معتبر برای تست وارد کنید.' });
+      return;
+    }
+    try {
+      await sendTestSmtpEmail(cacheDir, toEmail);
+      res.json({ ok: true, message: `ایمیل تست با موفقیت به ${toEmail} ارسال شد.` });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'ارسال ایمیل تست ناموفق بود.',
+      });
+    }
+  });
+
+  // POST /api/admin/support-bot/test
+  app.post('/api/admin/support-bot/test', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      botToken?: unknown;
+      chatId?: unknown;
+    };
+    try {
+      await sendSupportTelegramTest(cacheDir, {
+        botToken: typeof body.botToken === 'string' ? body.botToken : undefined,
+        chatId: typeof body.chatId === 'string' ? body.chatId : undefined,
+      });
+      res.json({ ok: true, message: 'پیام تست با موفقیت به ربات پشتیبانی تلگرام ارسال شد.' });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'ارسال پیام تست به ربات پشتیبانی ناموفق بود.',
+      });
+    }
+  });
+
+  // POST /api/admin/users/reset-password (Generates/sets new hashed temp password, revokes sessions, emails user)
+  app.post('/api/admin/users/reset-password', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      email?: unknown;
+      customPassword?: unknown;
+      sendEmail?: unknown;
+    };
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (!EMAIL_RE.test(email)) {
+      res.status(400).json({ error: 'آدرس ایمیل کاربر نامعتبر است.' });
+      return;
+    }
+    try {
+      const result = await adminResetServerUserPassword(
+        cacheDir,
+        email,
+        typeof body.customPassword === 'string' ? body.customPassword : undefined,
+        body.sendEmail !== false
+      );
+      res.json({ ok: true, result });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'بازنشانی رمز عبور ناموفق بود.',
+      });
+    }
+  });
+
+  // POST /api/admin/users/send-reset-code (Emails a 6-digit password recovery code directly to the user)
+  app.post('/api/admin/users/send-reset-code', (req, res, next) => {
+    void requireAdmin(req, res, next);
+  }, async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { email?: unknown };
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (!EMAIL_RE.test(email)) {
+      res.status(400).json({ error: 'آدرس ایمیل کاربر نامعتبر است.' });
+      return;
+    }
+    try {
+      const result = await adminSendUserPasswordResetCode(cacheDir, email);
+      res.json({
+        ok: true,
+        ...result,
+        message: `کد بازیابی رمز عبور با موفقیت به ${result.email} ارسال شد.`,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'ارسال کد بازیابی به ایمیل کاربر ناموفق بود.',
+      });
+    }
   });
 
   const checkRequestHasPremium = async (req: Request): Promise<boolean> => {

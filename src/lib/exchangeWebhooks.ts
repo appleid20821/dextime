@@ -1,4 +1,5 @@
 export type ExchangeWebhookPresetId =
+  | 'lbank'
   | 'okx'
   | 'bybit'
   | 'bitget'
@@ -34,6 +35,7 @@ export interface ExchangeWebhookPreset {
   guideFa: string;
   template: string;
   needsBotId?: boolean;
+  isDirectApi?: boolean;
 }
 
 export const DEFAULT_EXCHANGE_WEBHOOK_CONFIG: ExchangeWebhookConfig = {
@@ -51,6 +53,26 @@ export const DEFAULT_EXCHANGE_WEBHOOK_CONFIG: ExchangeWebhookConfig = {
 };
 
 export const EXCHANGE_WEBHOOK_PRESETS: ExchangeWebhookPreset[] = [
+  {
+    id: 'lbank',
+    name: 'LBank Direct API (HmacSHA256)',
+    shortName: 'LBank (مستقیم)',
+    defaultUrl: '',
+    urlPlaceholder: 'اتصال مستقیم از طریق API Key و Secret (بدون نیاز به 3Commas)',
+    tokenLabel: 'API Key صرافی LBank',
+    tokenPlaceholder: 'در پنل امن LBank پایین وارد و روی سرور ذخیره کنید',
+    guideFa:
+      'اتصال مستقیم و بدون واسطه به صرافی LBank با امضای رسمی HmacSHA256 (پشتیبانی از اسپات و فیوچرز SwapU). کلید Secret به‌صورت رمزنگاری‌شده فقط روی سرور نگهداری می‌شود.',
+    isDirectApi: true,
+    template: `{
+  "exchange": "LBANK_DIRECT_HMAC",
+  "symbol": "{{mexc_symbol}}",
+  "action": "{{action}}",
+  "order_type": "{{order_type}}",
+  "price": "{{order_price}}",
+  "size": "{{order_size}}"
+}`,
+  },
   {
     id: 'okx',
     name: 'OKX Signal Bot',
@@ -78,11 +100,11 @@ export const EXCHANGE_WEBHOOK_PRESETS: ExchangeWebhookPreset[] = [
     id: 'bybit',
     name: 'Bybit Webhook Signal',
     shortName: 'Bybit',
-    defaultUrl: 'https://api2.bybit.com/contract/v5/webhook/trigger',
-    urlPlaceholder: 'آدرس Webhook ساخته‌شده در بخش Webhook Signal Trading بای‌بیت',
+    defaultUrl: '',
+    urlPlaceholder: 'لینک اختصاصی Webhook ساخته‌شده در Bybit (مثل https://api2.bybit.com/...)',
     tokenLabel: 'Signal Token / Passphrase (اختیاری)',
     tokenPlaceholder: 'توکن یا کلید تایید سیگنال Bybit',
-    guideFa: 'در Bybit بخش Derivatives > Tools > Webhook Signal Trading یک سیگنال بسازید و URL آن را اینجا قرار دهید.',
+    guideFa: 'بای‌بیت آدرس ثابت عمومی ندارد؛ در اکانت Bybit مسیر Derivatives > Tools > Webhook Signal Trading > Create Now را بزنید و لینک Webhook اختصاصی خودتان را کپی و در فیلد زیر وارد کنید.',
     template: `{
   "symbol": "{{ticker}}",
   "side": "{{side_capitalized}}",
@@ -99,11 +121,11 @@ export const EXCHANGE_WEBHOOK_PRESETS: ExchangeWebhookPreset[] = [
     id: 'bitget',
     name: 'Bitget Signal Bot',
     shortName: 'Bitget',
-    defaultUrl: 'https://api.bitget.com/api/v2/mix/signal/trigger',
-    urlPlaceholder: 'آدرس Webhook اختصاصی Signal Bot بیت‌گت',
+    defaultUrl: '',
+    urlPlaceholder: 'لینک اختصاصی Webhook ساخته‌شده در بخش Signal Bot بیت‌گت',
     tokenLabel: 'Signal Token صرافی Bitget',
     tokenPlaceholder: 'توکن Signal Bot از پنل Bitget',
-    guideFa: 'در Bitget بخش Trading Bots > Signal Bot > Create Signal آدرس Webhook و Signal Token را کپی کنید.',
+    guideFa: 'بیت‌گت آدرس ثابت عمومی ندارد؛ در Bitget مسیر Trading Bots > Signal Bot > Create Signal را باز کنید و لینک Webhook اختصاصی و Signal Token خودتان را کپی کنید.',
     template: `{
   "id": "{{signal_token}}",
   "action": "{{action}}",
@@ -118,27 +140,22 @@ export const EXCHANGE_WEBHOOK_PRESETS: ExchangeWebhookPreset[] = [
   },
   {
     id: 'mexc',
-    name: 'MEXC Signal Bot / Webhook',
-    shortName: 'MEXC',
-    defaultUrl: 'https://contract.mexc.com/api/v1/private/signal/webhook',
-    urlPlaceholder: 'آدرس Webhook سیگنال MEXC یا ربات متصل به API مکسی',
-    tokenLabel: 'Signal Token / Webhook Key مکسی (MEXC)',
-    tokenPlaceholder: 'توکن سیگنال یا کلید تایید Webhook مکسی',
-    guideFa: 'کتابخانه آماده مکسی (MEXC) با فرمت نماد ETH_USDT و پشتیبانی کامل از سفارش مارکت (MARKET) و لیمیت (LIMIT) برای Buy و Sell.',
+    name: 'MEXC Direct API (HMAC-SHA256)',
+    shortName: 'MEXC (مستقیم)',
+    defaultUrl: '',
+    urlPlaceholder: 'اتصال مستقیم از طریق Access Key و Secret Key (امضای HMAC-SHA256)',
+    tokenLabel: 'Access Key صرافی MEXC',
+    tokenPlaceholder: 'در پنل امن MEXC پایین وارد و روی سرور ذخیره کنید',
+    guideFa:
+      'اتصال مستقیم و بدون واسطه به صرافی MEXC با امضای رسمی HMAC-SHA256 (پشتیبانی از اسپات V3 و فیوچرز Contract V1). کلید Secret به‌صورت رمزنگاری‌شده فقط روی سرور نگهداری می‌شود.',
+    isDirectApi: true,
     template: `{
-  "exchange": "MEXC",
-  "signal_token": "{{signal_token}}",
+  "exchange": "MEXC_DIRECT_HMAC",
   "symbol": "{{mexc_symbol}}",
-  "ticker": "{{ticker}}",
   "action": "{{action}}",
-  "side": "{{side}}",
-  "order_type": "{{order_type_upper}}",
+  "order_type": "{{order_type}}",
   "price": "{{order_price}}",
-  "qty": "{{order_size}}",
-  "market_position": "{{market_position}}",
-  "timeframe": "{{timeframe}}",
-  "strategy_name": "{{strategy_name}}",
-  "timestamp": "{{timenow}}"
+  "size": "{{order_size}}"
 }`,
   },
   {
@@ -232,6 +249,17 @@ export const TEMPLATE_PLACEHOLDER_CHIPS = [
   '{{timenow}}',
 ] as const;
 
+const DEPRECATED_EXCHANGE_DEFAULT_URLS = new Set<string>([
+  'https://api2.bybit.com/contract/v5/webhook/trigger',
+  'https://api.bitget.com/api/v2/mix/signal/trigger',
+  'https://contract.mexc.com/api/v1/private/signal/webhook',
+]);
+
+export function isDeprecatedExchangeDefaultUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  return DEPRECATED_EXCHANGE_DEFAULT_URLS.has(url.trim().replace(/\/+$/, ''));
+}
+
 const PRESET_MAP = new Map<ExchangeWebhookPresetId, ExchangeWebhookPreset>(
   EXCHANGE_WEBHOOK_PRESETS.map((p) => [p.id, p])
 );
@@ -245,6 +273,11 @@ export function getExchangeWebhookPreset(id: string | undefined): ExchangeWebhoo
 
 export function isValidExchangePresetId(id: string): id is ExchangeWebhookPresetId {
   return PRESET_MAP.has(id as ExchangeWebhookPresetId);
+}
+
+export function isDirectApiPreset(id: string | undefined): boolean {
+  if (!id) return false;
+  return Boolean(PRESET_MAP.get(id as ExchangeWebhookPresetId)?.isDirectApi);
 }
 
 export function normalizeExchangeOrderType(raw: unknown): ExchangeOrderType {

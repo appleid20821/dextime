@@ -20,10 +20,11 @@ import {
   type SeriesColumns,
 } from '../lib/pineEngine.ts';
 import { TELEGRAM_CHAT_ID_REGEX, TELEGRAM_TOKEN_REGEX } from './alertDispatch.ts';
+import { getApiBaseUrl, getApiSecret } from './apiRegistry.ts';
 import { buildXlsxWorkbook, type XlsxCell } from './xlsxBuilder.ts';
 
 export interface OptimizerMarketInput {
-  marketType: 'cex' | 'dex' | 'forex';
+  marketType: 'cex' | 'mexc_futures' | 'dex' | 'forex';
   symbol?: string;
   chainId?: string;
   pairAddress?: string;
@@ -413,7 +414,7 @@ async function sendOptimizerTelegramReport(
   tg: TelegramJobConfig,
   job: InternalOptimizerJob
 ): Promise<{ ok: boolean; error?: string }> {
-  const token = tg.botToken || (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const token = tg.botToken || getApiSecret('telegram');
   const chatId = tg.chatId || (process.env.TELEGRAM_CHAT_ID || '').trim();
 
   if (!token || !TELEGRAM_TOKEN_REGEX.test(token)) {
@@ -473,7 +474,8 @@ async function sendOptimizerTelegramReport(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const tgBase = getApiBaseUrl('telegram');
+    const resp = await fetch(`${tgBase}/bot${encodeURIComponent(token)}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -878,7 +880,14 @@ export function registerStrategyOptimizerRoutes(
     };
 
     const marketInput: OptimizerMarketInput = {
-      marketType: body.marketType === 'dex' ? 'dex' : body.marketType === 'forex' ? 'forex' : 'cex',
+      marketType:
+        body.marketType === 'dex'
+          ? 'dex'
+          : body.marketType === 'forex'
+            ? 'forex'
+            : body.marketType === 'mexc_futures'
+              ? 'mexc_futures'
+              : 'cex',
       symbol: typeof body.symbol === 'string' ? body.symbol : undefined,
       chainId: typeof body.chainId === 'string' ? body.chainId : undefined,
       pairAddress: typeof body.pairAddress === 'string' ? body.pairAddress : undefined,

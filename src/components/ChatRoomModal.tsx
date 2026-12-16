@@ -12,6 +12,7 @@ import {
   FolderArchive,
   Gift,
   Hash,
+  Headphones,
   History,
   Infinity as InfinityIcon,
   Lock,
@@ -38,8 +39,10 @@ import {
   ANIMATED_GIFTS,
   apiChatAdminCreateRoom,
   apiChatAdminDeleteRoom,
+  apiChatAdminDeleteSupportThread,
   apiChatAdminHistory,
   apiChatAdminKick,
+  apiChatAdminMarkSupportRead,
   apiChatAdminSetTier,
   apiChatAdminUnkick,
   apiChatBootstrap,
@@ -53,6 +56,7 @@ import {
   connectChatWebSocket,
   type ChatWsController,
 } from '../lib/chatApi';
+import { GuestSupportChatView } from './GuestSupportChatView';
 import type {
   ChatBootstrapPayload,
   ChatDirectoryUser,
@@ -70,6 +74,7 @@ interface ChatRoomModalProps {
   isOpen: boolean;
   onClose: () => void;
   walletAddress?: string | null;
+  guestSupportMode?: boolean;
   onAccessUpdated?: () => void;
   onRequestSignIn: () => void;
 }
@@ -166,10 +171,13 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
   isOpen,
   onClose,
   walletAddress,
+  guestSupportMode = false,
   onAccessUpdated,
   onRequestSignIn,
 }) => {
   const [bootstrap, setBootstrap] = useState<ChatBootstrapPayload | null>(null);
+  const [wantGuestSupport, setWantGuestSupport] = useState(false);
+  const [deletingSupportGuestId, setDeletingSupportGuestId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
@@ -237,6 +245,14 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
     activeChannelRef.current = activeChannelId;
   }, [activeChannelId]);
 
+  useEffect(() => {
+    if (isOpen) {
+      setWantGuestSupport(Boolean(guestSupportMode));
+    } else {
+      setWantGuestSupport(false);
+    }
+  }, [isOpen, guestSupportMode]);
+
   const me = bootstrap?.me;
   const isAuthenticated = Boolean(me?.authenticated);
   const isAdmin = Boolean(me?.isAdmin);
@@ -291,9 +307,11 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
             ...data.dms.map((d) => d.id),
             ...data.adminObservedDms.map((d) => d.id),
           ]);
+          const validSupportIds = new Set((data.supportThreads || []).map((s) => s.id));
           const current = activeChannelRef.current;
           const nextChannel =
-            preserveChannel && (validRoomIds.has(current) || validDmIds.has(current))
+            preserveChannel &&
+            (validRoomIds.has(current) || validDmIds.has(current) || validSupportIds.has(current))
               ? current
               : data.rooms[0]?.id || 'public-general';
           setActiveChannelId(nextChannel);
@@ -480,6 +498,9 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
           return { ...prev, adminFiles: [file, ...prev.adminFiles] };
         });
       },
+      onSupportThreadsUpdated: (threads) => {
+        setBootstrap((prev) => (prev ? { ...prev, supportThreads: threads } : prev));
+      },
     });
     wsRef.current = ctrl;
     return () => {
@@ -513,6 +534,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         canUploadAdminFile: false,
         isSilentObservation: false,
         isDm: false,
+        isSupport: false,
       };
     }
     const room = bootstrap.rooms.find((r) => r.id === activeChannelId);
@@ -524,6 +546,19 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         canUploadAdminFile: isAdmin && room.access === 'admin',
         isSilentObservation: false,
         isDm: false,
+        isSupport: false,
+      };
+    }
+    const supportThread = (bootstrap.supportThreads || []).find((s) => s.id === activeChannelId);
+    if (supportThread) {
+      return {
+        title: `پشتیبانی مهمان: ${supportThread.guestName}`,
+        subtitle: `گفت‌وگوی مستقیم با کاربر بدون ورود (#${supportThread.guestId.slice(-6)}) — پاسخ شما به صورت زنده برای کاربر نمایش داده می‌شود`,
+        isPermanent: false,
+        canUploadAdminFile: false,
+        isSilentObservation: false,
+        isDm: false,
+        isSupport: true,
       };
     }
     const myDm = bootstrap.dms.find((d) => d.id === activeChannelId);
@@ -540,6 +575,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         canUploadAdminFile: isAdmin && myDm.isAdminToAdmin,
         isSilentObservation: false,
         isDm: true,
+        isSupport: false,
       };
     }
     const obsDm = bootstrap.adminObservedDms.find((d) => d.id === activeChannelId);
@@ -554,6 +590,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         canUploadAdminFile: false,
         isSilentObservation: true,
         isDm: true,
+        isSupport: false,
       };
     }
     return {
@@ -563,8 +600,14 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
       canUploadAdminFile: false,
       isSilentObservation: false,
       isDm: false,
+      isSupport: false,
     };
   }, [bootstrap, activeChannelId, isAdmin, me?.email]);
+
+  const totalSupportUnread = useMemo(
+    () => (bootstrap?.supportThreads || []).reduce((acc, item) => acc + (item.unreadForAdmin || 0), 0),
+    [bootstrap?.supportThreads]
+  );
 
   const handleSelectChannel = async (channelId: string) => {
     setActiveSection('chat');
@@ -573,6 +616,41 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
     setEmojiPickerOpen(false);
     setGiftPickerOpen(false);
     await loadChannelMessages(channelId);
+    if (isAdmin && channelId.startsWith('support:')) {
+      const guestId = channelId.slice('support:'.length);
+      void apiChatAdminMarkSupportRead(guestId, walletAddress)
+        .then((res) => {
+          setBootstrap((prev) => (prev ? { ...prev, supportThreads: res.supportThreads } : prev));
+        })
+        .catch(() => {});
+    }
+  };
+
+  const handleDeleteSupportThread = async (guestId: string) => {
+    if (!isAdmin || deletingSupportGuestId) return;
+    setDeletingSupportGuestId(guestId);
+    setErrorBanner(null);
+    try {
+      const res = await apiChatAdminDeleteSupportThread(guestId, walletAddress);
+      const channelId = `support:${guestId}`;
+      setBootstrap((prev) => (prev ? { ...prev, supportThreads: res.supportThreads } : prev));
+      setMessagesByChannel((prev) => {
+        if (!(channelId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[channelId];
+        return copy;
+      });
+      if (activeChannelRef.current === channelId) {
+        const fallback = bootstrap?.rooms[0]?.id || 'public-general';
+        setActiveChannelId(fallback);
+        void loadChannelMessages(fallback);
+      }
+      setNoticeBanner('گفت‌وگوی پشتیبانی مهمان حذف شد.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'خطا در حذف گفت‌وگوی پشتیبانی');
+    } finally {
+      setDeletingSupportGuestId(null);
+    }
   };
 
   const handleToggleStealth = () => {
@@ -1034,7 +1112,9 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         </header>
 
         {/* Disabled / VIP-Only / Guest Gates */}
-        {!loading && bootstrap && bootstrap.chatEnabled === false && !isAdmin ? (
+        {!isAuthenticated && (wantGuestSupport || guestSupportMode) ? (
+          <GuestSupportChatView onRequestSignIn={onRequestSignIn} />
+        ) : !loading && bootstrap && bootstrap.chatEnabled === false && !isAdmin ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
             <div className="w-16 h-16 rounded-2xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center mb-4">
               <Lock className="w-8 h-8 text-rose-500" />
@@ -1043,6 +1123,16 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
             <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md leading-relaxed">
               منوی چت روم توسط مدیر سایت خاموش شده است. پس از فعال‌سازی مجدد می‌توانید به اتاق‌ها دسترسی داشته باشید.
             </p>
+            {!isAuthenticated && (
+              <button
+                type="button"
+                onClick={() => setWantGuestSupport(true)}
+                className="mt-5 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+              >
+                <Headphones className="w-4 h-4" />
+                پیام مستقیم به مدیر / پشتیبانی (بدون ورود)
+              </button>
+            )}
           </div>
         ) : !loading && !isAuthenticated ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
@@ -1054,13 +1144,23 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
               اعضای ثبت‌نام‌شده به اتاق‌های عمومی دسترسی دارند. کاربران VIP علاوه بر اتاق‌های VIP به
               صندوق پیام خصوصی مدیران و گیفت‌های متحرک نیز دسترسی خواهند داشت.
             </p>
-            <button
-              type="button"
-              onClick={onRequestSignIn}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold shadow-sm transition-colors cursor-pointer"
-            >
-              ورود / ثبت‌نام در سایت
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={onRequestSignIn}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold shadow-sm transition-colors cursor-pointer"
+              >
+                ورود / ثبت‌نام در سایت
+              </button>
+              <button
+                type="button"
+                onClick={() => setWantGuestSupport(true)}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-sm font-bold transition-colors cursor-pointer"
+              >
+                <Headphones className="w-4 h-4" />
+                پیام به مدیر (بدون ورود)
+              </button>
+            </div>
           </div>
         ) : !loading && bootstrap?.chatVipOnly && !isVipOrAdmin ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
@@ -1133,6 +1233,99 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                       <span>فایل سرور ({bootstrap?.adminFiles.length || 0})</span>
                     </button>
                   </div>
+                </div>
+              )}
+
+              {/* Admin-Only Guest Support Inbox (No-Login Messages) */}
+              {isAdmin && (
+                <div className="p-3 border-b border-emerald-500/25 bg-emerald-500/5 space-y-1.5">
+                  <div className="px-2 pt-0.5 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                      <Headphones className="w-3.5 h-3.5" />
+                      پشتیبانی مهمان‌ها (بدون ورود)
+                    </span>
+                    {totalSupportUnread > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold font-mono-num">
+                        {totalSupportUnread}
+                      </span>
+                    )}
+                  </div>
+
+                  {(bootstrap?.supportThreads || []).length === 0 ? (
+                    <p className="px-2 py-1.5 text-[10.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      پیام‌های کاربرانی که بدون ورود از صفحه لاگین پیام می‌دهند، به‌صورت زنده اینجا می‌آید و به ربات پشتیبانی تلگرام هم اطلاع داده می‌شود.
+                    </p>
+                  ) : (
+                    <div className="space-y-1">
+                      {(bootstrap?.supportThreads || []).map((st) => {
+                        const isActive = activeSection === 'chat' && activeChannelId === st.id;
+                        return (
+                          <div key={st.id} className="group flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleSelectChannel(st.id)}
+                              className={`flex-1 min-w-0 text-right px-2.5 py-2 rounded-xl transition-colors cursor-pointer ${
+                                isActive
+                                  ? 'bg-emerald-600 text-white shadow-sm'
+                                  : 'bg-white/70 dark:bg-slate-900/70 hover:bg-emerald-500/15 text-slate-700 dark:text-slate-200 border border-emerald-500/20'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`w-2 h-2 rounded-full shrink-0 ${
+                                      st.guestOnline
+                                        ? isActive
+                                          ? 'bg-white'
+                                          : 'bg-emerald-500'
+                                        : 'bg-slate-400/60'
+                                    }`}
+                                    title={st.guestOnline ? 'کاربر آنلاین است' : 'آفلاین'}
+                                  />
+                                  <span className="text-xs font-bold truncate">{st.guestName}</span>
+                                </span>
+                                {st.unreadForAdmin > 0 ? (
+                                  <span
+                                    className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold font-mono-num shrink-0 ${
+                                      isActive
+                                        ? 'bg-white/25 text-white'
+                                        : 'bg-emerald-600 text-white'
+                                    }`}
+                                  >
+                                    {st.unreadForAdmin}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`text-[9px] font-mono-num shrink-0 ${
+                                      isActive ? 'text-emerald-100' : 'text-slate-400'
+                                    }`}
+                                  >
+                                    #{st.guestId.slice(-4)}
+                                  </span>
+                                )}
+                              </div>
+                              <p
+                                className={`text-[10px] truncate mt-0.5 ${
+                                  isActive ? 'text-emerald-50' : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {st.lastMessagePreview || 'در انتظار پیام...'}
+                              </p>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingSupportGuestId === st.guestId}
+                              onClick={() => void handleDeleteSupportThread(st.guestId)}
+                              title="حذف گفت‌وگوی مهمان"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-500/10 opacity-70 group-hover:opacity-100 transition-colors cursor-pointer shrink-0 disabled:opacity-40"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1426,6 +1619,11 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                           <InfinityIcon className="w-3.5 h-3.5" />
                           دائمی (بدون انقضا)
                         </span>
+                      ) : activeChannelMeta.isSupport ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                          <Headphones className="w-3.5 h-3.5" />
+                          پشتیبانی مهمان (۳۰ روزه)
+                        </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-800">
                           <Clock className="w-3.5 h-3.5" />
@@ -1493,7 +1691,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                                 {/* Admin Quick Hover Controls */}
                                 {isAdmin && (
                                   <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                                    {msg.senderRole !== 'admin' && (
+                                    {msg.senderRole !== 'admin' && msg.senderRole !== 'guest' && (
                                       <button
                                         type="button"
                                         onClick={() => {
